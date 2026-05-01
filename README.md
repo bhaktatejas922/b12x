@@ -14,7 +14,7 @@ source code:
 
 ```text
 Image:
-europe-west4-docker.pkg.dev/telemetron-production/sglang/dsv4-flash-sm120:c8-700-b12x-c30b8f7-v1dd2b5e1
+europe-west4-docker.pkg.dev/telemetron-production/sglang/dsv4-flash-sm120:c8-700-b12x-3915ad6-v1dd2b5e1
 
 Digest:
 sha256:f173e20cd4eef8b923df85c1b99a6e30b60b334fac9f2c485a618b1bf106998c
@@ -41,7 +41,7 @@ is close enough to treat the stack as reproduced.
 The validated B12x commit is:
 
 ```text
-c30b8f72eed51601a3534d443a712fc4ae2b763a
+3915ad66999cffbd758bfe927531d9d9154008f7
 Add DSv4 SM120 decode fast paths
 ```
 
@@ -111,7 +111,7 @@ decode extension. The controlled fast run used a newer extension.
 
 The fixed image bakes both validated artifacts:
 
-- B12x commit `c30b8f72eed51601a3534d443a712fc4ae2b763a`;
+- B12x commit `3915ad66999cffbd758bfe927531d9d9154008f7`;
 - SM120 V1 sparse decode extension hash
   `dd2b5e1fc308418ddbac4032d020bfdafebc62c535c6bd412b467b143661ee6d`.
 
