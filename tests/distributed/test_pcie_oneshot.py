@@ -20,6 +20,7 @@ class _FakeExt:
         self.register_pcie_buffers_calls = []
         self.register_buffer_calls = []
         self.all_reduce_calls = []
+        self.all_reduce_rsag_calls = []
         self.dispose_calls = []
         self.register_graph_buffers_calls = []
         self.handle_bytes = [1, 2, 3]
@@ -56,6 +57,25 @@ class _FakeExt:
                 threads,
                 block_limit,
                 use_registered_input,
+            )
+        )
+        out.copy_(inp)
+
+    def all_reduce_rsag(
+        self,
+        ptr,
+        inp,
+        out,
+        threads=512,
+        block_limit=36,
+    ):
+        self.all_reduce_rsag_calls.append(
+            (
+                ptr,
+                int(inp.data_ptr()),
+                int(out.data_ptr()),
+                threads,
+                block_limit,
             )
         )
         out.copy_(inp)
@@ -172,6 +192,43 @@ def test_all_reduce_requires_registration_without_eager_buffers():
 
     with pytest.raises(ValueError, match="peer_input_ptrs are required"):
         runtime.all_reduce(inp)
+
+
+def test_all_reduce_rsag_registers_input_and_output_peer_ptrs():
+    runtime = _make_runtime()
+    ext = runtime._ext
+    inp = torch.arange(8, dtype=torch.bfloat16)
+    out = torch.empty_like(inp)
+
+    result = runtime.all_reduce_rsag(
+        inp,
+        out=out,
+        peer_input_ptrs=(inp.data_ptr(), 222),
+        peer_output_ptrs=(out.data_ptr(), 333),
+    )
+
+    assert result is out
+    assert torch.equal(out, inp)
+    assert ext.register_buffer_calls == [
+        (12345, (inp.data_ptr(), 222)),
+        (12345, (out.data_ptr(), 333)),
+    ]
+    assert ext.all_reduce_rsag_calls == [
+        (12345, inp.data_ptr(), out.data_ptr(), 512, 36)
+    ]
+
+
+def test_all_reduce_rsag_rejects_inplace_alias():
+    runtime = _make_runtime()
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="distinct input and output"):
+        runtime.all_reduce_rsag(
+            inp,
+            out=inp,
+            peer_input_ptrs=(inp.data_ptr(), 222),
+            peer_output_ptrs=(inp.data_ptr(), 222),
+        )
 
 
 def test_should_allreduce_checks_device_dtype_size_alignment_and_contiguity():
@@ -344,3 +401,23 @@ def test_stats_are_emitted_when_enabled(monkeypatch, tmp_path):
     assert checks[("ok", 16)] >= 1
     assert checks[("size", 32)] == 1
     assert calls[("explicit_registered", 16)] == 1
+
+
+def test_stats_include_rsag_calls_when_enabled(monkeypatch, tmp_path):
+    monkeypatch.setenv("B12X_PCIE_AR_STATS_DIR", str(tmp_path))
+    runtime = _make_runtime(max_size=16)
+    inp = torch.arange(8, dtype=torch.bfloat16)
+    out = torch.empty_like(inp)
+
+    runtime.all_reduce_rsag(
+        inp,
+        out=out,
+        peer_input_ptrs=(inp.data_ptr(), 222),
+        peer_output_ptrs=(out.data_ptr(), 333),
+    )
+    runtime.close()
+
+    [stats_file] = tmp_path.glob("pcie_ar_rank0_pid*.json")
+    payload = json.loads(stats_file.read_text())
+    calls = {(item["mode"], item["bytes"]): item["count"] for item in payload["calls"]}
+    assert calls[("rsag_registered", 16)] == 1

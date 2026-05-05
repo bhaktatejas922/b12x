@@ -63,6 +63,9 @@ Keep rule:
    - First candidate: TP=4 BF16 zero-copy RSAG-style allreduce.
    - Keep the existing oneshot path for small messages.
    - Route by measured size table.
+   - Implement as an opt-in registered-input/output path first; only promote
+     to default routing after correctness and benchmark data beat NCCL on the
+     Qwen prefill payload sizes.
 
 6. Design fused allreduce + residual + RMSNorm.
    - First target shape: contiguous BF16 `[tokens, 4096]`, TP=4.
@@ -78,8 +81,10 @@ Keep rule:
 - 2026-05-05: Explicit tensor registration exposed a CUDA IPC handle-size mismatch: CUDA C++ returned a 64-byte handle while the Python ctypes wrapper expected 128 bytes. Updated the wrapper to accept shorter driver handles by zero-padding to the local ctypes struct size.
 - 2026-05-05: Completed 4-GPU microbenchmark sweep. b12x oneshot is better for tiny messages (16 KiB: 0.0082 ms vs NCCL 0.0158 ms) and roughly tied near 1 MiB, but loses on Qwen prefill payloads (8 MiB: 0.647 ms vs NCCL 0.510 ms; 512 MiB: 41.035 ms vs NCCL 30.405 ms). Conclusion: keep oneshot for small messages; do not widen large-message routing without a new algorithm.
 - 2026-05-05: Tested `B12X_PCIE_ONESHOT_BLOCK_LIMIT=188` after temporarily raising internal block capacity. It did not improve bandwidth (8 MiB b12x graph 0.652 ms; 512 MiB 40.995 ms), so the capacity change was reverted.
+- 2026-05-05: Implemented an opt-in registered reduce-scatter/all-gather PCIe allreduce kernel (`all_reduce_rsag`) plus benchmark mode `b12x-rsag-registered`. Focused unit tests pass in the Docker image: `18 passed`.
 
 ## Plan Changes
 
 - 2026-05-05: Start with measurement and no-copy explicit registration before a new RSAG kernel. Reason: nsys showed most allreduce time still in NCCL, while current b12x path is already active but has limited coverage.
 - 2026-05-05: Promote zero-copy RSAG/ring design over oneshot block tuning for large prefill. Reason: the sweep shows current oneshot is bandwidth-limited around 13 GB/s effective payload while NCCL reaches ~17 GB/s on the same payloads.
+- 2026-05-05: Keep RSAG out of default SGLang routing until benchmarked. Reason: it requires both input and output buffers to be IPC-registered and has a stronger synchronization contract than the existing one-shot eager path.

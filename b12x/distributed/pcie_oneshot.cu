@@ -142,7 +142,10 @@ static DINLINE FlagType ld_flag_relaxed(FlagType* flag_addr) {
 
 template <int ngpus, bool is_start>
 DINLINE void multi_gpu_barrier(const RankSignals& sg, Signal* self_sg, int rank) {
-  if constexpr (!is_start) __syncthreads();
+  if constexpr (!is_start) {
+    __threadfence_system();
+    __syncthreads();
+  }
   if (threadIdx.x < ngpus) {
     __threadfence_system();
     auto val = self_sg->self_counter[blockIdx.x][threadIdx.x] += 1;
@@ -179,6 +182,60 @@ __global__ void __launch_bounds__(512, 1) pcie_allreduce_kernel(
   multi_gpu_barrier<ngpus, true>(sg, self_sg, rank);
   for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size; idx += gridDim.x * blockDim.x) {
     ((P*)result)[idx] = packed_reduce<P, ngpus, A>(rotated, idx);
+  }
+}
+
+// 2-stage allreduce for large PCIe payloads:
+//   1. each rank reduces only its output shard
+//   2. ranks gather reduced shards from peer output buffers
+//
+// Work ownership is kept stable across both phases: the CTA/thread that copies
+// an element in phase 2 has the same block id as the CTA that produced that
+// element on the owner rank in phase 1. The per-block cross-GPU barrier is
+// therefore sufficient and avoids a global inter-CTA barrier requirement.
+template <typename T, int ngpus>
+__global__ void __launch_bounds__(512, 1) pcie_rsag_allreduce_kernel(
+    RankData* _in_dp,
+    RankData* _out_dp,
+    RankSignals sg,
+    Signal* self_sg,
+    T* __restrict__ result,
+    int rank,
+    int size) {
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  auto in_dp = *_in_dp;
+  auto out_dp = *_out_dp;
+  const P* in_ptrs[ngpus];
+  const P* out_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; i++) {
+    in_ptrs[i] = (const P*)in_dp.ptrs[i];
+    out_ptrs[i] = (const P*)out_dp.ptrs[i];
+  }
+
+  multi_gpu_barrier<ngpus, true>(sg, self_sg, rank);
+
+  const int chunk = (size + ngpus - 1) / ngpus;
+  const int shard_begin = rank * chunk;
+  const int shard_end = min(shard_begin + chunk, size);
+  const int stride = gridDim.x * blockDim.x;
+
+  for (int idx = shard_begin + blockIdx.x * blockDim.x + threadIdx.x; idx < shard_end; idx += stride) {
+    ((P*)result)[idx] = packed_reduce<P, ngpus, A>(in_ptrs, idx);
+  }
+
+  multi_gpu_barrier<ngpus, false>(sg, self_sg, rank);
+
+#pragma unroll
+  for (int owner = 0; owner < ngpus; owner++) {
+    if (owner == rank) continue;
+    const int begin = owner * chunk;
+    const int end = min(begin + chunk, size);
+    const P* src = out_ptrs[owner];
+    for (int idx = begin + blockIdx.x * blockDim.x + threadIdx.x; idx < end; idx += stride) {
+      ((P*)result)[idx] = src[idx];
+    }
   }
 }
 
@@ -363,6 +420,58 @@ class PCIeAllreduce {
 #undef KL
   }
 
+  template <typename T>
+  void allreduce_rsag(cudaStream_t stream, T* input, T* output, int size, int threads = 512, int block_limit = 36) {
+    auto d = packed_t<T>::P::size;
+    if (size % d != 0)
+      throw std::runtime_error("allreduce_rsag requires input length to be multiple of " + std::to_string(d));
+    if (block_limit > kMaxBlocks)
+      throw std::runtime_error("max supported block limit is " + std::to_string(kMaxBlocks));
+    if (threads <= 0 || threads > 512)
+      throw std::runtime_error("threads must be in [1, 512]");
+    if (input == output)
+      throw std::runtime_error("allreduce_rsag does not support in-place input/output aliasing");
+
+    cudaStreamCaptureStatus status;
+    CHECK_CUDA_SUCCESS(cudaStreamIsCapturing(stream, &status));
+    if (status == cudaStreamCaptureStatusActive)
+      throw std::runtime_error("allreduce_rsag currently requires explicit registered input/output buffers");
+
+    auto in_it = buffers_.find(input);
+    if (in_it == buffers_.end())
+      throw std::runtime_error(
+          "input buffer address " + std::to_string(reinterpret_cast<uint64_t>(input)) + " is not registered!");
+    auto out_it = buffers_.find(output);
+    if (out_it == buffers_.end())
+      throw std::runtime_error(
+          "output buffer address " + std::to_string(reinterpret_cast<uint64_t>(output)) + " is not registered!");
+
+    size /= d;
+    int blocks = std::min(block_limit, (size + threads - 1) / threads);
+    blocks = std::max(blocks, 1);
+
+#define KL(ngpus) \
+  pcie_rsag_allreduce_kernel<T, ngpus><<<blocks, threads, 0, stream>>>( \
+      in_it->second, out_it->second, sg_, self_sg_, output, rank_, size);
+    switch (world_size_) {
+      case 2:
+        KL(2);
+        break;
+      case 4:
+        KL(4);
+        break;
+      case 6:
+        KL(6);
+        break;
+      case 8:
+        KL(8);
+        break;
+      default:
+        throw std::runtime_error("only supports (2,4,6,8) gpus, got " + std::to_string(world_size_));
+    }
+#undef KL
+  }
+
   ~PCIeAllreduce() {
     for (auto [_, ptr] : ipc_handles_) CHECK_CUDA_SUCCESS(cudaIpcCloseMemHandle(ptr));
   }
@@ -449,6 +558,36 @@ static void all_reduce(
   }
 }
 
+static void all_reduce_rsag(
+    fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, int64_t threads, int64_t block_limit) {
+  auto fa = reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+
+  TORCH_CHECK_EQ(inp.scalar_type(), out.scalar_type());
+  TORCH_CHECK_EQ(inp.numel(), out.numel());
+  TORCH_CHECK(_is_weak_contiguous(out));
+  TORCH_CHECK(_is_weak_contiguous(inp));
+  TORCH_CHECK_NE(inp.data_ptr(), out.data_ptr());
+
+  switch (out.scalar_type()) {
+    case at::ScalarType::Float:
+      fa->allreduce_rsag<float>(stream, (float*)inp.data_ptr(), (float*)out.data_ptr(), out.numel(), threads, block_limit);
+      break;
+    case at::ScalarType::Half:
+      fa->allreduce_rsag<half>(stream, (half*)inp.data_ptr(), (half*)out.data_ptr(), out.numel(), threads, block_limit);
+      break;
+#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case at::ScalarType::BFloat16:
+      fa->allreduce_rsag<nv_bfloat16>(
+          stream, (nv_bfloat16*)inp.data_ptr(), (nv_bfloat16*)out.data_ptr(), out.numel(), threads, block_limit);
+      break;
+#endif
+    default:
+      throw std::runtime_error("only supports float32, float16 and bfloat16");
+  }
+}
+
 static void dispose(fptr_t _fa) {
   delete reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
 }
@@ -522,6 +661,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("threads") = 512,
       py::arg("block_limit") = 36,
       py::arg("use_registered_input") = false);
+  m.def(
+      "all_reduce_rsag",
+      &all_reduce_rsag,
+      "PCIe reduce-scatter/all-gather allreduce",
+      py::arg("fa"),
+      py::arg("inp"),
+      py::arg("out"),
+      py::arg("threads") = 512,
+      py::arg("block_limit") = 36);
   m.def("dispose", &dispose, "dispose PCIe allreduce");
   m.def("meta_size", &meta_size, "signal metadata size");
   m.def("register_buffer", &register_buffer, "register IPC buffer");

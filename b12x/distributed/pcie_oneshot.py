@@ -355,7 +355,12 @@ class PCIeOneshotAllReduce:
         self.process_group = self.exchange_group
         self.max_size = int(max_size)
         self.threads = _env_int("B12X_PCIE_ONESHOT_THREADS", DEFAULT_THREADS, min_value=1, max_value=512)
-        self.block_limit = _env_int("B12X_PCIE_ONESHOT_BLOCK_LIMIT", DEFAULT_BLOCK_LIMIT, min_value=1)
+        self.block_limit = _env_int(
+            "B12X_PCIE_ONESHOT_BLOCK_LIMIT",
+            DEFAULT_BLOCK_LIMIT,
+            min_value=1,
+            max_value=DEFAULT_BLOCK_LIMIT,
+        )
         self._ipc = ipc
         if self._ipc is None and (ext_module is None or owned_buffers):
             self._ipc = CudaRTLibrary()
@@ -691,6 +696,78 @@ class PCIeOneshotAllReduce:
             self.threads,
             self.block_limit,
             peer_input_ptrs is not None,
+        )
+        return out
+
+    def all_reduce_rsag(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+        peer_input_ptrs: Optional[Sequence[int]] = None,
+        peer_output_ptrs: Optional[Sequence[int]] = None,
+    ) -> torch.Tensor:
+        """Run the opt-in reduce-scatter/all-gather PCIe allreduce path.
+
+        This path is intended for large, stable BF16/FP16/FP32 tensors whose
+        input and output buffers can be registered with CUDA IPC before the hot
+        loop. The default ``all_reduce`` route remains unchanged while this is
+        benchmarked.
+        """
+
+        if self._closed:
+            raise RuntimeError("runtime is closed")
+        if inp.device != self.device:
+            raise ValueError(f"input device {inp.device} does not match runtime device {self.device}")
+        if not self.should_allreduce(inp):
+            raise ValueError(
+                "input does not satisfy device/dtype/size/alignment/contiguity requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+            )
+
+        if out is None:
+            out = torch.empty_like(inp)
+        if out.device != inp.device:
+            raise ValueError("output tensor must be on the same device as the input")
+        if out.shape != inp.shape or out.dtype != inp.dtype:
+            raise ValueError("output tensor must match input shape and dtype")
+        if not _is_weak_contiguous(out):
+            raise ValueError("output tensor must be weak-contiguous")
+        if int(out.data_ptr()) == int(inp.data_ptr()):
+            raise ValueError("all_reduce_rsag requires distinct input and output tensors")
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise ValueError("all_reduce_rsag currently requires explicit registered eager buffers")
+
+        local_input_ptr = int(inp.data_ptr())
+        local_output_ptr = int(out.data_ptr())
+
+        if peer_input_ptrs is not None:
+            if len(peer_input_ptrs) != self.world_size:
+                raise ValueError("peer_input_ptrs must match world size")
+            input_ptrs = tuple(int(ptr) for ptr in peer_input_ptrs)
+            if input_ptrs[self.rank] != local_input_ptr:
+                raise ValueError("peer_input_ptrs[self.rank] must match inp.data_ptr()")
+            self.register_buffer(input_ptrs)
+        elif local_input_ptr not in self._registered_input_ptrs:
+            self.register_tensor(inp)
+
+        if peer_output_ptrs is not None:
+            if len(peer_output_ptrs) != self.world_size:
+                raise ValueError("peer_output_ptrs must match world size")
+            output_ptrs = tuple(int(ptr) for ptr in peer_output_ptrs)
+            if output_ptrs[self.rank] != local_output_ptr:
+                raise ValueError("peer_output_ptrs[self.rank] must match out.data_ptr()")
+            self.register_buffer(output_ptrs)
+        elif local_output_ptr not in self._registered_input_ptrs:
+            self.register_tensor(out)
+
+        self._stats.record_call(inp, mode="rsag_registered")
+        self._ext.all_reduce_rsag(
+            self._ptr,
+            inp,
+            out,
+            self.threads,
+            self.block_limit,
         )
         return out
 
