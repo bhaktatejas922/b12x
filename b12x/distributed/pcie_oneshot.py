@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -27,6 +28,8 @@ DEFAULT_MAX_SIZE = 8 * 1024 * 1024
 DEFAULT_RANK_DATA_BYTES = 8 * 1024 * 1024
 AUTOTUNE_CEILING = 1 * 1024 * 1024
 AUTOTUNE_FINE_STEP = 8 * 1024
+DEFAULT_THREADS = 512
+DEFAULT_BLOCK_LIMIT = 36
 
 
 def parse_pcie_oneshot_max_size(value: str | int | None) -> Optional[int]:
@@ -49,6 +52,30 @@ def parse_pcie_oneshot_max_size(value: str | int | None) -> Optional[int]:
         if normalized.endswith(suffix):
             return int(normalized[: -len(suffix)]) * multiplier
     return int(value)
+
+
+def _env_size(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    parsed = parse_pcie_oneshot_max_size(value)
+    if parsed is None:
+        return default
+    if parsed <= 0:
+        raise ValueError(f"{name} must be positive, got {value!r}")
+    return parsed
+
+
+def _env_int(name: str, default: int, *, min_value: int = 1, max_value: Optional[int] = None) -> int:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    parsed = int(value)
+    if parsed < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+    if max_value is not None and parsed > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value!r}")
+    return parsed
 
 
 def _normalize_device(device: torch.device | int | str) -> torch.device:
@@ -85,6 +112,16 @@ def _group_ranks(group: ProcessGroup) -> list[int]:
     return list(range(world_size))
 
 
+def _object_collective_device(group: ProcessGroup) -> torch.device:
+    try:
+        backend = str(dist.get_backend(group)).lower()
+    except Exception:
+        return torch.device("cpu")
+    if "nccl" in backend and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
 def _broadcast_gather_object(local_object: object, group: ProcessGroup) -> list[object]:
     # `broadcast_object_list` is more robust than `all_gather_object` for
     # the CPU-side exchange that happens around IPC setup and graph capture.
@@ -92,8 +129,9 @@ def _broadcast_gather_object(local_object: object, group: ProcessGroup) -> list[
     rank = dist.get_rank(group=group)
     all_objects: list[list[object | None]] = [[None] for _ in range(world_size)]
     all_objects[rank][0] = local_object
+    device = _object_collective_device(group)
     for index, src_rank in enumerate(_group_ranks(group)):
-        dist.broadcast_object_list(all_objects[index], src=src_rank, group=group, device="cpu")
+        dist.broadcast_object_list(all_objects[index], src=src_rank, group=group, device=device)
     return [entry[0] for entry in all_objects]
 
 
@@ -110,6 +148,107 @@ class _BenchmarkResult:
     custom_us: float
     nccl_us: float
     winner: str
+
+
+class _PcieAllReduceStats:
+    def __init__(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        device: torch.device,
+        max_size: int,
+        threads: int,
+        block_limit: int,
+    ):
+        self.rank = rank
+        self.world_size = world_size
+        self.device = str(device)
+        self.max_size = int(max_size)
+        self.threads = int(threads)
+        self.block_limit = int(block_limit)
+        self._stats_dir = os.getenv("B12X_PCIE_AR_STATS_DIR")
+        self._checks: Counter[tuple[str, str, str, int, str]] = Counter()
+        self._calls: Counter[tuple[str, str, int, str]] = Counter()
+        self._flush_count = 0
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._stats_dir)
+
+    @staticmethod
+    def _shape(inp: torch.Tensor) -> str:
+        return "x".join(str(int(dim)) for dim in inp.shape) or "scalar"
+
+    @staticmethod
+    def _dtype(inp: torch.Tensor) -> str:
+        return str(inp.dtype).replace("torch.", "")
+
+    @staticmethod
+    def _bytes(inp: torch.Tensor) -> int:
+        return int(inp.numel() * inp.element_size())
+
+    def record_check(self, inp: torch.Tensor, *, reason: str) -> None:
+        if not self.enabled:
+            return
+        self._checks[(reason, self._dtype(inp), self._shape(inp), self._bytes(inp), str(inp.device))] += 1
+
+    def record_call(self, inp: torch.Tensor, *, mode: str) -> None:
+        if not self.enabled:
+            return
+        self._calls[(mode, self._dtype(inp), self._bytes(inp), self._shape(inp))] += 1
+
+    def flush(self) -> None:
+        if not self.enabled:
+            return
+        stats_dir = Path(self._stats_dir).expanduser()
+        stats_dir.mkdir(parents=True, exist_ok=True)
+        self._flush_count += 1
+        stem = f"pcie_ar_rank{self.rank}_pid{os.getpid()}"
+        payload = {
+            "rank": self.rank,
+            "world_size": self.world_size,
+            "device": self.device,
+            "max_size": self.max_size,
+            "threads": self.threads,
+            "block_limit": self.block_limit,
+            "flush_count": self._flush_count,
+            "checks": [
+                {
+                    "reason": reason,
+                    "dtype": dtype,
+                    "shape": shape,
+                    "bytes": size_bytes,
+                    "device": device,
+                    "count": count,
+                }
+                for (reason, dtype, shape, size_bytes, device), count in sorted(self._checks.items())
+            ],
+            "calls": [
+                {
+                    "mode": mode,
+                    "dtype": dtype,
+                    "bytes": size_bytes,
+                    "shape": shape,
+                    "count": count,
+                }
+                for (mode, dtype, size_bytes, shape), count in sorted(self._calls.items())
+            ],
+        }
+
+        import json
+
+        (stats_dir / f"{stem}.json").write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        with (stats_dir / f"{stem}.tsv").open("w") as f:
+            f.write("kind\treason_or_mode\tdtype\tbytes\tshape\tdevice\tcount\n")
+            for item in payload["checks"]:
+                f.write(
+                    "check\t{reason}\t{dtype}\t{bytes}\t{shape}\t{device}\t{count}\n".format(**item)
+                )
+            for item in payload["calls"]:
+                f.write(
+                    "call\t{mode}\t{dtype}\t{bytes}\t{shape}\t\t{count}\n".format(**item)
+                )
 
 
 @lru_cache(maxsize=1)
@@ -215,14 +354,25 @@ class PCIeOneshotAllReduce:
         # `process_group`.
         self.process_group = self.exchange_group
         self.max_size = int(max_size)
+        self.threads = _env_int("B12X_PCIE_ONESHOT_THREADS", DEFAULT_THREADS, min_value=1, max_value=512)
+        self.block_limit = _env_int("B12X_PCIE_ONESHOT_BLOCK_LIMIT", DEFAULT_BLOCK_LIMIT, min_value=1)
         self._ipc = ipc
         if self._ipc is None and (ext_module is None or owned_buffers):
             self._ipc = CudaRTLibrary()
         self._signal_ptrs = tuple(int(ptr) for ptr in signal_ptrs)
         self._owned_buffers = list(owned_buffers or [])
         self._registered_input_ptrs: dict[int, tuple[int, ...]] = {}
+        self._registered_remote_input_bases: dict[int, tuple[int, ...]] = {}
         self._closed = False
         self._ext = ext_module or _load_extension()
+        self._stats = _PcieAllReduceStats(
+            rank=self.rank,
+            world_size=self.world_size,
+            device=self.device,
+            max_size=self.max_size,
+            threads=self.threads,
+            block_limit=self.block_limit,
+        )
 
         if ext_module is None and self.device.type != "cuda":
             raise ValueError("PCIe oneshot allreduce requires a CUDA device")
@@ -393,18 +543,25 @@ class PCIeOneshotAllReduce:
 
     def should_allreduce(self, inp: torch.Tensor) -> bool:
         if self._closed:
+            self._stats.record_check(inp, reason="closed")
             return False
         if inp.device != self.device:
+            self._stats.record_check(inp, reason="device")
             return False
         if inp.dtype not in SUPPORTED_DTYPES:
+            self._stats.record_check(inp, reason="dtype")
             return False
         inp_bytes = inp.numel() * inp.element_size()
         if inp_bytes > self.max_size:
+            self._stats.record_check(inp, reason="size")
             return False
         if inp_bytes % 16 != 0:
+            self._stats.record_check(inp, reason="alignment")
             return False
         if not _is_weak_contiguous(inp):
+            self._stats.record_check(inp, reason="contiguity")
             return False
+        self._stats.record_check(inp, reason="ok")
         return True
 
     def register_buffer(self, peer_input_ptrs: Sequence[int]) -> None:
@@ -421,6 +578,40 @@ class PCIeOneshotAllReduce:
             return
         self._ext.register_buffer(self._ptr, list(ptrs))
         self._registered_input_ptrs[local_ptr] = ptrs
+
+    def register_tensor(self, inp: torch.Tensor) -> tuple[int, ...]:
+        if self._closed:
+            raise RuntimeError("runtime is closed")
+        if self.exchange_group is None:
+            raise ValueError("exchange_group is required to register an input tensor")
+        if self._ipc is None:
+            raise RuntimeError("CUDA IPC runtime is required to register an input tensor")
+        if inp.device != self.device:
+            raise ValueError(f"input device {inp.device} does not match runtime device {self.device}")
+        if not _is_weak_contiguous(inp):
+            raise ValueError("input tensor must be weak-contiguous")
+
+        local_ptr = int(inp.data_ptr())
+        existing = self._registered_input_ptrs.get(local_ptr)
+        if existing is not None:
+            return existing
+
+        handle, offset = self._ext.get_tensor_ipc_meta(inp)
+        all_meta = _broadcast_gather_object((list(handle), int(offset)), self.exchange_group)
+        peer_ptrs: list[int] = []
+        remote_bases: list[int] = []
+        for index, (peer_handle, peer_offset) in enumerate(all_meta):
+            if index == self.rank:
+                peer_ptrs.append(local_ptr)
+            else:
+                remote_base = self._ipc.cudaIpcOpenMemHandleBytes(bytes(peer_handle))
+                remote_bases.append(remote_base)
+                peer_ptrs.append(remote_base + int(peer_offset))
+
+        ptrs = tuple(peer_ptrs)
+        self.register_buffer(ptrs)
+        self._registered_remote_input_bases[local_ptr] = tuple(remote_bases)
+        return ptrs
 
     def get_graph_buffer_ipc_meta(self) -> tuple[list[int], list[int]]:
         if self._closed:
@@ -479,13 +670,28 @@ class PCIeOneshotAllReduce:
             if ptrs[self.rank] != local_ptr:
                 raise ValueError("peer_input_ptrs[self.rank] must match inp.data_ptr()")
             self.register_buffer(ptrs)
+            mode = "explicit_registered"
         elif self._eager_ptrs is None and local_ptr not in self._registered_input_ptrs:
             raise ValueError(
                 "peer_input_ptrs are required unless eager IPC buffers are configured "
                 "or this input was already registered"
             )
+        elif self._eager_ptrs is None:
+            mode = "registered"
+        else:
+            mode = "graph_registered" if torch.cuda.is_current_stream_capturing() else "eager_dbuf"
 
-        self._ext.all_reduce(self._ptr, inp, out, 0, 0)
+        self._stats.record_call(inp, mode=mode)
+        self._ext.all_reduce(
+            self._ptr,
+            inp,
+            out,
+            0,
+            0,
+            self.threads,
+            self.block_limit,
+            peer_input_ptrs is not None,
+        )
         return out
 
     @contextmanager
@@ -527,7 +733,16 @@ class PCIeOneshotAllReduce:
                 graph_out = torch.zeros_like(graph_inp)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream):
-                self._ext.all_reduce(self._ptr, graph_inp, graph_out, 0, 0)
+                self._ext.all_reduce(
+                    self._ptr,
+                    graph_inp,
+                    graph_out,
+                    0,
+                    0,
+                    self.threads,
+                    self.block_limit,
+                    False,
+                )
             self.register_graph_buffers()
             dist.barrier(group=nccl_group)
             with torch.cuda.stream(stream):
@@ -574,6 +789,7 @@ class PCIeOneshotAllReduce:
         if self.device.type != "cuda":
             raise ValueError("autotune requires a CUDA device")
         bench_stream = torch.cuda.Stream(device=self.device)
+        ceiling_bytes = _env_size("B12X_PCIE_ONESHOT_AUTOTUNE_CEILING", ceiling_bytes)
         crossover, results = _compute_crossover_size(
             lambda size_bytes: self._bench_graph_latency(
                 size_bytes,
@@ -610,10 +826,15 @@ class PCIeOneshotAllReduce:
     def close(self) -> None:
         if self._closed:
             return
+        self._stats.flush()
         self._closed = True
         if getattr(self, "_ptr", 0):
             self._ext.dispose(self._ptr)
             self._ptr = 0
+        for bases in self._registered_remote_input_bases.values():
+            for ptr in bases:
+                if self._ipc is not None:
+                    self._ipc.cudaIpcCloseMemHandle(ptr)
         for shared in self._owned_buffers:
             for ptr in shared.remote_ptrs:
                 if self._ipc is not None:
@@ -622,6 +843,7 @@ class PCIeOneshotAllReduce:
                 self._ipc.cudaFree(shared.local_ptr)
         self._owned_buffers.clear()
         self._registered_input_ptrs.clear()
+        self._registered_remote_input_bases.clear()
 
     def __del__(self) -> None:
         try:

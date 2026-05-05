@@ -115,7 +115,10 @@ class CudaRTLibrary:
         return bytes(handle)
 
     def cudaIpcOpenMemHandleBytes(self, handle_bytes: bytes) -> int:
-        if len(handle_bytes) != ctypes.sizeof(cudaIpcMemHandle_t):
+        handle_size = ctypes.sizeof(cudaIpcMemHandle_t)
+        if len(handle_bytes) < handle_size:
+            handle_bytes = handle_bytes + bytes(handle_size - len(handle_bytes))
+        if len(handle_bytes) != handle_size:
             raise ValueError("invalid CUDA IPC handle size")
         handle = cudaIpcMemHandle_t.from_buffer_copy(handle_bytes)
         cudaIpcMemLazyEnablePeerAccess = 1

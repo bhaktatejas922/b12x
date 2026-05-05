@@ -1,0 +1,5 @@
+commit	variant	status	microbench_hot_ms	microbench_small_ms	qwen_prefill_32k_64k_128k_tps	qwen_decode_c4_32k_tps	artifact	decision	description
+87134e5	baseline-known	complete			15388	425.4	../parent:benchmarks/qwen35/runs/full_prod_64k_20260505_044754/benchmark.json	keep	current best serving config before b12x allreduce research; nsys allreduce hotspot mostly NCCL
+this-commit	instrumentation	implemented						keep	added stats, knobs, explicit registered no-copy mode, and microbenchmark; unit tests pass in container
+this-commit	pcie_sweep_20260505	complete	8MB:nccl=0.510,b12x=0.647;512MB:nccl=30.405,b12x=41.035	16KB:nccl=0.0158,b12x=0.0082			research/qwen35_pcie_allreduce/artifacts/pcie_sweep_20260505.json	keep-data-discard-large-oneshot	b12x oneshot wins small messages and ties near 1MB, but NCCL is 1.27-1.35x faster for Qwen prefill-sized payloads
+this-commit	block188	complete	8MB:nccl=0.510,b12x=0.652;512MB:nccl=30.255,b12x=40.995	16KB:nccl=0.0156,b12x=0.0082			research/qwen35_pcie_allreduce/artifacts/pcie_block188_20260505.json	discard	increasing block limit to 188 did not improve large-message oneshot bandwidth; reverted kMaxBlocks to 36

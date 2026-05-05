@@ -184,6 +184,13 @@ __global__ void __launch_bounds__(512, 1) pcie_allreduce_kernel(
 
 using IPC_KEY = std::array<uint8_t, sizeof(cudaIpcMemHandle_t)>;
 
+static std::vector<int64_t> handle_to_bytes(const std::string& handle) {
+  std::vector<int64_t> bytes;
+  bytes.reserve(handle.size());
+  for (unsigned char byte : handle) bytes.push_back(static_cast<int64_t>(byte));
+  return bytes;
+}
+
 class PCIeAllreduce {
  public:
   int rank_;
@@ -295,18 +302,27 @@ class PCIeAllreduce {
   }
 
   template <typename T>
-  void allreduce(cudaStream_t stream, T* input, T* output, int size, int threads = 512, int block_limit = 36) {
+  void allreduce(
+      cudaStream_t stream,
+      T* input,
+      T* output,
+      int size,
+      bool force_registered = false,
+      int threads = 512,
+      int block_limit = 36) {
     auto d = packed_t<T>::P::size;
     if (size % d != 0)
       throw std::runtime_error("allreduce requires input length to be multiple of " + std::to_string(d));
     if (block_limit > kMaxBlocks)
       throw std::runtime_error("max supported block limit is " + std::to_string(kMaxBlocks));
+    if (threads <= 0 || threads > 512)
+      throw std::runtime_error("threads must be in [1, 512]");
 
     RankData* ptrs;
     cudaStreamCaptureStatus status;
     CHECK_CUDA_SUCCESS(cudaStreamIsCapturing(stream, &status));
 
-    if (dbuf_enabled_ && status != cudaStreamCaptureStatusActive) {
+    if (dbuf_enabled_ && status != cudaStreamCaptureStatusActive && !force_registered) {
       int slot = dbuf_slot_ % 2;
       dbuf_slot_++;
       auto input_size = size * sizeof(T);
@@ -355,6 +371,7 @@ class PCIeAllreduce {
 }  // namespace pcie_allreduce
 
 using fptr_t = int64_t;
+namespace py = pybind11;
 
 static fptr_t init_custom_ar(const std::vector<fptr_t>& fake_ipc_ptrs, torch::Tensor& rank_data, int64_t rank) {
   int world_size = fake_ipc_ptrs.size();
@@ -372,7 +389,15 @@ static bool _is_weak_contiguous(torch::Tensor& t) {
          (t.storage().nbytes() - t.storage_offset() * t.element_size() == t.numel() * t.element_size());
 }
 
-static void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, fptr_t _reg_buffer, int64_t reg_buffer_sz_bytes) {
+static void all_reduce(
+    fptr_t _fa,
+    torch::Tensor& inp,
+    torch::Tensor& out,
+    fptr_t _reg_buffer,
+    int64_t reg_buffer_sz_bytes,
+    int64_t threads,
+    int64_t block_limit,
+    bool use_registered_input) {
   auto fa = reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -386,7 +411,9 @@ static void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, fptr_
   // When double-buffer is active, allreduce handles the memcpy and slot
   // alternation internally.
   void* reg_buffer;
-  if (fa->dbuf_enabled_) {
+  if (use_registered_input) {
+    reg_buffer = inp.data_ptr();
+  } else if (fa->dbuf_enabled_) {
     reg_buffer = inp.data_ptr();
   } else if (_reg_buffer) {
     reg_buffer = reinterpret_cast<void*>(_reg_buffer);
@@ -398,14 +425,23 @@ static void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, fptr_
 
   switch (out.scalar_type()) {
     case at::ScalarType::Float:
-      fa->allreduce<float>(stream, (float*)reg_buffer, (float*)out.data_ptr(), out.numel());
+      fa->allreduce<float>(
+          stream, (float*)reg_buffer, (float*)out.data_ptr(), out.numel(), use_registered_input, threads, block_limit);
       break;
     case at::ScalarType::Half:
-      fa->allreduce<half>(stream, (half*)reg_buffer, (half*)out.data_ptr(), out.numel());
+      fa->allreduce<half>(
+          stream, (half*)reg_buffer, (half*)out.data_ptr(), out.numel(), use_registered_input, threads, block_limit);
       break;
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case at::ScalarType::BFloat16:
-      fa->allreduce<nv_bfloat16>(stream, (nv_bfloat16*)reg_buffer, (nv_bfloat16*)out.data_ptr(), out.numel());
+      fa->allreduce<nv_bfloat16>(
+          stream,
+          (nv_bfloat16*)reg_buffer,
+          (nv_bfloat16*)out.data_ptr(),
+          out.numel(),
+          use_registered_input,
+          threads,
+          block_limit);
       break;
 #endif
     default:
@@ -442,10 +478,24 @@ static void register_pcie_buffers(fptr_t _fa, const std::vector<fptr_t>& ptrs0, 
   fa->register_pcie_buffers(p0, p1);
 }
 
+static std::tuple<std::vector<int64_t>, int64_t> get_tensor_ipc_meta(torch::Tensor& inp) {
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
+  auto ptr = inp.data_ptr();
+  void* base_ptr;
+  if (cuPointerGetAttribute(&base_ptr, CU_POINTER_ATTRIBUTE_RANGE_START_ADDR, (CUdeviceptr)ptr) != CUDA_SUCCESS)
+    throw std::runtime_error("failed to get pointer attr");
+
+  std::string handle(sizeof(cudaIpcMemHandle_t), static_cast<char>(0));
+  CHECK_CUDA_SUCCESS(cudaIpcGetMemHandle((cudaIpcMemHandle_t*)handle.data(), base_ptr));
+  std::vector<int64_t> bytes = pcie_allreduce::handle_to_bytes(handle);
+  int64_t offset = static_cast<int64_t>((char*)ptr - (char*)base_ptr);
+  return std::make_tuple(bytes, offset);
+}
+
 static std::tuple<std::vector<int64_t>, std::vector<int64_t>> get_graph_buffer_ipc_meta(fptr_t _fa) {
   auto fa = reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
   auto [handle, offsets] = fa->get_graph_buffer_ipc_meta();
-  std::vector<int64_t> bytes(handle.begin(), handle.end());
+  std::vector<int64_t> bytes = pcie_allreduce::handle_to_bytes(handle);
   return std::make_tuple(bytes, offsets);
 }
 
@@ -460,11 +510,23 @@ static void register_graph_buffers(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("init_custom_ar", &init_custom_ar, "init PCIe allreduce");
-  m.def("all_reduce", &all_reduce, "PCIe allreduce");
+  m.def(
+      "all_reduce",
+      &all_reduce,
+      "PCIe allreduce",
+      py::arg("fa"),
+      py::arg("inp"),
+      py::arg("out"),
+      py::arg("reg_buffer") = 0,
+      py::arg("reg_buffer_sz_bytes") = 0,
+      py::arg("threads") = 512,
+      py::arg("block_limit") = 36,
+      py::arg("use_registered_input") = false);
   m.def("dispose", &dispose, "dispose PCIe allreduce");
   m.def("meta_size", &meta_size, "signal metadata size");
   m.def("register_buffer", &register_buffer, "register IPC buffer");
   m.def("register_pcie_buffers", &register_pcie_buffers, "register double-buffered IPC buffers");
+  m.def("get_tensor_ipc_meta", &get_tensor_ipc_meta, "get tensor IPC meta");
   m.def("get_graph_buffer_ipc_meta", &get_graph_buffer_ipc_meta, "get graph buffer IPC meta");
   m.def("register_graph_buffers", &register_graph_buffers, "register graph buffers");
 }

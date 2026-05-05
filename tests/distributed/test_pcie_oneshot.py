@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import json
+import ctypes
+
 import pytest
 import torch
 
+from b12x.distributed._cuda_ipc import CudaRTLibrary, cudaIpcMemHandle_t
 from b12x.distributed.pcie_oneshot import (
     PCIeOneshotAllReduce,
     _compute_crossover_size,
@@ -31,8 +35,29 @@ class _FakeExt:
     def register_buffer(self, ptr, peer_input_ptrs):
         self.register_buffer_calls.append((ptr, tuple(peer_input_ptrs)))
 
-    def all_reduce(self, ptr, inp, out, reg_buffer, reg_buffer_bytes):
-        self.all_reduce_calls.append((ptr, int(inp.data_ptr()), int(out.data_ptr()), reg_buffer, reg_buffer_bytes))
+    def all_reduce(
+        self,
+        ptr,
+        inp,
+        out,
+        reg_buffer=0,
+        reg_buffer_bytes=0,
+        threads=512,
+        block_limit=36,
+        use_registered_input=False,
+    ):
+        self.all_reduce_calls.append(
+            (
+                ptr,
+                int(inp.data_ptr()),
+                int(out.data_ptr()),
+                reg_buffer,
+                reg_buffer_bytes,
+                threads,
+                block_limit,
+                use_registered_input,
+            )
+        )
         out.copy_(inp)
 
     def dispose(self, ptr):
@@ -47,14 +72,31 @@ class _FakeExt:
     def register_graph_buffers(self, ptr, handles, offsets):
         self.register_graph_buffers_calls.append((ptr, handles, offsets))
 
+    def get_tensor_ipc_meta(self, inp):
+        return list(self.handle_bytes), 0
 
-def _make_runtime(*, rank=0, world_size=2, exchange_group=None, max_size=8 * 1024 * 1024):
+
+class _FakeIpc:
+    def __init__(self):
+        self.opened = []
+        self.closed = []
+
+    def cudaIpcOpenMemHandleBytes(self, handle):
+        self.opened.append(bytes(handle))
+        return 1000 + len(self.opened) * 100
+
+    def cudaIpcCloseMemHandle(self, ptr):
+        self.closed.append(ptr)
+
+
+def _make_runtime(*, rank=0, world_size=2, exchange_group=None, max_size=8 * 1024 * 1024, ipc=None):
     return PCIeOneshotAllReduce(
         rank=rank,
         world_size=world_size,
         device=torch.device("cpu"),
         signal_ptrs=tuple(range(100, 100 + world_size)),
         exchange_group=exchange_group,
+        ipc=ipc,
         max_size=max_size,
         ext_module=_FakeExt(),
     )
@@ -121,6 +163,7 @@ def test_all_reduce_registers_explicit_peer_ptrs_once():
     assert torch.equal(out1, inp)
     assert ext.register_buffer_calls == [(12345, (inp.data_ptr(), 222))]
     assert len(ext.all_reduce_calls) == 2
+    assert ext.all_reduce_calls[0][-1] is True
 
 
 def test_all_reduce_requires_registration_without_eager_buffers():
@@ -158,6 +201,34 @@ def test_graph_buffer_api_exposes_explicit_registration_hooks():
     ]
 
 
+def test_register_tensor_exchanges_ipc_handles(monkeypatch):
+    remote_meta = {
+        0: ([1, 2, 3], 0),
+        1: ([9, 8, 7], 64),
+    }
+
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda group=None: 2)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda group=None: 0)
+    monkeypatch.setattr("torch.distributed.get_process_group_ranks", lambda group=None: [0, 1])
+
+    def fake_broadcast(object_list, src, group=None, device=None):
+        object_list[0] = remote_meta[src]
+
+    monkeypatch.setattr("torch.distributed.broadcast_object_list", fake_broadcast)
+
+    ipc = _FakeIpc()
+    runtime = _make_runtime(exchange_group=object(), ipc=ipc)
+    ext = runtime._ext
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    peer_ptrs = runtime.register_tensor(inp)
+
+    assert peer_ptrs == (inp.data_ptr(), 1164)
+    assert ext.register_buffer_calls == [(12345, peer_ptrs)]
+    runtime.close()
+    assert ipc.closed == [1100]
+
+
 def test_register_graph_buffers_uses_exchange_group_broadcast(monkeypatch):
     remote_meta = {
         0: ([1, 2, 3], [0, 64]),
@@ -182,6 +253,55 @@ def test_register_graph_buffers_uses_exchange_group_broadcast(monkeypatch):
     ]
 
 
+def test_object_exchange_uses_cuda_device_for_nccl(monkeypatch):
+    remote_meta = {
+        0: ([1, 2, 3], [0, 64]),
+        1: ([9, 8, 7], [16, 80]),
+    }
+    seen_devices = []
+
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda group=None: 2)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda group=None: 0)
+    monkeypatch.setattr("torch.distributed.get_process_group_ranks", lambda group=None: [0, 1])
+    monkeypatch.setattr("torch.distributed.get_backend", lambda group=None: "nccl")
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+    monkeypatch.setattr("torch.cuda.current_device", lambda: 3)
+
+    def fake_broadcast(object_list, src, group=None, device=None):
+        seen_devices.append(device)
+        object_list[0] = remote_meta[src]
+
+    monkeypatch.setattr("torch.distributed.broadcast_object_list", fake_broadcast)
+
+    runtime = _make_runtime(exchange_group=object())
+    runtime.register_graph_buffers()
+
+    assert {str(device) for device in seen_devices} == {"cuda:3"}
+
+
+def test_cuda_ipc_open_accepts_short_driver_handle():
+    runtime = CudaRTLibrary.__new__(CudaRTLibrary)
+    seen = {}
+
+    def fake_open(ptr_ref, handle, flags):
+        seen["handle"] = bytes(handle)
+        seen["flags"] = flags
+        ptr_ref._obj.value = 1234
+        return 0
+
+    runtime.funcs = {
+        "cudaIpcOpenMemHandle": fake_open,
+        "cudaGetErrorString": lambda code: b"ok",
+    }
+
+    ptr = CudaRTLibrary.cudaIpcOpenMemHandleBytes(runtime, bytes([7]) * 64)
+
+    assert ptr == 1234
+    assert len(seen["handle"]) == ctypes.sizeof(cudaIpcMemHandle_t)
+    assert seen["handle"][:64] == bytes([7]) * 64
+    assert seen["handle"][64:] == bytes(ctypes.sizeof(cudaIpcMemHandle_t) - 64)
+
+
 def test_capture_registers_graph_buffers_after_context(monkeypatch):
     runtime = _make_runtime(exchange_group=object())
     calls = []
@@ -192,3 +312,35 @@ def test_capture_registers_graph_buffers_after_context(monkeypatch):
         pass
 
     assert calls == ["registered"]
+
+
+def test_env_knobs_are_forwarded_to_extension(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_ONESHOT_THREADS", "256")
+    monkeypatch.setenv("B12X_PCIE_ONESHOT_BLOCK_LIMIT", "12")
+    runtime = _make_runtime()
+    ext = runtime._ext
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    runtime.all_reduce(inp, peer_input_ptrs=(inp.data_ptr(), 222))
+
+    assert ext.all_reduce_calls[-1][-3:] == (256, 12, True)
+
+
+def test_stats_are_emitted_when_enabled(monkeypatch, tmp_path):
+    monkeypatch.setenv("B12X_PCIE_AR_STATS_DIR", str(tmp_path))
+    runtime = _make_runtime(max_size=16)
+    inp = torch.arange(8, dtype=torch.bfloat16)
+    too_large = torch.arange(16, dtype=torch.bfloat16)
+
+    assert runtime.should_allreduce(inp) is True
+    assert runtime.should_allreduce(too_large) is False
+    runtime.all_reduce(inp, peer_input_ptrs=(inp.data_ptr(), 222))
+    runtime.close()
+
+    [stats_file] = tmp_path.glob("pcie_ar_rank0_pid*.json")
+    payload = json.loads(stats_file.read_text())
+    checks = {(item["reason"], item["bytes"]): item["count"] for item in payload["checks"]}
+    calls = {(item["mode"], item["bytes"]): item["count"] for item in payload["calls"]}
+    assert checks[("ok", 16)] >= 1
+    assert checks[("size", 32)] == 1
+    assert calls[("explicit_registered", 16)] == 1
