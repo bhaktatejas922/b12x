@@ -237,6 +237,11 @@ __global__ void __launch_bounds__(512, 1) pcie_rsag_allreduce_kernel(
       ((P*)result)[idx] = src[idx];
     }
   }
+
+  // The reduced output is a peer source for other ranks. Complete the
+  // all-gather phase before any rank can reuse the same registered output
+  // buffer in the next collective.
+  multi_gpu_barrier<ngpus, false>(sg, self_sg, rank);
 }
 
 using IPC_KEY = std::array<uint8_t, sizeof(cudaIpcMemHandle_t)>;
