@@ -88,6 +88,10 @@ Keep rule:
 - 2026-05-05: Implemented an opt-in registered reduce-scatter/all-gather PCIe allreduce kernel (`all_reduce_rsag`) plus benchmark mode `b12x-rsag-registered`. Focused unit tests pass in the Docker image: `18 passed`.
 - 2026-05-05: Added a completion barrier to RSAG so peer output buffers are not reused before all ranks finish all-gather. This keeps repeated collectives safe even when data changes between calls.
 - 2026-05-05: Added buffered RSAG (`all_reduce_rsag_buffered`) using the existing eager IPC double buffers, an env-gated automatic route (`B12X_PCIE_RSAG_MIN_SIZE`), and benchmark mode `b12x-rsag-buffered`. Focused unit tests pass in the Docker image: `21 passed`.
+- 2026-05-05: Direct registered RSAG microbench: all correct; 8 MiB 0.411 ms vs NCCL 0.510 ms; 512 MiB 26.424 ms vs NCCL 30.381 ms. Tiny 16 KiB stays with one-shot: 0.0083 ms vs direct RSAG 0.0151 ms.
+- 2026-05-05: Buffered RSAG microbench: all correct; 8 MiB 0.421 ms vs NCCL 0.509 ms; 512 MiB 28.091 ms vs NCCL 30.431 ms. `B12X_PCIE_RSAG_MIN_SIZE=1MB` smoke verified the existing `all_reduce` API routes large eager calls to buffered RSAG and keeps 16 KiB on one-shot.
+- 2026-05-05: Captured Nsight traces for both direct and buffered 64 MiB RSAG. Buffered 64 MiB trace reports RSAG kernel avg ~3.293 ms and device-to-device copy overhead avg ~56 us across copies.
+- 2026-05-05: Ran a short Qwen serving benchmark with local b12x mounted, `chunked_prefill_size=65536`, `--pcie-oneshot-allreduce-max-size 512M`, and `B12X_PCIE_RSAG_MIN_SIZE=1MB`. Prefill average over 32k/64k/128k was 13,559 tok/s, below the 15,388 tok/s baseline; c4/32k decode was 428.8 tok/s. Decision: keep the kernel, discard this serving configuration pending nsys diagnosis.
 
 ## Plan Changes
 
@@ -95,3 +99,4 @@ Keep rule:
 - 2026-05-05: Promote zero-copy RSAG/ring design over oneshot block tuning for large prefill. Reason: the sweep shows current oneshot is bandwidth-limited around 13 GB/s effective payload while NCCL reaches ~17 GB/s on the same payloads.
 - 2026-05-05: Keep RSAG out of default SGLang routing until benchmarked. Reason: it requires both input and output buffers to be IPC-registered and has a stronger synchronization contract than the existing one-shot eager path.
 - 2026-05-05: Add buffered RSAG before any SGLang integration. Reason: direct registered output buffers are good for proving the kernel, but serving needs stable semantics for transient output tensors.
+- 2026-05-05: Do not promote `pcie_oneshot_allreduce_max_size=512M` broadly from the first serving run. Reason: the microbench win did not translate to end-to-end prefill in the short Qwen benchmark, likely because routing/capture mix or secondary effects changed more than the isolated allreduce kernel.

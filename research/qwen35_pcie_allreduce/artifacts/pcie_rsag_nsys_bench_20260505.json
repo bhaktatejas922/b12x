@@ -1,0 +1,26 @@
+[
+  {
+    "avg_ms": 3.9604286193847655,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "nccl-graph",
+    "numel": 33554432,
+    "payload_gbps": 16.94484876498672,
+    "qwen_tokens": 8192,
+    "size_bytes": 67108864,
+    "warmup": 5
+  },
+  {
+    "avg_ms": 3.294627380371094,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "b12x-rsag-registered",
+    "numel": 33554432,
+    "payload_gbps": 20.36918177752809,
+    "qwen_tokens": 8192,
+    "size_bytes": 67108864,
+    "warmup": 5
+  }
+]

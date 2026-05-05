@@ -1,0 +1,110 @@
+[
+  {
+    "avg_ms": 0.5083615779876709,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "nccl-graph",
+    "numel": 4194304,
+    "payload_gbps": 16.501262808267242,
+    "qwen_tokens": 1024,
+    "size_bytes": 8388608,
+    "warmup": 3
+  },
+  {
+    "avg_ms": 0.4195104122161865,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "b12x-eager",
+    "numel": 4194304,
+    "payload_gbps": 19.996185447900384,
+    "qwen_tokens": 1024,
+    "size_bytes": 8388608,
+    "warmup": 3
+  },
+  {
+    "avg_ms": 0.4194143772125244,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "b12x-rsag-buffered",
+    "numel": 4194304,
+    "payload_gbps": 20.00076405523254,
+    "qwen_tokens": 1024,
+    "size_bytes": 8388608,
+    "warmup": 3
+  },
+  {
+    "avg_ms": 0.01611520051956177,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "nccl-graph",
+    "numel": 8192,
+    "payload_gbps": 1.016679871908013,
+    "qwen_tokens": null,
+    "size_bytes": 16384,
+    "warmup": 3
+  },
+  {
+    "avg_ms": 0.010940799862146378,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "b12x-eager",
+    "numel": 8192,
+    "payload_gbps": 1.497513911819768,
+    "qwen_tokens": null,
+    "size_bytes": 16384,
+    "warmup": 3
+  },
+  {
+    "avg_ms": 0.019891199469566346,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "b12x-rsag-buffered",
+    "numel": 8192,
+    "payload_gbps": 0.8236808456457148,
+    "qwen_tokens": null,
+    "size_bytes": 16384,
+    "warmup": 3
+  },
+  {
+    "avg_ms": 0.08885120153427124,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "nccl-graph",
+    "numel": 524288,
+    "payload_gbps": 11.801483625357037,
+    "qwen_tokens": null,
+    "size_bytes": 1048576,
+    "warmup": 3
+  },
+  {
+    "avg_ms": 0.07094720005989075,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "b12x-eager",
+    "numel": 524288,
+    "payload_gbps": 14.779667120264575,
+    "qwen_tokens": null,
+    "size_bytes": 1048576,
+    "warmup": 3
+  },
+  {
+    "avg_ms": 0.0705344021320343,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 10,
+    "mode": "b12x-rsag-buffered",
+    "numel": 524288,
+    "payload_gbps": 14.866164145506707,
+    "qwen_tokens": null,
+    "size_bytes": 1048576,
+    "warmup": 3
+  }
+]
