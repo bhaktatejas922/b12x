@@ -66,6 +66,10 @@ Keep rule:
    - Implement as an opt-in registered-input/output path first; only promote
      to default routing after correctness and benchmark data beat NCCL on the
      Qwen prefill payload sizes.
+   - For production-style eager prefill, prefer a buffered RSAG variant that
+     reuses the existing runtime-owned IPC double buffers and copies the final
+     result back to a normal output tensor. This preserves caller ownership
+     semantics and avoids registering transient PyTorch allocations.
 
 6. Design fused allreduce + residual + RMSNorm.
    - First target shape: contiguous BF16 `[tokens, 4096]`, TP=4.
@@ -82,9 +86,12 @@ Keep rule:
 - 2026-05-05: Completed 4-GPU microbenchmark sweep. b12x oneshot is better for tiny messages (16 KiB: 0.0082 ms vs NCCL 0.0158 ms) and roughly tied near 1 MiB, but loses on Qwen prefill payloads (8 MiB: 0.647 ms vs NCCL 0.510 ms; 512 MiB: 41.035 ms vs NCCL 30.405 ms). Conclusion: keep oneshot for small messages; do not widen large-message routing without a new algorithm.
 - 2026-05-05: Tested `B12X_PCIE_ONESHOT_BLOCK_LIMIT=188` after temporarily raising internal block capacity. It did not improve bandwidth (8 MiB b12x graph 0.652 ms; 512 MiB 40.995 ms), so the capacity change was reverted.
 - 2026-05-05: Implemented an opt-in registered reduce-scatter/all-gather PCIe allreduce kernel (`all_reduce_rsag`) plus benchmark mode `b12x-rsag-registered`. Focused unit tests pass in the Docker image: `18 passed`.
+- 2026-05-05: Added a completion barrier to RSAG so peer output buffers are not reused before all ranks finish all-gather. This keeps repeated collectives safe even when data changes between calls.
+- 2026-05-05: Added buffered RSAG (`all_reduce_rsag_buffered`) using the existing eager IPC double buffers, an env-gated automatic route (`B12X_PCIE_RSAG_MIN_SIZE`), and benchmark mode `b12x-rsag-buffered`. Focused unit tests pass in the Docker image: `21 passed`.
 
 ## Plan Changes
 
 - 2026-05-05: Start with measurement and no-copy explicit registration before a new RSAG kernel. Reason: nsys showed most allreduce time still in NCCL, while current b12x path is already active but has limited coverage.
 - 2026-05-05: Promote zero-copy RSAG/ring design over oneshot block tuning for large prefill. Reason: the sweep shows current oneshot is bandwidth-limited around 13 GB/s effective payload while NCCL reaches ~17 GB/s on the same payloads.
 - 2026-05-05: Keep RSAG out of default SGLang routing until benchmarked. Reason: it requires both input and output buffers to be IPC-registered and has a stronger synchronization contract than the existing one-shot eager path.
+- 2026-05-05: Add buffered RSAG before any SGLang integration. Reason: direct registered output buffers are good for proving the kernel, but serving needs stable semantics for transient output tensors.

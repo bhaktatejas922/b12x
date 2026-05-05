@@ -66,6 +66,18 @@ def _env_size(name: str, default: int) -> int:
     return parsed
 
 
+def _env_optional_size(name: str) -> Optional[int]:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return None
+    parsed = parse_pcie_oneshot_max_size(value)
+    if parsed is None:
+        return None
+    if parsed <= 0:
+        raise ValueError(f"{name} must be positive, got {value!r}")
+    return parsed
+
+
 def _env_int(name: str, default: int, *, min_value: int = 1, max_value: Optional[int] = None) -> int:
     value = os.getenv(name)
     if value is None or value == "":
@@ -120,6 +132,10 @@ def _object_collective_device(group: ProcessGroup) -> torch.device:
     if "nccl" in backend and torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     return torch.device("cpu")
+
+
+def _is_current_stream_capturing(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
 
 
 def _broadcast_gather_object(local_object: object, group: ProcessGroup) -> list[object]:
@@ -361,6 +377,7 @@ class PCIeOneshotAllReduce:
             min_value=1,
             max_value=DEFAULT_BLOCK_LIMIT,
         )
+        self.rsag_min_size = _env_optional_size("B12X_PCIE_RSAG_MIN_SIZE")
         self._ipc = ipc
         if self._ipc is None and (ext_module is None or owned_buffers):
             self._ipc = CudaRTLibrary()
@@ -684,9 +701,29 @@ class PCIeOneshotAllReduce:
         elif self._eager_ptrs is None:
             mode = "registered"
         else:
-            mode = "graph_registered" if torch.cuda.is_current_stream_capturing() else "eager_dbuf"
+            mode = "graph_registered" if _is_current_stream_capturing(self.device) else "eager_dbuf"
 
+        inp_bytes = int(inp.numel() * inp.element_size())
+        use_buffered_rsag = (
+            self.rsag_min_size is not None
+            and inp_bytes >= self.rsag_min_size
+            and self._eager_ptrs is not None
+            and peer_input_ptrs is None
+            and not _is_current_stream_capturing(self.device)
+        )
+        if use_buffered_rsag:
+            mode = "rsag_buffered"
         self._stats.record_call(inp, mode=mode)
+        if use_buffered_rsag:
+            self._ext.all_reduce_rsag_buffered(
+                self._ptr,
+                inp,
+                out,
+                self.threads,
+                self.block_limit,
+            )
+            return out
+
         self._ext.all_reduce(
             self._ptr,
             inp,
@@ -735,7 +772,7 @@ class PCIeOneshotAllReduce:
             raise ValueError("output tensor must be weak-contiguous")
         if int(out.data_ptr()) == int(inp.data_ptr()):
             raise ValueError("all_reduce_rsag requires distinct input and output tensors")
-        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        if _is_current_stream_capturing(self.device):
             raise ValueError("all_reduce_rsag currently requires explicit registered eager buffers")
 
         local_input_ptr = int(inp.data_ptr())
@@ -763,6 +800,47 @@ class PCIeOneshotAllReduce:
 
         self._stats.record_call(inp, mode="rsag_registered")
         self._ext.all_reduce_rsag(
+            self._ptr,
+            inp,
+            out,
+            self.threads,
+            self.block_limit,
+        )
+        return out
+
+    def all_reduce_rsag_buffered(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Run RSAG through the runtime-owned eager IPC buffers."""
+
+        if self._closed:
+            raise RuntimeError("runtime is closed")
+        if self._eager_ptrs is None:
+            raise ValueError("all_reduce_rsag_buffered requires eager IPC buffers")
+        if _is_current_stream_capturing(self.device):
+            raise ValueError("all_reduce_rsag_buffered is not CUDA graph capturable")
+        if inp.device != self.device:
+            raise ValueError(f"input device {inp.device} does not match runtime device {self.device}")
+        if not self.should_allreduce(inp):
+            raise ValueError(
+                "input does not satisfy device/dtype/size/alignment/contiguity requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+            )
+
+        if out is None:
+            out = torch.empty_like(inp)
+        if out.device != inp.device:
+            raise ValueError("output tensor must be on the same device as the input")
+        if out.shape != inp.shape or out.dtype != inp.dtype:
+            raise ValueError("output tensor must match input shape and dtype")
+        if not _is_weak_contiguous(out):
+            raise ValueError("output tensor must be weak-contiguous")
+
+        self._stats.record_call(inp, mode="rsag_buffered")
+        self._ext.all_reduce_rsag_buffered(
             self._ptr,
             inp,
             out,

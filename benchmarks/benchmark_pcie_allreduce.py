@@ -206,6 +206,24 @@ def _bench_b12x_rsag_registered(
     return _time_cuda(op, warmup=warmup, iters=iters), correct
 
 
+def _bench_b12x_rsag_buffered(
+    runtime: PCIeOneshotAllReduce,
+    inp: torch.Tensor,
+    expected: torch.Tensor,
+    warmup: int,
+    iters: int,
+) -> tuple[float, bool]:
+    out = torch.empty_like(inp)
+    runtime.all_reduce_rsag_buffered(inp, out=out)
+    torch.cuda.synchronize()
+    correct = _allclose(out, expected, inp.dtype)
+
+    def op() -> None:
+        runtime.all_reduce_rsag_buffered(inp, out=out)
+
+    return _time_cuda(op, warmup=warmup, iters=iters), correct
+
+
 def _bench_b12x_graph(
     runtime: PCIeOneshotAllReduce,
     inp: torch.Tensor,
@@ -283,7 +301,10 @@ def main() -> int:
     )
     parser.add_argument(
         "--modes",
-        default="nccl-eager,nccl-graph,b12x-eager,b12x-graph,b12x-registered,b12x-rsag-registered",
+        default=(
+            "nccl-eager,nccl-graph,b12x-eager,b12x-graph,b12x-registered,"
+            "b12x-rsag-registered,b12x-rsag-buffered"
+        ),
         help="Comma-separated benchmark modes.",
     )
     parser.add_argument("--warmup", type=int, default=20)
@@ -339,6 +360,8 @@ def main() -> int:
                 benches.append(("b12x-registered", lambda inp=inp, expected=expected: _bench_b12x_registered(runtime, inp, expected, args.warmup, args.iters)))
             if "b12x-rsag-registered" in modes and runtime.should_allreduce(inp):
                 benches.append(("b12x-rsag-registered", lambda inp=inp, expected=expected: _bench_b12x_rsag_registered(runtime, inp, expected, args.warmup, args.iters)))
+            if "b12x-rsag-buffered" in modes and runtime.should_allreduce(inp):
+                benches.append(("b12x-rsag-buffered", lambda inp=inp, expected=expected: _bench_b12x_rsag_buffered(runtime, inp, expected, args.warmup, args.iters)))
 
             for mode, bench in benches:
                 dist.barrier()

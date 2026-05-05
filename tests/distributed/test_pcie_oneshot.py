@@ -21,6 +21,7 @@ class _FakeExt:
         self.register_buffer_calls = []
         self.all_reduce_calls = []
         self.all_reduce_rsag_calls = []
+        self.all_reduce_rsag_buffered_calls = []
         self.dispose_calls = []
         self.register_graph_buffers_calls = []
         self.handle_bytes = [1, 2, 3]
@@ -80,6 +81,25 @@ class _FakeExt:
         )
         out.copy_(inp)
 
+    def all_reduce_rsag_buffered(
+        self,
+        ptr,
+        inp,
+        out,
+        threads=512,
+        block_limit=36,
+    ):
+        self.all_reduce_rsag_buffered_calls.append(
+            (
+                ptr,
+                int(inp.data_ptr()),
+                int(out.data_ptr()),
+                threads,
+                block_limit,
+            )
+        )
+        out.copy_(inp)
+
     def dispose(self, ptr):
         self.dispose_calls.append(ptr)
 
@@ -109,12 +129,22 @@ class _FakeIpc:
         self.closed.append(ptr)
 
 
-def _make_runtime(*, rank=0, world_size=2, exchange_group=None, max_size=8 * 1024 * 1024, ipc=None):
+def _make_runtime(
+    *,
+    rank=0,
+    world_size=2,
+    exchange_group=None,
+    max_size=8 * 1024 * 1024,
+    ipc=None,
+    eager=False,
+):
     return PCIeOneshotAllReduce(
         rank=rank,
         world_size=world_size,
         device=torch.device("cpu"),
         signal_ptrs=tuple(range(100, 100 + world_size)),
+        eager_buffer_ptrs0=tuple(range(200, 200 + world_size)) if eager else None,
+        eager_buffer_ptrs1=tuple(range(300, 300 + world_size)) if eager else None,
         exchange_group=exchange_group,
         ipc=ipc,
         max_size=max_size,
@@ -229,6 +259,42 @@ def test_all_reduce_rsag_rejects_inplace_alias():
             peer_input_ptrs=(inp.data_ptr(), 222),
             peer_output_ptrs=(inp.data_ptr(), 222),
         )
+
+
+def test_all_reduce_rsag_buffered_uses_eager_buffers():
+    runtime = _make_runtime(eager=True)
+    ext = runtime._ext
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    out = runtime.all_reduce_rsag_buffered(inp)
+
+    assert torch.equal(out, inp)
+    assert ext.all_reduce_rsag_buffered_calls == [
+        (12345, inp.data_ptr(), out.data_ptr(), 512, 36)
+    ]
+
+
+def test_all_reduce_rsag_buffered_requires_eager_buffers():
+    runtime = _make_runtime()
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="requires eager IPC buffers"):
+        runtime.all_reduce_rsag_buffered(inp)
+
+
+def test_all_reduce_uses_buffered_rsag_when_threshold_is_set(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    runtime = _make_runtime(eager=True)
+    ext = runtime._ext
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    out = runtime.all_reduce(inp)
+
+    assert torch.equal(out, inp)
+    assert ext.all_reduce_calls == []
+    assert ext.all_reduce_rsag_buffered_calls == [
+        (12345, inp.data_ptr(), out.data_ptr(), 512, 36)
+    ]
 
 
 def test_should_allreduce_checks_device_dtype_size_alignment_and_contiguity():

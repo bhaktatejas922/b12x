@@ -477,6 +477,57 @@ class PCIeAllreduce {
 #undef KL
   }
 
+  template <typename T>
+  void allreduce_rsag_buffered(
+      cudaStream_t stream, T* input, T* output, int size, int threads = 512, int block_limit = 36) {
+    auto d = packed_t<T>::P::size;
+    if (size % d != 0)
+      throw std::runtime_error("allreduce_rsag_buffered requires input length to be multiple of " + std::to_string(d));
+    if (block_limit > kMaxBlocks)
+      throw std::runtime_error("max supported block limit is " + std::to_string(kMaxBlocks));
+    if (threads <= 0 || threads > 512)
+      throw std::runtime_error("threads must be in [1, 512]");
+    if (!dbuf_enabled_)
+      throw std::runtime_error("allreduce_rsag_buffered requires registered eager IPC buffers");
+
+    cudaStreamCaptureStatus status;
+    CHECK_CUDA_SUCCESS(cudaStreamIsCapturing(stream, &status));
+    if (status == cudaStreamCaptureStatusActive)
+      throw std::runtime_error("allreduce_rsag_buffered is not CUDA graph capturable");
+
+    int slot = dbuf_slot_ % 2;
+    dbuf_slot_++;
+    auto input_size = size * sizeof(T);
+    auto work = reinterpret_cast<T*>(dbuf_raw_[slot][rank_]);
+    AT_CUDA_CHECK(cudaMemcpyAsync(work, input, input_size, cudaMemcpyDeviceToDevice, stream));
+
+    size /= d;
+    int blocks = std::min(block_limit, (size + threads - 1) / threads);
+    blocks = std::max(blocks, 1);
+
+#define KL(ngpus) \
+  pcie_rsag_allreduce_kernel<T, ngpus><<<blocks, threads, 0, stream>>>( \
+      dbuf_rd_[slot], dbuf_rd_[slot], sg_, self_sg_, work, rank_, size);
+    switch (world_size_) {
+      case 2:
+        KL(2);
+        break;
+      case 4:
+        KL(4);
+        break;
+      case 6:
+        KL(6);
+        break;
+      case 8:
+        KL(8);
+        break;
+      default:
+        throw std::runtime_error("only supports (2,4,6,8) gpus, got " + std::to_string(world_size_));
+    }
+#undef KL
+    AT_CUDA_CHECK(cudaMemcpyAsync(output, work, input_size, cudaMemcpyDeviceToDevice, stream));
+  }
+
   ~PCIeAllreduce() {
     for (auto [_, ptr] : ipc_handles_) CHECK_CUDA_SUCCESS(cudaIpcCloseMemHandle(ptr));
   }
@@ -593,6 +644,37 @@ static void all_reduce_rsag(
   }
 }
 
+static void all_reduce_rsag_buffered(
+    fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, int64_t threads, int64_t block_limit) {
+  auto fa = reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+
+  TORCH_CHECK_EQ(inp.scalar_type(), out.scalar_type());
+  TORCH_CHECK_EQ(inp.numel(), out.numel());
+  TORCH_CHECK(_is_weak_contiguous(out));
+  TORCH_CHECK(_is_weak_contiguous(inp));
+
+  switch (out.scalar_type()) {
+    case at::ScalarType::Float:
+      fa->allreduce_rsag_buffered<float>(
+          stream, (float*)inp.data_ptr(), (float*)out.data_ptr(), out.numel(), threads, block_limit);
+      break;
+    case at::ScalarType::Half:
+      fa->allreduce_rsag_buffered<half>(
+          stream, (half*)inp.data_ptr(), (half*)out.data_ptr(), out.numel(), threads, block_limit);
+      break;
+#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case at::ScalarType::BFloat16:
+      fa->allreduce_rsag_buffered<nv_bfloat16>(
+          stream, (nv_bfloat16*)inp.data_ptr(), (nv_bfloat16*)out.data_ptr(), out.numel(), threads, block_limit);
+      break;
+#endif
+    default:
+      throw std::runtime_error("only supports float32, float16 and bfloat16");
+  }
+}
+
 static void dispose(fptr_t _fa) {
   delete reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
 }
@@ -670,6 +752,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       "all_reduce_rsag",
       &all_reduce_rsag,
       "PCIe reduce-scatter/all-gather allreduce",
+      py::arg("fa"),
+      py::arg("inp"),
+      py::arg("out"),
+      py::arg("threads") = 512,
+      py::arg("block_limit") = 36);
+  m.def(
+      "all_reduce_rsag_buffered",
+      &all_reduce_rsag_buffered,
+      "PCIe buffered reduce-scatter/all-gather allreduce",
       py::arg("fa"),
       py::arg("inp"),
       py::arg("out"),
