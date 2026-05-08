@@ -64,15 +64,17 @@ from b12x.cute.fp4 import (
     atomic_add_global_i32,
     fabs_f32,
     fmax_f32,
-    rcp_approx_ftz,
+    ld_shared_f32,
     quantize_block_fp4,
     quantize_block_fp4_fast,
     get_ptr_as_int64,
     st_global_f32,
     st_global_i32,
     shared_ptr_to_u32,
+    st_shared_f32,
     st_shared_u8,
     st_global_u64,
+    warp_reduce,
 )
 from b12x.gemm.dense import (
     DenseGemmKernel,
@@ -84,6 +86,7 @@ from b12x.cute.fp4 import scatter_add_bf16x2
 
 _SF_VEC_SIZE = 16
 _TASK_SLICE_CHUNK = 2
+_FC2_TILE_RECIP_GS_NUM = 6.0 * 448.0
 
 
 class DynamicLaunchParams:
@@ -245,19 +248,19 @@ class MoEDynamicKernelBackend:
         sf_vec_size: int,
         mma_tiler_mn: Tuple[int, int],
         *,
-        input_scales_are_reciprocal: bool = False,
         fast_math: bool = False,
         activation: str = "silu",
+        dynamic_down_scale: bool = False,
     ):
         if activation not in {"silu", "relu2"}:
             raise ValueError(f"unsupported activation {activation!r}")
         self._dense_cls = DenseGemmKernel
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = sf_vec_size
-        self.input_scales_are_reciprocal = input_scales_are_reciprocal
         self.fast_math = fast_math
         self.activation = activation
         self.is_gated = activation == "silu"
+        self.dynamic_down_scale = dynamic_down_scale
         tile_k = sf_vec_size * 8
         self.tile_shape_mnk = (mma_tiler_mn[0], mma_tiler_mn[1], tile_k)
         self.cluster_shape_mnk = (1, 1, 1)
@@ -646,6 +649,7 @@ class MoEDynamicKernelBackend:
                 cute.struct.MemRange[cutlass.BFloat16, cute.cosize(epi_smem_staged)],
                 self.buffer_align_bytes,
             ]
+            reduce_scratch: cute.struct.MemRange[cutlass.Float32, 5]
 
         storage = smem.allocate(Storage)
 
@@ -695,6 +699,7 @@ class MoEDynamicKernelBackend:
             epi_smem_staged.outer, swizzle=epi_smem_staged.inner,
         )
         sfa_base_addr = shared_ptr_to_u32(storage.sSFA.data_ptr())
+        reduce_scratch_addr = shared_ptr_to_u32(storage.reduce_scratch.data_ptr())
         ctrl_base_addr = shared_ptr_to_u32(storage.ctrl.data_ptr())
 
         num_tokens = Int32(a_input.shape[0])
@@ -826,11 +831,6 @@ class MoEDynamicKernelBackend:
                     token_idx = cute.arch.shuffle_sync(token_idx, Int32(0))
 
                     gs_value = input_global_scale[expert_id].to(cutlass.Float32)
-                    if self.input_scales_are_reciprocal and gs_value != cutlass.Float32(0.0):
-                        if self.fast_math:
-                            gs_value = rcp_approx_ftz(gs_value)
-                        else:
-                            gs_value = cutlass.Float32(1.0) / gs_value
                     sf_idx = lane_id
                     while sf_idx < sf_blocks_per_row:
                         block_start = sf_idx * Int32(16)
@@ -1335,11 +1335,8 @@ class MoEDynamicKernelBackend:
                     packed_cols = Int32(self.tile_shape_mnk[2] // 2)
                     sf_blocks_per_row = Int32(self.tile_shape_mnk[2] // 16)
                     gs_value = global_scale[task_expert_idx].to(cutlass.Float32)
-                    if self.input_scales_are_reciprocal and gs_value != cutlass.Float32(0.0):
-                        if self.fast_math:
-                            gs_value = rcp_approx_ftz(gs_value)
-                        else:
-                            gs_value = cutlass.Float32(1.0) / gs_value
+                    if cutlass.const_expr(self.dynamic_down_scale):
+                        fc2_down_alpha_value = down_alpha_value
 
                     for epi_m in cutlass.range_constexpr(epi_rest_m):
                         epi_m_valid = valid_rows - Int32(epi_m) * Int32(self.epi_tile[0])
@@ -1383,6 +1380,41 @@ class MoEDynamicKernelBackend:
                             epi_rows = Int32(self.epi_tile[0])
                         if epi_rows < Int32(0):
                             epi_rows = Int32(0)
+                        quant_gs_value = gs_value
+                        if cutlass.const_expr(self.dynamic_down_scale):
+                            if epi_rows > Int32(0):
+                                local_max = cutlass.Float32(0.0)
+                                scan_idx = Int32(tidx)
+                                scan_total = epi_rows * sf_blocks_per_row * Int32(16)
+                                while scan_idx < scan_total:
+                                    sr = scan_idx // (sf_blocks_per_row * Int32(16))
+                                    sc = scan_idx % (sf_blocks_per_row * Int32(16))
+                                    local_max = fmax_f32(local_max, fabs_f32(
+                                        cutlass.Float32(sC[sr, sc, epi_buffer])
+                                    ))
+                                    scan_idx += Int32(self.num_mma_warps * self.num_threads_per_warp)
+                                warp_amax = warp_reduce(local_max, fmax_f32)
+                                lane_id = Int32(tidx) & Int32(31)
+                                if lane_id == Int32(0):
+                                    st_shared_f32(reduce_scratch_addr + warp_idx * Int32(4), warp_amax)
+                                self.epilog_sync_barrier.arrive_and_wait()
+                                if warp_idx == 0:
+                                    tile_amax = cutlass.Float32(0.0)
+                                    if lane_id < Int32(self.num_mma_warps):
+                                        tile_amax = ld_shared_f32(reduce_scratch_addr + lane_id * Int32(4))
+                                    tile_amax = warp_reduce(tile_amax, fmax_f32)
+                                    if lane_id == Int32(0):
+                                        st_shared_f32(reduce_scratch_addr, tile_amax)
+                                self.epilog_sync_barrier.arrive_and_wait()
+                                tile_amax = ld_shared_f32(reduce_scratch_addr)
+                                tile_gs_value = cutlass.Float32(0.0)
+                                if tile_amax > cutlass.Float32(0.0):
+                                    tile_gs_value = cutlass.Float32(_FC2_TILE_RECIP_GS_NUM) / tile_amax
+                                tile_gs_value = fmax_f32(tile_gs_value, cutlass.Float32(1.0e-12))
+                                if tile_gs_value != cutlass.Float32(0.0):
+                                    fc2_down_alpha_value = down_alpha_value * (gs_value / tile_gs_value)
+                                quant_gs_value = tile_gs_value
+                                self.epilog_sync_barrier.arrive_and_wait()
                         quant_idx = Int32(tidx)
                         while quant_idx < epi_rows * sf_blocks_per_row:
                             local_row = quant_idx // sf_blocks_per_row
@@ -1402,9 +1434,9 @@ class MoEDynamicKernelBackend:
                             packed64 = Uint64(0)
                             scale_byte = Uint8(0)
                             if self.is_gated and self.fast_math:
-                                packed64, scale_byte = quantize_block_fp4_fast(values, block_max, gs_value)
+                                packed64, scale_byte = quantize_block_fp4_fast(values, block_max, quant_gs_value)
                             else:
-                                packed64, scale_byte = quantize_block_fp4(values, block_max, gs_value)
+                                packed64, scale_byte = quantize_block_fp4(values, block_max, quant_gs_value)
                             packed_base = sf_block << Int32(3)
                             dst_pcol = row & Int32(63)
                             xor_bits = ((dst_pcol >> Int32(1)) & Int32(0x3)) << Int32(4)
@@ -1511,7 +1543,10 @@ class MoEDynamicKernelBackend:
                                     tRS_rD_slice = tRS_rD[(None, mma_m_in_epi, mma_n_in_epi)]
                                     down_epi_acc_slice = down_acc[(None, mma_m, mma_n)]
                                     for elem_idx in cutlass.range_constexpr(cute.size(tRS_rD_slice)):
-                                        tRS_rD_slice[elem_idx] = down_alpha_value * down_epi_acc_slice[elem_idx]
+                                        if cutlass.const_expr(self.dynamic_down_scale):
+                                            tRS_rD_slice[elem_idx] = fc2_down_alpha_value * down_epi_acc_slice[elem_idx]
+                                        else:
+                                            tRS_rD_slice[elem_idx] = down_alpha_value * down_epi_acc_slice[elem_idx]
 
                             acc_vec = tRS_rD.load()
                             acc_vec = acc_vec.to(cutlass.BFloat16)

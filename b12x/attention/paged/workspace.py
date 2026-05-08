@@ -16,12 +16,16 @@ from .planner import (
     infer_paged_mode,
 )
 
+_ARENA_ALIGN_BYTES = 1024
+
 
 def _paged_lse_storage_shape(total_q: int, num_q_heads: int) -> tuple[int, int]:
     return (num_q_heads, total_q)
 
 
-def _copy_int_metadata(values: tuple[int, ...], *, device: torch.device) -> torch.Tensor:
+def _copy_int_metadata(
+    values: tuple[int, ...], *, device: torch.device
+) -> torch.Tensor:
     return torch.tensor(values, dtype=torch.int32, device=device)
 
 
@@ -30,6 +34,41 @@ def _canonical_device(device: torch.device | str) -> torch.device:
     if device.type == "cuda" and device.index is None:
         return torch.device("cuda", torch.cuda.current_device())
     return device
+
+
+def _align_up(value: int, alignment: int) -> int:
+    if alignment <= 0:
+        raise ValueError(f"alignment must be positive, got {alignment}")
+    return ((int(value) + alignment - 1) // alignment) * alignment
+
+
+def _dtype_nbytes(dtype: torch.dtype) -> int:
+    return torch.empty((), dtype=dtype).element_size()
+
+
+def _shape_numel(shape: tuple[int, ...]) -> int:
+    numel = 1
+    for dim in shape:
+        numel *= int(dim)
+    return numel
+
+
+def _materialize_arena_view(
+    arena: torch.Tensor,
+    *,
+    offset_bytes: int,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, int]:
+    offset_bytes = _align_up(
+        offset_bytes, max(_ARENA_ALIGN_BYTES, _dtype_nbytes(dtype))
+    )
+    nbytes = _shape_numel(shape) * _dtype_nbytes(dtype)
+    if nbytes == 0:
+        return arena.narrow(0, 0, 0).view(dtype).view(shape), offset_bytes
+    view_bytes = arena.narrow(0, offset_bytes, nbytes)
+    typed_view = view_bytes.view(dtype).view(shape)
+    return typed_view, offset_bytes + nbytes
 
 
 def _shape_only_cuda_tensor(
@@ -52,8 +91,348 @@ def _shape_only_cuda_tensor(
     return base.as_strided(shape, (0,) * len(shape))
 
 
+@dataclass(frozen=True, kw_only=True)
+class PagedAttentionArenaCaps:
+    device: torch.device
+    dtype: torch.dtype
+    kv_dtype: torch.dtype
+    num_q_heads: int
+    num_kv_heads: int
+    head_dim_qk: int
+    max_head_dim_vo: int
+    page_size: int
+    max_total_q: int
+    max_batch: int
+    max_page_table_width: int
+    max_work_items: int
+    max_partial_rows: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "device", _canonical_device(self.device))
+        object.__setattr__(self, "num_q_heads", max(int(self.num_q_heads), 1))
+        object.__setattr__(self, "num_kv_heads", max(int(self.num_kv_heads), 1))
+        object.__setattr__(self, "head_dim_qk", max(int(self.head_dim_qk), 1))
+        object.__setattr__(self, "max_head_dim_vo", max(int(self.max_head_dim_vo), 1))
+        object.__setattr__(self, "page_size", max(int(self.page_size), 1))
+        object.__setattr__(self, "max_total_q", max(int(self.max_total_q), 1))
+        object.__setattr__(self, "max_batch", max(int(self.max_batch), 1))
+        object.__setattr__(
+            self,
+            "max_page_table_width",
+            max(int(self.max_page_table_width), 1),
+        )
+        object.__setattr__(self, "max_work_items", max(int(self.max_work_items), 0))
+        object.__setattr__(self, "max_partial_rows", max(int(self.max_partial_rows), 0))
+
+
+@dataclass(frozen=True, kw_only=True)
+class PagedAttentionWorkspaceContract:
+    mode: Literal["decode", "extend", "verify"]
+    max_total_q: int
+    max_batch: int
+    max_page_table_width: int
+    max_work_items: int
+    max_partial_rows: int
+    num_q_heads: int
+    num_kv_heads: int
+    head_dim_qk: int
+    head_dim_vo: int
+    num_cache_pages: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "max_total_q", max(int(self.max_total_q), 1))
+        object.__setattr__(self, "max_batch", max(int(self.max_batch), 1))
+        object.__setattr__(
+            self,
+            "max_page_table_width",
+            max(int(self.max_page_table_width), 1),
+        )
+        object.__setattr__(self, "max_work_items", max(int(self.max_work_items), 0))
+        object.__setattr__(self, "max_partial_rows", max(int(self.max_partial_rows), 0))
+        object.__setattr__(self, "num_q_heads", max(int(self.num_q_heads), 1))
+        object.__setattr__(self, "num_kv_heads", max(int(self.num_kv_heads), 1))
+        object.__setattr__(self, "head_dim_qk", max(int(self.head_dim_qk), 1))
+        object.__setattr__(self, "head_dim_vo", max(int(self.head_dim_vo), 1))
+        object.__setattr__(self, "num_cache_pages", max(int(self.num_cache_pages), 1))
+
+
+@dataclass(frozen=True, kw_only=True)
+class _PagedAttentionArenaLayout:
+    arena_nbytes: int
+    request_indices_offset_bytes: int
+    qo_tile_indices_offset_bytes: int
+    kv_tile_indices_offset_bytes: int
+    block_valid_mask_offset_bytes: int
+    page_table_offset_bytes: int
+    cache_seqlens_offset_bytes: int
+    cu_seqlens_q_offset_bytes: int
+    merge_indptr_offset_bytes: int
+    o_indptr_offset_bytes: int
+    kv_chunk_size_ptr_offset_bytes: int
+    kv_window_start_tokens_offset_bytes: int
+    total_num_rows_ptr_offset_bytes: int
+    lse_offset_bytes: int
+    tmp_output_offset_bytes: int
+    tmp_lse_offset_bytes: int
+
+
+@dataclass(kw_only=True)
+class PagedAttentionArena:
+    caps: PagedAttentionArenaCaps
+    shared_arena: torch.Tensor
+    shared_arena_nbytes: int
+    request_indices_offset_bytes: int
+    qo_tile_indices_offset_bytes: int
+    kv_tile_indices_offset_bytes: int
+    block_valid_mask_offset_bytes: int
+    page_table_offset_bytes: int
+    cache_seqlens_offset_bytes: int
+    cu_seqlens_q_offset_bytes: int
+    merge_indptr_offset_bytes: int
+    o_indptr_offset_bytes: int
+    kv_chunk_size_ptr_offset_bytes: int
+    kv_window_start_tokens_offset_bytes: int
+    total_num_rows_ptr_offset_bytes: int
+    lse_offset_bytes: int
+    tmp_output_offset_bytes: int
+    tmp_lse_offset_bytes: int
+
+    @classmethod
+    def _layout(cls, caps: PagedAttentionArenaCaps) -> _PagedAttentionArenaLayout:
+        offset = 0
+
+        def reserve(shape: tuple[int, ...], dtype: torch.dtype) -> int:
+            nonlocal offset
+            offset = _align_up(offset, max(_ARENA_ALIGN_BYTES, _dtype_nbytes(dtype)))
+            current = offset
+            offset += _shape_numel(shape) * _dtype_nbytes(dtype)
+            return current
+
+        request_indices_offset_bytes = reserve((caps.max_work_items,), torch.int32)
+        qo_tile_indices_offset_bytes = reserve((caps.max_work_items,), torch.int32)
+        kv_tile_indices_offset_bytes = reserve((caps.max_work_items,), torch.int32)
+        block_valid_mask_offset_bytes = reserve((caps.max_work_items,), torch.int32)
+        page_table_offset_bytes = reserve(
+            (caps.max_batch, caps.max_page_table_width),
+            torch.int32,
+        )
+        cache_seqlens_offset_bytes = reserve((caps.max_batch,), torch.int32)
+        cu_seqlens_q_offset_bytes = reserve((caps.max_batch + 1,), torch.int32)
+        merge_indptr_offset_bytes = reserve((caps.max_total_q + 1,), torch.int32)
+        o_indptr_offset_bytes = reserve((caps.max_batch + 1,), torch.int32)
+        kv_chunk_size_ptr_offset_bytes = reserve((1,), torch.int32)
+        kv_window_start_tokens_offset_bytes = reserve((caps.max_batch,), torch.int32)
+        total_num_rows_ptr_offset_bytes = reserve((1,), torch.int32)
+        lse_offset_bytes = reserve(
+            _paged_lse_storage_shape(caps.max_total_q, caps.num_q_heads),
+            torch.float32,
+        )
+        tmp_output_offset_bytes = reserve(
+            (caps.max_partial_rows, caps.num_q_heads, caps.max_head_dim_vo),
+            caps.dtype,
+        )
+        tmp_lse_offset_bytes = reserve(
+            (caps.max_partial_rows, caps.num_q_heads),
+            torch.float32,
+        )
+        return _PagedAttentionArenaLayout(
+            arena_nbytes=max(int(offset), 1),
+            request_indices_offset_bytes=request_indices_offset_bytes,
+            qo_tile_indices_offset_bytes=qo_tile_indices_offset_bytes,
+            kv_tile_indices_offset_bytes=kv_tile_indices_offset_bytes,
+            block_valid_mask_offset_bytes=block_valid_mask_offset_bytes,
+            page_table_offset_bytes=page_table_offset_bytes,
+            cache_seqlens_offset_bytes=cache_seqlens_offset_bytes,
+            cu_seqlens_q_offset_bytes=cu_seqlens_q_offset_bytes,
+            merge_indptr_offset_bytes=merge_indptr_offset_bytes,
+            o_indptr_offset_bytes=o_indptr_offset_bytes,
+            kv_chunk_size_ptr_offset_bytes=kv_chunk_size_ptr_offset_bytes,
+            kv_window_start_tokens_offset_bytes=kv_window_start_tokens_offset_bytes,
+            total_num_rows_ptr_offset_bytes=total_num_rows_ptr_offset_bytes,
+            lse_offset_bytes=lse_offset_bytes,
+            tmp_output_offset_bytes=tmp_output_offset_bytes,
+            tmp_lse_offset_bytes=tmp_lse_offset_bytes,
+        )
+
+    @classmethod
+    def _build(
+        cls,
+        caps: PagedAttentionArenaCaps,
+        *,
+        shared_arena: torch.Tensor | None,
+    ) -> "PagedAttentionArena":
+        layout = cls._layout(caps)
+        if shared_arena is None:
+            shared_arena = torch.empty(
+                layout.arena_nbytes,
+                dtype=torch.uint8,
+                device=caps.device,
+            )
+        elif shared_arena.dtype != torch.uint8:
+            raise TypeError(
+                f"shared_arena must have dtype torch.uint8, got {shared_arena.dtype}"
+            )
+        elif shared_arena.device != caps.device:
+            raise ValueError(
+                f"shared_arena device {shared_arena.device} does not match caps device {caps.device}"
+            )
+        elif shared_arena.numel() < layout.arena_nbytes:
+            raise ValueError(
+                f"shared_arena has {shared_arena.numel()} bytes, but paged attention arena requires {layout.arena_nbytes}"
+            )
+        return cls(
+            caps=caps,
+            shared_arena=shared_arena,
+            shared_arena_nbytes=layout.arena_nbytes,
+            request_indices_offset_bytes=layout.request_indices_offset_bytes,
+            qo_tile_indices_offset_bytes=layout.qo_tile_indices_offset_bytes,
+            kv_tile_indices_offset_bytes=layout.kv_tile_indices_offset_bytes,
+            block_valid_mask_offset_bytes=layout.block_valid_mask_offset_bytes,
+            page_table_offset_bytes=layout.page_table_offset_bytes,
+            cache_seqlens_offset_bytes=layout.cache_seqlens_offset_bytes,
+            cu_seqlens_q_offset_bytes=layout.cu_seqlens_q_offset_bytes,
+            merge_indptr_offset_bytes=layout.merge_indptr_offset_bytes,
+            o_indptr_offset_bytes=layout.o_indptr_offset_bytes,
+            kv_chunk_size_ptr_offset_bytes=layout.kv_chunk_size_ptr_offset_bytes,
+            kv_window_start_tokens_offset_bytes=layout.kv_window_start_tokens_offset_bytes,
+            total_num_rows_ptr_offset_bytes=layout.total_num_rows_ptr_offset_bytes,
+            lse_offset_bytes=layout.lse_offset_bytes,
+            tmp_output_offset_bytes=layout.tmp_output_offset_bytes,
+            tmp_lse_offset_bytes=layout.tmp_lse_offset_bytes,
+        )
+
+    @classmethod
+    def allocate(cls, caps: PagedAttentionArenaCaps) -> "PagedAttentionArena":
+        return cls._build(caps, shared_arena=None)
+
+    @classmethod
+    def from_shared_arena(
+        cls,
+        caps: PagedAttentionArenaCaps,
+        shared_arena: torch.Tensor,
+    ) -> "PagedAttentionArena":
+        return cls._build(caps, shared_arena=shared_arena)
+
+    @classmethod
+    def required_nbytes(cls, caps: PagedAttentionArenaCaps) -> int:
+        return cls._layout(caps).arena_nbytes
+
+    def make_workspace(
+        self,
+        contract: PagedAttentionWorkspaceContract,
+        *,
+        use_cuda_graph: bool = False,
+    ) -> "PagedAttentionWorkspace":
+        if contract.max_total_q > self.caps.max_total_q:
+            raise ValueError(
+                f"workspace max_total_q {contract.max_total_q} exceeds arena max_total_q {self.caps.max_total_q}"
+            )
+        if contract.max_batch > self.caps.max_batch:
+            raise ValueError(
+                f"workspace max_batch {contract.max_batch} exceeds arena max_batch {self.caps.max_batch}"
+            )
+        if contract.max_page_table_width > self.caps.max_page_table_width:
+            raise ValueError(
+                "workspace max_page_table_width "
+                f"{contract.max_page_table_width} exceeds arena max_page_table_width {self.caps.max_page_table_width}"
+            )
+        if contract.max_work_items > self.caps.max_work_items:
+            raise ValueError(
+                f"workspace max_work_items {contract.max_work_items} exceeds arena max_work_items {self.caps.max_work_items}"
+            )
+        if contract.max_partial_rows > self.caps.max_partial_rows:
+            raise ValueError(
+                "workspace max_partial_rows "
+                f"{contract.max_partial_rows} exceeds arena max_partial_rows {self.caps.max_partial_rows}"
+            )
+        if contract.num_q_heads > self.caps.num_q_heads:
+            raise ValueError(
+                f"workspace num_q_heads {contract.num_q_heads} exceeds arena num_q_heads {self.caps.num_q_heads}"
+            )
+        if contract.num_kv_heads > self.caps.num_kv_heads:
+            raise ValueError(
+                f"workspace num_kv_heads {contract.num_kv_heads} exceeds arena num_kv_heads {self.caps.num_kv_heads}"
+            )
+        if contract.head_dim_qk > self.caps.head_dim_qk:
+            raise ValueError(
+                f"workspace head_dim_qk {contract.head_dim_qk} exceeds arena head_dim_qk {self.caps.head_dim_qk}"
+            )
+        if contract.head_dim_vo > self.caps.max_head_dim_vo:
+            raise ValueError(
+                f"workspace head_dim_vo {contract.head_dim_vo} exceeds arena max_head_dim_vo {self.caps.max_head_dim_vo}"
+            )
+
+        plan_q = _shape_only_cuda_tensor(
+            (contract.max_total_q, contract.num_q_heads, contract.head_dim_qk),
+            dtype=self.caps.dtype,
+            device=self.caps.device,
+        )
+        plan_output = _shape_only_cuda_tensor(
+            (contract.max_total_q, contract.num_q_heads, contract.head_dim_vo),
+            dtype=self.caps.dtype,
+            device=self.caps.device,
+        )
+        plan_k_cache = _shape_only_cuda_tensor(
+            (
+                contract.num_cache_pages,
+                self.caps.page_size,
+                contract.num_kv_heads,
+                contract.head_dim_qk,
+            ),
+            dtype=self.caps.kv_dtype,
+            device=self.caps.device,
+        )
+        plan_v_cache = _shape_only_cuda_tensor(
+            (
+                contract.num_cache_pages,
+                self.caps.page_size,
+                contract.num_kv_heads,
+                contract.head_dim_vo,
+            ),
+            dtype=self.caps.kv_dtype,
+            device=self.caps.device,
+        )
+        workspace = PagedAttentionWorkspace(
+            arena=self,
+            contract=contract,
+            mode=contract.mode,
+            device=self.caps.device,
+            dtype=self.caps.dtype,
+            kv_dtype=self.caps.kv_dtype,
+            num_q_heads=contract.num_q_heads,
+            num_kv_heads=contract.num_kv_heads,
+            head_dim_qk=contract.head_dim_qk,
+            head_dim_vo=contract.head_dim_vo,
+            page_size=self.caps.page_size,
+            use_cuda_graph=use_cuda_graph,
+            fixed_capacity=True,
+            _plan_q=plan_q,
+            _plan_output=plan_output,
+            _plan_k_cache=plan_k_cache,
+            _plan_v_cache=plan_v_cache,
+            _planner_budget=PagedPlanBudget(
+                max_total_q=contract.max_total_q,
+                max_batch=contract.max_batch,
+                max_page_table_width=contract.max_page_table_width,
+                max_work_items=contract.max_work_items,
+                max_partial_rows=contract.max_partial_rows,
+            ),
+        )
+        workspace._allocate_runtime_buffers(
+            work_items_capacity=contract.max_work_items,
+            block_valid_capacity=contract.max_work_items,
+            total_q_capacity=contract.max_total_q,
+            batch_capacity=contract.max_batch,
+            page_table_width_capacity=contract.max_page_table_width,
+            partial_rows_capacity=contract.max_partial_rows,
+        )
+        return workspace
+
+
 @dataclass(kw_only=True)
 class PagedAttentionWorkspace:
+    arena: PagedAttentionArena | None = None
+    contract: PagedAttentionWorkspaceContract | None = None
     mode: Literal["decode", "extend", "verify"]
     device: torch.device
     dtype: torch.dtype
@@ -62,7 +441,6 @@ class PagedAttentionWorkspace:
     num_kv_heads: int
     head_dim_qk: int
     head_dim_vo: int
-    attn_mode: Literal["default", "turbo"] | None = None
     page_size: int = 64
     use_cuda_graph: bool = False
     fixed_capacity: bool = False
@@ -72,6 +450,7 @@ class PagedAttentionWorkspace:
     merge_indptr: torch.Tensor | None = None
     o_indptr: torch.Tensor | None = None
     kv_chunk_size_ptr: torch.Tensor | None = None
+    kv_window_start_tokens: torch.Tensor | None = None
     total_num_rows_ptr: torch.Tensor | None = None
     block_valid_mask: torch.Tensor | None = None
     page_table: torch.Tensor | None = None
@@ -86,6 +465,8 @@ class PagedAttentionWorkspace:
     _plan_v_cache: torch.Tensor | None = None
     _plan: PagedPlan | None = None
     _planner_budget: PagedPlanBudget | None = None
+    shared_arena: torch.Tensor | None = None
+    shared_arena_nbytes: int = 0
 
     # Pre-compiled kernel state (set by compile_paged_kernels in api.py).
     _compiled_forward: object | None = None
@@ -96,9 +477,13 @@ class PagedAttentionWorkspace:
     _decode_graph_max_chunks_per_req: int | None = None
     _use_regular_decode_graph_replay: bool = False
     _decode_graph_metadata_captured_in_graph: bool = False
-    _live_plane_tma_desc_cache: dict[tuple[int, int, tuple[int, ...], tuple[int, ...], int, int], tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor]] = field(
-        default_factory=dict
-    )
+    _prefill_graph_max_q_tiles_per_req: int | None = None
+    _prefill_graph_max_chunks_per_q_tile: int | None = None
+    _prefill_graph_max_q_rows_per_req: int | None = None
+    _live_plane_tma_desc_cache: dict[
+        tuple[int, int, tuple[int, ...], tuple[int, ...], int, int],
+        tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor],
+    ] = field(default_factory=dict)
 
     @staticmethod
     def eager_extend_work_items_capacity(
@@ -130,7 +515,6 @@ class PagedAttentionWorkspace:
         max_total_q: int,
         num_cache_pages: int,
         use_cuda_graph: bool = False,
-        attn_mode: Literal["default", "turbo"] | None = None,
     ) -> PagedAttentionWorkspace:
         device = _canonical_device(device)
         if max_total_q <= 0:
@@ -166,7 +550,6 @@ class PagedAttentionWorkspace:
             num_kv_heads=num_kv_heads,
             head_dim_qk=head_dim_qk,
             head_dim_vo=head_dim_vo,
-            attn_mode=attn_mode,
             page_size=page_size,
             use_cuda_graph=use_cuda_graph,
             _plan_q=plan_q,
@@ -195,40 +578,38 @@ class PagedAttentionWorkspace:
         max_partial_rows: int,
         num_cache_pages: int,
         use_cuda_graph: bool = False,
-        attn_mode: Literal["default", "turbo"] | None = None,
     ) -> PagedAttentionWorkspace:
-        workspace = cls.for_contract(
-            mode=mode,
+        device = _canonical_device(device)
+        caps = PagedAttentionArenaCaps(
             device=device,
             dtype=dtype,
             kv_dtype=kv_dtype,
             num_q_heads=num_q_heads,
             num_kv_heads=num_kv_heads,
             head_dim_qk=head_dim_qk,
-            head_dim_vo=head_dim_vo,
+            max_head_dim_vo=head_dim_vo,
             page_size=page_size,
             max_total_q=max_total_q,
-            num_cache_pages=num_cache_pages,
-            use_cuda_graph=use_cuda_graph,
-            attn_mode=attn_mode,
+            max_batch=max_batch,
+            max_page_table_width=max_page_table_width,
+            max_work_items=max_work_items,
+            max_partial_rows=max_partial_rows,
         )
-        workspace.fixed_capacity = True
-        workspace._planner_budget = PagedPlanBudget(
+        arena = PagedAttentionArena.allocate(caps)
+        contract = PagedAttentionWorkspaceContract(
+            mode=mode,
             max_total_q=int(max_total_q),
             max_batch=int(max_batch),
             max_page_table_width=int(max_page_table_width),
             max_work_items=int(max_work_items),
             max_partial_rows=int(max_partial_rows),
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim_qk,
+            head_dim_vo=head_dim_vo,
+            num_cache_pages=num_cache_pages,
         )
-        workspace._allocate_runtime_buffers(
-            work_items_capacity=int(max_work_items),
-            block_valid_capacity=int(max_work_items),
-            total_q_capacity=int(max_total_q),
-            batch_capacity=int(max_batch),
-            page_table_width_capacity=int(max_page_table_width),
-            partial_rows_capacity=int(max_partial_rows),
-        )
-        return workspace
+        return arena.make_workspace(contract, use_cuda_graph=use_cuda_graph)
 
     @classmethod
     def for_eager_extend_capacity(
@@ -248,7 +629,6 @@ class PagedAttentionWorkspace:
         max_page_table_width: int,
         num_cache_pages: int,
         use_cuda_graph: bool = False,
-        attn_mode: Literal["default", "turbo"] | None = None,
     ) -> PagedAttentionWorkspace:
         return cls.for_fixed_capacity(
             mode=mode,
@@ -271,7 +651,6 @@ class PagedAttentionWorkspace:
             max_partial_rows=0,
             num_cache_pages=num_cache_pages,
             use_cuda_graph=use_cuda_graph,
-            attn_mode=attn_mode,
         )
 
     @classmethod
@@ -283,10 +662,11 @@ class PagedAttentionWorkspace:
         k_cache: torch.Tensor,
         v_cache: torch.Tensor,
         use_cuda_graph: bool = False,
-        attn_mode: Literal["default", "turbo"] | None = None,
     ) -> PagedAttentionWorkspace:
         if q.ndim != 3:
-            raise ValueError(f"q must have shape [total_q, q_heads, head_dim], got {tuple(q.shape)}")
+            raise ValueError(
+                f"q must have shape [total_q, q_heads, head_dim], got {tuple(q.shape)}"
+            )
         if k_cache.ndim != 4 or v_cache.ndim != 4:
             raise ValueError("k_cache and v_cache must be rank-4 paged tensors")
         return cls.for_contract(
@@ -302,7 +682,6 @@ class PagedAttentionWorkspace:
             max_total_q=int(q.shape[0]),
             num_cache_pages=int(k_cache.shape[0]),
             use_cuda_graph=use_cuda_graph,
-            attn_mode=attn_mode,
         )
 
     @property
@@ -336,7 +715,12 @@ class PagedAttentionWorkspace:
     @staticmethod
     def _plan_has_regular_decode_graph_grid(plan: PagedPlan) -> bool:
         batch = int(plan.page_table_shape[0])
-        if batch <= 0 or plan.mode != "decode" or not plan.enable_cuda_graph or not plan.split_kv:
+        if (
+            batch <= 0
+            or plan.mode != "decode"
+            or not plan.enable_cuda_graph
+            or not plan.split_kv
+        ):
             return False
         if int(plan.total_q) != batch:
             return False
@@ -364,12 +748,22 @@ class PagedAttentionWorkspace:
         *,
         fixed_split_size: int | None = None,
         disable_split_kv: bool = False,
+        window_left: int = -1,
     ) -> PagedAttentionWorkspace:
         with record_function(f"paged_workspace.prepare.{self.mode}"):
+            if window_left < -1:
+                raise ValueError(
+                    "window_left must be -1 for full attention or a non-negative token count"
+                )
             if self.use_cuda_graph and torch.cuda.is_current_stream_capturing():
                 if self._plan is None:
                     raise RuntimeError(
                         "graph-mode paged workspace must be prepared before CUDA graph capture"
+                    )
+                if int(window_left) != int(self._plan.window_left):
+                    raise ValueError(
+                        f"captured paged attention graph was prepared with window_left={self._plan.window_left}, "
+                        f"got window_left={int(window_left)}"
                     )
                 with record_function("paged_workspace.copy_runtime_metadata.capture"):
                     self._copy_runtime_metadata(page_table, cache_seqlens, cu_seqlens_q)
@@ -381,21 +775,30 @@ class PagedAttentionWorkspace:
                 and self._decode_graph_chunk_pages_lut is not None
                 and self._plan is not None
             ):
+                if int(window_left) != int(self._plan.window_left):
+                    raise ValueError(
+                        f"decode graph replay workspace was prepared with window_left={self._plan.window_left}, "
+                        f"got window_left={int(window_left)}"
+                    )
                 with record_function("paged_workspace.copy_runtime_metadata"):
                     self._copy_runtime_metadata(page_table, cache_seqlens, cu_seqlens_q)
                 if not self._decode_graph_metadata_captured_in_graph:
-                    with record_function("paged_workspace.update_decode_graph_replay_metadata"):
+                    with record_function(
+                        "paged_workspace.update_decode_graph_replay_metadata"
+                    ):
                         self.update_decode_graph_replay_metadata_from_runtime_cache_seqlens()
                 return self
 
             with record_function("paged_workspace.infer_mode"):
                 inferred_mode = infer_paged_mode(cu_seqlens_q)
-            if inferred_mode != self.mode and not (
-                self.mode == "extend" and inferred_mode == "decode"
-            ) and not (
-                self.mode == "verify" and inferred_mode == "extend"
+            if (
+                inferred_mode != self.mode
+                and not (self.mode == "extend" and inferred_mode == "decode")
+                and not (self.mode == "verify" and inferred_mode == "extend")
             ):
-                raise ValueError(f"workspace mode {self.mode} does not match prepared mode {inferred_mode}")
+                raise ValueError(
+                    f"workspace mode {self.mode} does not match prepared mode {inferred_mode}"
+                )
             active_total_q = int(cu_seqlens_q[-1].item())
             with record_function("paged_workspace.ensure_plan_contract"):
                 self._ensure_plan_contract(active_total_q)
@@ -416,8 +819,11 @@ class PagedAttentionWorkspace:
                     cache_seqlens,
                     cu_seqlens_q,
                     mode=self.mode,
-                    fixed_split_size=-1 if fixed_split_size is None else int(fixed_split_size),
+                    fixed_split_size=-1
+                    if fixed_split_size is None
+                    else int(fixed_split_size),
                     disable_split_kv=disable_split_kv,
+                    window_left=int(window_left),
                     enable_cuda_graph=self.use_cuda_graph,
                     graph_chunk_policy=self.use_cuda_graph,
                     plan_budget=(
@@ -454,14 +860,27 @@ class PagedAttentionWorkspace:
             raise RuntimeError("decode graph workspace is missing cache_seqlens")
         if self.request_indices is None:
             raise RuntimeError("decode graph workspace is missing request indices")
+        if self.qo_tile_indices is None or self.kv_tile_indices is None:
+            raise RuntimeError("decode graph workspace is missing tile indices")
         if self.merge_indptr is None or self.o_indptr is None:
             raise RuntimeError("decode graph workspace is missing indptr buffers")
         if self.kv_chunk_size_ptr is None:
             raise RuntimeError("decode graph workspace is missing kv_chunk_size_ptr")
+        if self.total_num_rows_ptr is None:
+            raise RuntimeError("decode graph workspace is missing total_num_rows_ptr")
         if self.block_valid_mask is None:
             raise RuntimeError("decode graph workspace is missing block_valid_mask")
+        if self.kv_window_start_tokens is None:
+            raise RuntimeError(
+                "decode graph workspace is missing kv_window_start_tokens"
+            )
+        if self._plan is None:
+            raise RuntimeError("decode graph workspace has not been prepared")
 
-        self._validate_decode_graph_replay_capacity(batch=int(self.cache_seqlens.shape[0]))
+        self._validate_decode_graph_replay_capacity(
+            batch=int(self.cache_seqlens.shape[0])
+        )
+        window_page_span = self._window_page_span_from_plan(self._plan)
 
         if self._use_regular_decode_graph_replay:
             from .graph_replay import update_regular_decode_graph_chunk_metadata
@@ -477,14 +896,20 @@ class PagedAttentionWorkspace:
                 max_cache_pages.to(torch.int64).view(1),
             )
             kv_chunk_size = (decode_chunk_pages * self.page_size).to(torch.int32)
-            max_chunks_per_req = int(self.request_indices.shape[0] // self.cache_seqlens.shape[0])
+            max_chunks_per_req = int(
+                self.request_indices.shape[0] // self.cache_seqlens.shape[0]
+            )
             update_regular_decode_graph_chunk_metadata(
                 cache_seqlens=self.cache_seqlens,
                 merge_indptr=self.merge_indptr,
                 o_indptr=self.o_indptr,
                 kv_chunk_size_ptr=self.kv_chunk_size_ptr,
                 kv_chunk_size=kv_chunk_size,
+                kv_window_start_tokens=self.kv_window_start_tokens,
                 max_chunks_per_req=max_chunks_per_req,
+                page_size=self.page_size,
+                window_page_span=window_page_span,
+                window_left=int(self._plan.window_left),
             )
         else:
             from .graph_replay import update_decode_graph_chunk_metadata
@@ -492,13 +917,56 @@ class PagedAttentionWorkspace:
             update_decode_graph_chunk_metadata(
                 cache_seqlens=self.cache_seqlens,
                 request_indices=self.request_indices,
+                qo_tile_indices=self.qo_tile_indices,
+                kv_tile_indices=self.kv_tile_indices,
                 merge_indptr=self.merge_indptr,
                 o_indptr=self.o_indptr,
                 block_valid_mask=self.block_valid_mask,
                 kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+                kv_window_start_tokens=self.kv_window_start_tokens,
                 decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
                 page_size=self.page_size,
+                window_page_span=window_page_span,
+                window_left=int(self._plan.window_left),
             )
+        if not torch.cuda.is_current_stream_capturing():
+            self.total_num_rows_ptr[0] = int(self._plan.total_q)
+        return self
+
+    def update_prefill_graph_replay_metadata(
+        self,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        *,
+        window_left: int = -1,
+    ) -> PagedAttentionWorkspace:
+        if not self.use_cuda_graph:
+            raise RuntimeError(
+                "update_prefill_graph_replay_metadata is only valid for graph-mode workspaces"
+            )
+        if self.mode not in ("extend", "verify"):
+            raise RuntimeError(
+                "update_prefill_graph_replay_metadata is only valid for extend/verify workspaces"
+            )
+        if self._plan is None:
+            raise RuntimeError("prefill graph workspace has not been prepared")
+        if int(window_left) != int(self._plan.window_left):
+            raise ValueError(
+                f"prefill graph replay workspace was prepared with window_left={self._plan.window_left}, "
+                f"got window_left={int(window_left)}"
+            )
+        if self.page_table is None:
+            raise RuntimeError("prefill graph workspace is missing page_table")
+        if self.cache_seqlens is None:
+            raise RuntimeError("prefill graph workspace is missing cache_seqlens")
+        if self.cu_seqlens_q is None:
+            raise RuntimeError("prefill graph workspace is missing cu_seqlens_q")
+
+        with record_function("paged_workspace.copy_runtime_metadata"):
+            self._copy_runtime_metadata(page_table, cache_seqlens, cu_seqlens_q)
+        with record_function("paged_workspace.update_prefill_graph_replay_metadata"):
+            self._update_prefill_graph_replay_metadata_from_runtime()
         return self
 
     def prepare_for_cuda_graph_replay(
@@ -511,7 +979,9 @@ class PagedAttentionWorkspace:
         disable_split_kv: bool = False,
     ) -> PagedAttentionWorkspace:
         if not self.use_cuda_graph:
-            raise RuntimeError("prepare_for_cuda_graph_replay is only valid for graph-mode workspaces")
+            raise RuntimeError(
+                "prepare_for_cuda_graph_replay is only valid for graph-mode workspaces"
+            )
         return self.prepare(
             page_table,
             cache_seqlens,
@@ -527,17 +997,27 @@ class PagedAttentionWorkspace:
         cu_seqlens_q: torch.Tensor,
     ) -> PagedAttentionWorkspace:
         if not self.use_cuda_graph:
-            raise RuntimeError("bind_cuda_graph_runtime_metadata is only valid for graph-mode workspaces")
+            raise RuntimeError(
+                "bind_cuda_graph_runtime_metadata is only valid for graph-mode workspaces"
+            )
         # Decode graph replay already selected the workspace by mode, so avoid
         # re-reading cu_seqlens_q back to the CPU just to rediscover q_len=1.
-        inferred_mode = self.mode if self.mode == "decode" else infer_paged_mode(cu_seqlens_q)
-        if inferred_mode != self.mode and not (
-            self.mode == "extend" and inferred_mode == "decode"
-        ) and not (
-            self.mode == "verify" and inferred_mode == "extend"
+        inferred_mode = (
+            self.mode if self.mode == "decode" else infer_paged_mode(cu_seqlens_q)
+        )
+        if (
+            inferred_mode != self.mode
+            and not (self.mode == "extend" and inferred_mode == "decode")
+            and not (self.mode == "verify" and inferred_mode == "extend")
         ):
-            raise ValueError(f"workspace mode {self.mode} does not match bound mode {inferred_mode}")
-        if page_table.device != self.device or cache_seqlens.device != self.device or cu_seqlens_q.device != self.device:
+            raise ValueError(
+                f"workspace mode {self.mode} does not match bound mode {inferred_mode}"
+            )
+        if (
+            page_table.device != self.device
+            or cache_seqlens.device != self.device
+            or cu_seqlens_q.device != self.device
+        ):
             raise ValueError("bound graph metadata must stay on the workspace device")
         self.page_table = page_table
         self.cache_seqlens = cache_seqlens
@@ -551,16 +1031,38 @@ class PagedAttentionWorkspace:
         total_q_capacity: int,
         max_page_table_width: int,
         max_cache_page_count: int,
+        window_left: int = -1,
     ) -> PagedAttentionWorkspace:
         if not self.use_cuda_graph:
-            raise RuntimeError("prepare_decode_graph_replay_state is only valid for graph-mode workspaces")
+            raise RuntimeError(
+                "prepare_decode_graph_replay_state is only valid for graph-mode workspaces"
+            )
         if self.mode != "decode":
-            raise RuntimeError("prepare_decode_graph_replay_state is only valid for decode workspaces")
+            raise RuntimeError(
+                "prepare_decode_graph_replay_state is only valid for decode workspaces"
+            )
         if max_cache_page_count <= 0:
             raise ValueError("max_cache_page_count must be positive")
+        if window_left < -1:
+            raise ValueError(
+                "window_left must be -1 for full attention or a non-negative token count"
+            )
 
-        from .graph_replay import make_decode_chunk_pages_lut_tensor, summarize_decode_chunk_pages_lut
+        from .graph_replay import (
+            make_decode_chunk_pages_lut_tensor,
+            summarize_decode_chunk_pages_lut,
+        )
 
+        max_effective_kv_pages = int(max_cache_page_count)
+        if window_left >= 0:
+            max_effective_kv_pages = min(
+                max_effective_kv_pages,
+                max(
+                    1,
+                    (int(window_left) + self.page_size + self.page_size - 1)
+                    // self.page_size,
+                ),
+            )
         try:
             decode_chunk_pages_lut = build_decode_chunk_pages_lut(
                 q_dtype=self.dtype,
@@ -570,7 +1072,7 @@ class PagedAttentionWorkspace:
                 head_dim_qk=self.head_dim_qk,
                 head_dim_vo=self.head_dim_vo,
                 gqa_group_size=self.num_q_heads // self.num_kv_heads,
-                max_effective_kv_pages=max_cache_page_count,
+                max_effective_kv_pages=max_effective_kv_pages,
             )
         except KeyError:
             self._decode_graph_chunk_pages_lut = None
@@ -582,22 +1084,88 @@ class PagedAttentionWorkspace:
                 total_q_capacity=total_q_capacity,
                 max_page_table_width=max_page_table_width,
                 max_cache_seqlen=max_cache_page_count * self.page_size,
+                window_left=window_left,
             )
             return self
-        worst_page_count, max_chunks_per_req = summarize_decode_chunk_pages_lut(decode_chunk_pages_lut)
+        worst_page_count, max_chunks_per_req = summarize_decode_chunk_pages_lut(
+            decode_chunk_pages_lut
+        )
         self._decode_graph_chunk_pages_lut = make_decode_chunk_pages_lut_tensor(
             decode_chunk_pages_lut,
             device=self.device,
         )
         self._decode_graph_max_chunks_per_req = int(max_chunks_per_req)
-        self._use_regular_decode_graph_replay = self.kv_dtype == torch.bfloat16 and batch >= 4
+        self._use_regular_decode_graph_replay = False
+        capacity_cache_seqlen = worst_page_count * self.page_size
+        if window_left >= 0:
+            capacity_cache_seqlen = max_cache_page_count * self.page_size - 1
         self.prepare_for_capacity(
             batch=batch,
             total_q_capacity=total_q_capacity,
             max_page_table_width=max_page_table_width,
-            max_cache_seqlen=worst_page_count * self.page_size,
+            max_cache_seqlen=capacity_cache_seqlen,
+            window_left=window_left,
         )
         self._validate_decode_graph_replay_capacity(batch=batch)
+        return self
+
+    def prepare_prefill_graph_replay_state(
+        self,
+        *,
+        batch: int,
+        total_q_capacity: int,
+        max_page_table_width: int,
+        max_cache_seqlen: int,
+        cu_seqlens_q: torch.Tensor,
+        window_left: int = -1,
+    ) -> PagedAttentionWorkspace:
+        if not self.use_cuda_graph:
+            raise RuntimeError(
+                "prepare_prefill_graph_replay_state is only valid for graph-mode workspaces"
+            )
+        if self.mode not in ("extend", "verify"):
+            raise RuntimeError(
+                "prepare_prefill_graph_replay_state is only valid for extend/verify workspaces"
+            )
+        if batch <= 0:
+            raise ValueError("batch must be positive")
+        if total_q_capacity <= 0:
+            raise ValueError("total_q_capacity must be positive")
+        if max_page_table_width <= 0:
+            raise ValueError("max_page_table_width must be positive")
+        if max_cache_seqlen <= 0:
+            raise ValueError("max_cache_seqlen must be positive")
+        if window_left < -1:
+            raise ValueError(
+                "window_left must be -1 for full attention or a non-negative token count"
+            )
+        if tuple(cu_seqlens_q.shape) != (int(batch) + 1,):
+            raise ValueError("cu_seqlens_q shape must match the graph batch")
+
+        max_cache_seqlens = torch.full(
+            (batch,),
+            int(max_cache_seqlen),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        num_cache_pages = (
+            int(self._plan_k_cache.shape[0]) if self._plan_k_cache is not None else 0
+        )
+        if num_cache_pages <= 0:
+            raise RuntimeError("paged workspace planning contract is not initialized")
+        max_page_ids = torch.arange(
+            max_page_table_width, dtype=torch.int32, device=self.device
+        )
+        max_page_table = (
+            (max_page_ids % num_cache_pages).unsqueeze(0).expand(batch, -1).contiguous()
+        )
+        self.prepare(
+            max_page_table,
+            max_cache_seqlens,
+            cu_seqlens_q,
+            window_left=window_left,
+        )
+        self._cache_prefill_graph_replay_shape_from_plan()
         return self
 
     def prepare_for_capacity(
@@ -607,6 +1175,7 @@ class PagedAttentionWorkspace:
         total_q_capacity: int,
         max_page_table_width: int,
         max_cache_seqlen: int,
+        window_left: int = -1,
     ) -> PagedAttentionWorkspace:
         if batch <= 0:
             raise ValueError("batch must be positive")
@@ -623,16 +1192,27 @@ class PagedAttentionWorkspace:
             dtype=torch.int32,
             device=self.device,
         )
-        num_cache_pages = int(self._plan_k_cache.shape[0]) if self._plan_k_cache is not None else 0
+        num_cache_pages = (
+            int(self._plan_k_cache.shape[0]) if self._plan_k_cache is not None else 0
+        )
         if num_cache_pages <= 0:
             raise RuntimeError("paged workspace planning contract is not initialized")
-        max_page_ids = torch.arange(max_page_table_width, dtype=torch.int32, device=self.device)
-        max_page_table = (max_page_ids % num_cache_pages).unsqueeze(0).expand(batch, -1).contiguous()
+        max_page_ids = torch.arange(
+            max_page_table_width, dtype=torch.int32, device=self.device
+        )
+        max_page_table = (
+            (max_page_ids % num_cache_pages).unsqueeze(0).expand(batch, -1).contiguous()
+        )
         max_cu_seqlens_q = self._build_capacity_cu_seqlens_q(
             batch=batch,
             total_q_capacity=total_q_capacity,
         )
-        return self.prepare(max_page_table, max_cache_seqlens, max_cu_seqlens_q)
+        return self.prepare(
+            max_page_table,
+            max_cache_seqlens,
+            max_cu_seqlens_q,
+            window_left=window_left,
+        )
 
     def _build_capacity_cu_seqlens_q(
         self,
@@ -653,7 +1233,11 @@ class PagedAttentionWorkspace:
         return cu_seqlens_q
 
     def _ensure_plan_contract(self, active_total_q: int) -> None:
-        if self._plan_q is None or self._plan_k_cache is None or self._plan_v_cache is None:
+        if (
+            self._plan_q is None
+            or self._plan_k_cache is None
+            or self._plan_v_cache is None
+        ):
             raise RuntimeError("paged workspace planning contract is not initialized")
         if active_total_q <= int(self._plan_q.shape[0]):
             return
@@ -678,9 +1262,13 @@ class PagedAttentionWorkspace:
         req_pool_indices: torch.Tensor,
     ) -> PagedAttentionWorkspace:
         if not self.use_cuda_graph:
-            raise RuntimeError("update_decode_graph_replay_metadata is only valid for graph-mode workspaces")
+            raise RuntimeError(
+                "update_decode_graph_replay_metadata is only valid for graph-mode workspaces"
+            )
         if self.mode != "decode":
-            raise RuntimeError("update_decode_graph_replay_metadata is only valid for decode workspaces")
+            raise RuntimeError(
+                "update_decode_graph_replay_metadata is only valid for decode workspaces"
+            )
         if self._decode_graph_chunk_pages_lut is None:
             raise RuntimeError("decode graph replay policy has not been prepared")
         if self.page_table is None:
@@ -691,14 +1279,27 @@ class PagedAttentionWorkspace:
             raise RuntimeError("decode graph workspace is missing cu_seqlens_q")
         if self.request_indices is None:
             raise RuntimeError("decode graph workspace is missing request indices")
+        if self.qo_tile_indices is None or self.kv_tile_indices is None:
+            raise RuntimeError("decode graph workspace is missing tile indices")
         if self.block_valid_mask is None:
             raise RuntimeError("decode graph workspace is missing block_valid_mask")
         if self.merge_indptr is None or self.o_indptr is None:
             raise RuntimeError("decode graph workspace is missing indptr buffers")
         if self.kv_chunk_size_ptr is None:
             raise RuntimeError("decode graph workspace is missing kv_chunk_size_ptr")
+        if self.total_num_rows_ptr is None:
+            raise RuntimeError("decode graph workspace is missing total_num_rows_ptr")
+        if self.kv_window_start_tokens is None:
+            raise RuntimeError(
+                "decode graph workspace is missing kv_window_start_tokens"
+            )
+        if self._plan is None:
+            raise RuntimeError("decode graph workspace has not been prepared")
 
-        self._validate_decode_graph_replay_capacity(batch=int(self.cache_seqlens.shape[0]))
+        self._validate_decode_graph_replay_capacity(
+            batch=int(self.cache_seqlens.shape[0])
+        )
+        window_page_span = self._window_page_span_from_plan(self._plan)
 
         if self._use_regular_decode_graph_replay:
             from .graph_replay import update_regular_decode_graph_replay_metadata
@@ -711,8 +1312,11 @@ class PagedAttentionWorkspace:
                 merge_indptr=self.merge_indptr,
                 o_indptr=self.o_indptr,
                 kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+                kv_window_start_tokens=self.kv_window_start_tokens,
                 decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
                 page_size=self.page_size,
+                window_page_span=window_page_span,
+                window_left=int(self._plan.window_left),
             )
         else:
             from .graph_replay import update_decode_graph_replay_metadata
@@ -723,13 +1327,20 @@ class PagedAttentionWorkspace:
                 page_table=self.page_table,
                 cache_seqlens=self.cache_seqlens,
                 request_indices=self.request_indices,
+                qo_tile_indices=self.qo_tile_indices,
+                kv_tile_indices=self.kv_tile_indices,
                 merge_indptr=self.merge_indptr,
                 o_indptr=self.o_indptr,
                 block_valid_mask=self.block_valid_mask,
                 kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+                kv_window_start_tokens=self.kv_window_start_tokens,
                 decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
                 page_size=self.page_size,
+                window_page_span=window_page_span,
+                window_left=int(self._plan.window_left),
             )
+        if not torch.cuda.is_current_stream_capturing():
+            self.total_num_rows_ptr[0] = int(self._plan.total_q)
         return self
 
     @torch._dynamo.disable
@@ -742,6 +1353,7 @@ class PagedAttentionWorkspace:
         output: torch.Tensor,
         k_descale: torch.Tensor | None = None,
         v_descale: torch.Tensor | None = None,
+        attention_sink_bias: torch.Tensor | None = None,
         prepare_decode_graph_metadata: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from .api import paged_attention_forward
@@ -756,14 +1368,20 @@ class PagedAttentionWorkspace:
             )
         if prepare_decode_graph_metadata:
             if not self.use_cuda_graph:
-                raise RuntimeError("prepare_decode_graph_metadata requires a graph-mode workspace")
+                raise RuntimeError(
+                    "prepare_decode_graph_metadata requires a graph-mode workspace"
+                )
             if self.mode != "decode":
-                raise RuntimeError("prepare_decode_graph_metadata is only valid for decode workspaces")
+                raise RuntimeError(
+                    "prepare_decode_graph_metadata is only valid for decode workspaces"
+                )
             if self._decode_graph_chunk_pages_lut is None or self._plan is None:
                 raise RuntimeError(
                     "prepare_decode_graph_metadata requires a decode replay-state workspace"
                 )
-            with record_function("paged_workspace.capture_decode_graph_replay_metadata"):
+            with record_function(
+                "paged_workspace.capture_decode_graph_replay_metadata"
+            ):
                 self.update_decode_graph_replay_metadata_from_runtime_cache_seqlens()
             if torch.cuda.is_current_stream_capturing():
                 self._decode_graph_metadata_captured_in_graph = True
@@ -776,6 +1394,7 @@ class PagedAttentionWorkspace:
             output=output,
             k_descale=k_descale,
             v_descale=v_descale,
+            attention_sink_bias=attention_sink_bias,
         )
         return out, lse
 
@@ -790,20 +1409,32 @@ class PagedAttentionWorkspace:
         k_cache: torch.Tensor,
         v_cache: torch.Tensor,
     ) -> None:
-        if q.device != self.device or k_cache.device != self.device or v_cache.device != self.device:
+        if (
+            q.device != self.device
+            or k_cache.device != self.device
+            or v_cache.device != self.device
+        ):
             raise ValueError("workspace inputs must stay on the workspace device")
         if q.dtype != self.dtype:
             raise TypeError(f"workspace expects q dtype {self.dtype}, got {q.dtype}")
         if k_cache.dtype != self.kv_dtype or v_cache.dtype != self.kv_dtype:
-            raise TypeError(f"workspace expects kv dtype {self.kv_dtype}, got {k_cache.dtype}/{v_cache.dtype}")
+            raise TypeError(
+                f"workspace expects kv dtype {self.kv_dtype}, got {k_cache.dtype}/{v_cache.dtype}"
+            )
         if tuple(q.shape[1:]) != (self.num_q_heads, self.head_dim_qk):
             raise ValueError(
                 "q shape does not match the workspace contract: "
                 f"expected (*, {self.num_q_heads}, {self.head_dim_qk}), got {tuple(q.shape)}"
             )
-        if int(k_cache.shape[1]) != self.page_size or int(v_cache.shape[1]) != self.page_size:
+        if (
+            int(k_cache.shape[1]) != self.page_size
+            or int(v_cache.shape[1]) != self.page_size
+        ):
             raise ValueError(f"workspace expects page_size={self.page_size}")
-        if int(k_cache.shape[2]) != self.num_kv_heads or int(v_cache.shape[2]) != self.num_kv_heads:
+        if (
+            int(k_cache.shape[2]) != self.num_kv_heads
+            or int(v_cache.shape[2]) != self.num_kv_heads
+        ):
             raise ValueError("kv head count does not match the workspace contract")
         if int(k_cache.shape[3]) != self.head_dim_qk:
             raise ValueError("k_cache head_dim does not match the workspace contract")
@@ -818,12 +1449,20 @@ class PagedAttentionWorkspace:
         page_table_width_needed = int(plan.page_table_shape[1])
         partial_rows_needed = int(plan.total_num_partial_rows) if plan.split_kv else 0
 
-        work_items_capacity = 0 if self.request_indices is None else int(self.request_indices.shape[0])
-        block_valid_capacity = 0 if self.block_valid_mask is None else int(self.block_valid_mask.shape[0])
+        work_items_capacity = (
+            0 if self.request_indices is None else int(self.request_indices.shape[0])
+        )
+        block_valid_capacity = (
+            0 if self.block_valid_mask is None else int(self.block_valid_mask.shape[0])
+        )
         total_q_capacity = 0 if self.lse is None else int(self.lse.shape[1])
         batch_capacity = 0 if self.o_indptr is None else int(self.o_indptr.shape[0] - 1)
-        page_table_width_capacity = 0 if self.page_table is None else int(self.page_table.shape[1])
-        partial_rows_capacity = 0 if self.tmp_output is None else int(self.tmp_output.shape[0])
+        page_table_width_capacity = (
+            0 if self.page_table is None else int(self.page_table.shape[1])
+        )
+        partial_rows_capacity = (
+            0 if self.tmp_output is None else int(self.tmp_output.shape[0])
+        )
 
         needs_growth = (
             work_items_needed > work_items_capacity
@@ -837,7 +1476,14 @@ class PagedAttentionWorkspace:
             return
         if self.use_cuda_graph and self.request_indices is not None:
             raise ValueError(
-                "graph-mode paged workspace capacity exceeded; construct a larger workspace or capture a larger graph bucket"
+                "graph-mode paged workspace capacity exceeded; "
+                f"needed work_items={work_items_needed}, block_valid={block_valid_needed}, "
+                f"total_q={total_q_needed}, batch={batch_needed}, "
+                f"page_table_width={page_table_width_needed}, partial_rows={partial_rows_needed}; "
+                f"capacity work_items={work_items_capacity}, block_valid={block_valid_capacity}, "
+                f"total_q={total_q_capacity}, batch={batch_capacity}, "
+                f"page_table_width={page_table_width_capacity}, partial_rows={partial_rows_capacity}; "
+                "construct a larger workspace or capture a larger graph bucket"
             )
         if self.fixed_capacity and self.request_indices is not None:
             raise ValueError(
@@ -848,7 +1494,9 @@ class PagedAttentionWorkspace:
         block_valid_capacity = max(block_valid_capacity, block_valid_needed)
         total_q_capacity = max(total_q_capacity, total_q_needed)
         batch_capacity = max(batch_capacity, batch_needed)
-        page_table_width_capacity = max(page_table_width_capacity, page_table_width_needed)
+        page_table_width_capacity = max(
+            page_table_width_capacity, page_table_width_needed
+        )
         partial_rows_capacity = max(partial_rows_capacity, partial_rows_needed)
 
         self._allocate_runtime_buffers(
@@ -870,18 +1518,154 @@ class PagedAttentionWorkspace:
         page_table_width_capacity: int,
         partial_rows_capacity: int,
     ) -> None:
-        self.request_indices = torch.empty(work_items_capacity, dtype=torch.int32, device=self.device)
-        self.qo_tile_indices = torch.empty(work_items_capacity, dtype=torch.int32, device=self.device)
-        self.kv_tile_indices = torch.empty(work_items_capacity, dtype=torch.int32, device=self.device)
-        self.block_valid_mask = torch.empty(block_valid_capacity, dtype=torch.int32, device=self.device)
-        self.page_table = torch.empty(
-            (batch_capacity, page_table_width_capacity), dtype=torch.int32, device=self.device
+        if self.arena is not None:
+            if work_items_capacity > self.arena.caps.max_work_items:
+                raise ValueError("paged attention arena work-item capacity exceeded")
+            if block_valid_capacity > self.arena.caps.max_work_items:
+                raise ValueError("paged attention arena block-valid capacity exceeded")
+            if total_q_capacity > self.arena.caps.max_total_q:
+                raise ValueError("paged attention arena total-q capacity exceeded")
+            if batch_capacity > self.arena.caps.max_batch:
+                raise ValueError("paged attention arena batch capacity exceeded")
+            if page_table_width_capacity > self.arena.caps.max_page_table_width:
+                raise ValueError(
+                    "paged attention arena page-table width capacity exceeded"
+                )
+            if partial_rows_capacity > self.arena.caps.max_partial_rows:
+                raise ValueError("paged attention arena partial-row capacity exceeded")
+
+            self.shared_arena = self.arena.shared_arena
+            self.shared_arena_nbytes = self.arena.shared_arena_nbytes
+            assert self.shared_arena is not None
+            self.request_indices, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.request_indices_offset_bytes,
+                shape=(work_items_capacity,),
+                dtype=torch.int32,
+            )
+            self.qo_tile_indices, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.qo_tile_indices_offset_bytes,
+                shape=(work_items_capacity,),
+                dtype=torch.int32,
+            )
+            self.kv_tile_indices, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.kv_tile_indices_offset_bytes,
+                shape=(work_items_capacity,),
+                dtype=torch.int32,
+            )
+            self.block_valid_mask, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.block_valid_mask_offset_bytes,
+                shape=(block_valid_capacity,),
+                dtype=torch.int32,
+            )
+            self.page_table, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.page_table_offset_bytes,
+                shape=(batch_capacity, page_table_width_capacity),
+                dtype=torch.int32,
+            )
+            self.cache_seqlens, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.cache_seqlens_offset_bytes,
+                shape=(batch_capacity,),
+                dtype=torch.int32,
+            )
+            self.cu_seqlens_q, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.cu_seqlens_q_offset_bytes,
+                shape=(batch_capacity + 1,),
+                dtype=torch.int32,
+            )
+            self.merge_indptr, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.merge_indptr_offset_bytes,
+                shape=(total_q_capacity + 1,),
+                dtype=torch.int32,
+            )
+            self.o_indptr, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.o_indptr_offset_bytes,
+                shape=(batch_capacity + 1,),
+                dtype=torch.int32,
+            )
+            self.kv_chunk_size_ptr, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.kv_chunk_size_ptr_offset_bytes,
+                shape=(1,),
+                dtype=torch.int32,
+            )
+            self.kv_window_start_tokens, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.kv_window_start_tokens_offset_bytes,
+                shape=(batch_capacity,),
+                dtype=torch.int32,
+            )
+            self.total_num_rows_ptr, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.total_num_rows_ptr_offset_bytes,
+                shape=(1,),
+                dtype=torch.int32,
+            )
+            self.lse, _ = _materialize_arena_view(
+                self.shared_arena,
+                offset_bytes=self.arena.lse_offset_bytes,
+                shape=_paged_lse_storage_shape(total_q_capacity, self.num_q_heads),
+                dtype=torch.float32,
+            )
+            if partial_rows_capacity > 0:
+                self.tmp_output, _ = _materialize_arena_view(
+                    self.shared_arena,
+                    offset_bytes=self.arena.tmp_output_offset_bytes,
+                    shape=(partial_rows_capacity, self.num_q_heads, self.head_dim_vo),
+                    dtype=self.dtype,
+                )
+                self.tmp_lse, _ = _materialize_arena_view(
+                    self.shared_arena,
+                    offset_bytes=self.arena.tmp_lse_offset_bytes,
+                    shape=(partial_rows_capacity, self.num_q_heads),
+                    dtype=torch.float32,
+                )
+            else:
+                self.tmp_output = None
+                self.tmp_lse = None
+            return
+
+        self.request_indices = torch.empty(
+            work_items_capacity, dtype=torch.int32, device=self.device
         )
-        self.cache_seqlens = torch.empty(batch_capacity, dtype=torch.int32, device=self.device)
-        self.cu_seqlens_q = torch.empty(batch_capacity + 1, dtype=torch.int32, device=self.device)
-        self.merge_indptr = torch.empty(total_q_capacity + 1, dtype=torch.int32, device=self.device)
-        self.o_indptr = torch.empty(batch_capacity + 1, dtype=torch.int32, device=self.device)
+        self.qo_tile_indices = torch.empty(
+            work_items_capacity, dtype=torch.int32, device=self.device
+        )
+        self.kv_tile_indices = torch.empty(
+            work_items_capacity, dtype=torch.int32, device=self.device
+        )
+        self.block_valid_mask = torch.empty(
+            block_valid_capacity, dtype=torch.int32, device=self.device
+        )
+        self.page_table = torch.empty(
+            (batch_capacity, page_table_width_capacity),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self.cache_seqlens = torch.empty(
+            batch_capacity, dtype=torch.int32, device=self.device
+        )
+        self.cu_seqlens_q = torch.empty(
+            batch_capacity + 1, dtype=torch.int32, device=self.device
+        )
+        self.merge_indptr = torch.empty(
+            total_q_capacity + 1, dtype=torch.int32, device=self.device
+        )
+        self.o_indptr = torch.empty(
+            batch_capacity + 1, dtype=torch.int32, device=self.device
+        )
         self.kv_chunk_size_ptr = torch.empty(1, dtype=torch.int32, device=self.device)
+        self.kv_window_start_tokens = torch.empty(
+            batch_capacity, dtype=torch.int32, device=self.device
+        )
         self.total_num_rows_ptr = torch.empty(1, dtype=torch.int32, device=self.device)
         self.lse = torch.empty(
             _paged_lse_storage_shape(total_q_capacity, self.num_q_heads),
@@ -903,6 +1687,100 @@ class PagedAttentionWorkspace:
             self.tmp_output = None
             self.tmp_lse = None
 
+    def _cache_prefill_graph_replay_shape_from_plan(self) -> None:
+        if self._plan is None:
+            raise RuntimeError("prefill graph replay plan has not been prepared")
+        if self.mode not in ("extend", "verify") or not self.use_cuda_graph:
+            raise RuntimeError(
+                "prefill graph replay shape is only valid for graph extend/verify"
+            )
+        active_work_items = [
+            (request_idx, q_tile_idx, kv_tile_idx)
+            for request_idx, q_tile_idx, kv_tile_idx, valid in zip(
+                self._plan.request_indices,
+                self._plan.qo_tile_indices,
+                self._plan.kv_tile_indices,
+                self._plan.block_valid_mask,
+                strict=False,
+            )
+            if valid
+        ]
+        if not active_work_items:
+            raise RuntimeError("prefill graph replay plan contains no active work")
+        max_q_tiles_per_req = (
+            max(q_tile_idx for _, q_tile_idx, _ in active_work_items) + 1
+        )
+        max_chunks_per_q_tile = (
+            max(kv_tile_idx for _, _, kv_tile_idx in active_work_items) + 1
+        )
+        max_q_rows_per_req = max(
+            1,
+            (
+                int(max_q_tiles_per_req) * int(self._plan.cta_tile_q)
+                + int(self._plan.gqa_group_size)
+                - 1
+            )
+            // int(self._plan.gqa_group_size),
+        )
+        self._prefill_graph_max_q_tiles_per_req = int(max_q_tiles_per_req)
+        self._prefill_graph_max_chunks_per_q_tile = int(max_chunks_per_q_tile)
+        self._prefill_graph_max_q_rows_per_req = int(max_q_rows_per_req)
+
+    def _update_prefill_graph_replay_metadata_from_runtime(self) -> None:
+        if self._plan is None:
+            raise RuntimeError("prefill graph workspace has not been prepared")
+        if self.cache_seqlens is None:
+            raise RuntimeError("prefill graph workspace is missing cache_seqlens")
+        if self.cu_seqlens_q is None:
+            raise RuntimeError("prefill graph workspace is missing cu_seqlens_q")
+        if self.request_indices is None:
+            raise RuntimeError("prefill graph workspace is missing request indices")
+        if self.qo_tile_indices is None or self.kv_tile_indices is None:
+            raise RuntimeError("prefill graph workspace is missing tile indices")
+        if self.merge_indptr is None or self.o_indptr is None:
+            raise RuntimeError("prefill graph workspace is missing indptr buffers")
+        if self.kv_chunk_size_ptr is None:
+            raise RuntimeError("prefill graph workspace is missing kv_chunk_size_ptr")
+        if self.total_num_rows_ptr is None:
+            raise RuntimeError("prefill graph workspace is missing total_num_rows_ptr")
+        if self.block_valid_mask is None:
+            raise RuntimeError("prefill graph workspace is missing block_valid_mask")
+        if self.kv_window_start_tokens is None:
+            raise RuntimeError(
+                "prefill graph workspace is missing kv_window_start_tokens"
+            )
+        if (
+            self._prefill_graph_max_q_tiles_per_req is None
+            or self._prefill_graph_max_chunks_per_q_tile is None
+            or self._prefill_graph_max_q_rows_per_req is None
+        ):
+            self._cache_prefill_graph_replay_shape_from_plan()
+
+        from .graph_replay import update_prefill_graph_chunk_metadata
+
+        update_prefill_graph_chunk_metadata(
+            cache_seqlens=self.cache_seqlens,
+            cu_seqlens_q=self.cu_seqlens_q,
+            request_indices=self.request_indices,
+            qo_tile_indices=self.qo_tile_indices,
+            kv_tile_indices=self.kv_tile_indices,
+            merge_indptr=self.merge_indptr,
+            o_indptr=self.o_indptr,
+            block_valid_mask=self.block_valid_mask,
+            kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+            kv_window_start_tokens=self.kv_window_start_tokens,
+            total_num_rows_ptr=self.total_num_rows_ptr,
+            batch=int(self._plan.page_table_shape[0]),
+            max_q_tiles_per_req=int(self._prefill_graph_max_q_tiles_per_req),
+            max_chunks_per_q_tile=int(self._prefill_graph_max_chunks_per_q_tile),
+            max_q_rows_per_req=int(self._prefill_graph_max_q_rows_per_req),
+            cta_tile_q=int(self._plan.cta_tile_q),
+            gqa_group_size=int(self._plan.gqa_group_size),
+            page_size=int(self.page_size),
+            split_kv=bool(self._plan.split_kv),
+            window_left=int(self._plan.window_left),
+        )
+
     def _validate_decode_graph_replay_capacity(
         self,
         *,
@@ -921,7 +1799,9 @@ class PagedAttentionWorkspace:
             )
         max_chunks_per_req = work_items_capacity // batch
         if max_chunks_per_req <= 0:
-            raise RuntimeError("decode graph workspace must allocate at least one chunk per request")
+            raise RuntimeError(
+                "decode graph workspace must allocate at least one chunk per request"
+            )
         if self._decode_graph_max_chunks_per_req > max_chunks_per_req:
             raise RuntimeError(
                 "decode graph workspace capacity is too small for the current chunking policy"
@@ -938,16 +1818,26 @@ class PagedAttentionWorkspace:
         assert self.cu_seqlens_q is not None
 
         with record_function("paged_workspace.runtime_cast_metadata"):
-            page_table_i32 = page_table if page_table.dtype == torch.int32 else page_table.to(torch.int32)
+            page_table_i32 = (
+                page_table
+                if page_table.dtype == torch.int32
+                else page_table.to(torch.int32)
+            )
             cache_seqlens_i32 = (
-                cache_seqlens if cache_seqlens.dtype == torch.int32 else cache_seqlens.to(torch.int32)
+                cache_seqlens
+                if cache_seqlens.dtype == torch.int32
+                else cache_seqlens.to(torch.int32)
             )
             cu_seqlens_q_i32 = (
-                cu_seqlens_q if cu_seqlens_q.dtype == torch.int32 else cu_seqlens_q.to(torch.int32)
+                cu_seqlens_q
+                if cu_seqlens_q.dtype == torch.int32
+                else cu_seqlens_q.to(torch.int32)
             )
 
         with record_function("paged_workspace.runtime_copy_page_table"):
-            self.page_table[: page_table_i32.shape[0], : page_table_i32.shape[1]].copy_(page_table_i32)
+            self.page_table[: page_table_i32.shape[0], : page_table_i32.shape[1]].copy_(
+                page_table_i32
+            )
         with record_function("paged_workspace.runtime_copy_cache_seqlens"):
             self.cache_seqlens[: cache_seqlens_i32.shape[0]].copy_(cache_seqlens_i32)
         with record_function("paged_workspace.runtime_copy_cu_seqlens_q"):
@@ -958,6 +1848,7 @@ class PagedAttentionWorkspace:
         assert self.merge_indptr is not None
         assert self.o_indptr is not None
         assert self.kv_chunk_size_ptr is not None
+        assert self.kv_window_start_tokens is not None
         assert self.total_num_rows_ptr is not None
         assert self.cache_seqlens is not None
 
@@ -972,10 +1863,14 @@ class PagedAttentionWorkspace:
         capture_max_chunks_per_req = work_items_capacity // batch
         current_work_items = len(plan.request_indices)
         if current_work_items % batch != 0:
-            raise RuntimeError("decode graph replay plan work-items are incompatible with the batch bucket")
+            raise RuntimeError(
+                "decode graph replay plan work-items are incompatible with the batch bucket"
+            )
         current_max_chunks_per_req = current_work_items // batch
         if current_max_chunks_per_req > capture_max_chunks_per_req:
-            raise RuntimeError("decode graph replay plan exceeds the captured fixed-grid capacity")
+            raise RuntimeError(
+                "decode graph replay plan exceeds the captured fixed-grid capacity"
+            )
 
         from .graph_replay import update_regular_decode_graph_chunk_metadata
 
@@ -985,9 +1880,22 @@ class PagedAttentionWorkspace:
             o_indptr=self.o_indptr,
             kv_chunk_size_ptr=self.kv_chunk_size_ptr,
             kv_chunk_size=int(plan.kv_chunk_size),
+            kv_window_start_tokens=self.kv_window_start_tokens,
             max_chunks_per_req=capture_max_chunks_per_req,
+            page_size=self.page_size,
+            window_page_span=self._window_page_span_from_plan(plan),
+            window_left=int(plan.window_left),
         )
         self.total_num_rows_ptr[0] = int(plan.total_q)
+
+    def _window_page_span_from_plan(self, plan: PagedPlan) -> int:
+        window_left = int(plan.window_left)
+        if window_left < 0:
+            return 0
+        return max(
+            (window_left + self.page_size + self.page_size - 1) // self.page_size,
+            1,
+        )
 
     def _copy_plan_metadata(self, plan: PagedPlan) -> None:
         assert self.request_indices is not None
@@ -996,47 +1904,40 @@ class PagedAttentionWorkspace:
         assert self.merge_indptr is not None
         assert self.o_indptr is not None
         assert self.kv_chunk_size_ptr is not None
+        assert self.kv_window_start_tokens is not None
         assert self.total_num_rows_ptr is not None
         assert self.block_valid_mask is not None
 
         self._use_regular_decode_graph_replay = False
-        if (
-            self.kv_dtype == torch.bfloat16
-            and int(plan.page_table_shape[0]) >= 4
-            and self.use_cuda_graph
-            and self._plan_has_regular_decode_graph_grid(plan)
-        ):
-            batch = int(plan.page_table_shape[0])
-            work_items_capacity = int(self.request_indices.shape[0])
-            if work_items_capacity % batch != 0:
-                raise RuntimeError(
-                    "decode graph workspace request_indices shape is incompatible with the batch bucket"
-                )
-            capture_max_chunks_per_req = work_items_capacity // batch
-            current_max_chunks_per_req = len(plan.request_indices) // batch
-            if self._decode_graph_max_chunks_per_req is None:
-                self._decode_graph_max_chunks_per_req = int(capture_max_chunks_per_req)
-            elif current_max_chunks_per_req > self._decode_graph_max_chunks_per_req:
-                raise RuntimeError("decode graph replay plan exceeds the captured fixed-grid capacity")
-            if current_max_chunks_per_req < capture_max_chunks_per_req:
-                self._use_regular_decode_graph_replay = True
-                self._copy_regular_decode_graph_plan_metadata(plan)
-                return
-            self._use_regular_decode_graph_replay = True
+        self._prefill_graph_max_q_tiles_per_req = None
+        self._prefill_graph_max_chunks_per_q_tile = None
+        self._prefill_graph_max_q_rows_per_req = None
 
         with record_function("paged_workspace.plan_metadata_to_device"):
-            request_indices = _copy_int_metadata(plan.request_indices, device=self.device)
-            qo_tile_indices = _copy_int_metadata(plan.qo_tile_indices, device=self.device)
-            kv_tile_indices = _copy_int_metadata(plan.kv_tile_indices, device=self.device)
+            request_indices = _copy_int_metadata(
+                plan.request_indices, device=self.device
+            )
+            qo_tile_indices = _copy_int_metadata(
+                plan.qo_tile_indices, device=self.device
+            )
+            kv_tile_indices = _copy_int_metadata(
+                plan.kv_tile_indices, device=self.device
+            )
             merge_indptr = _copy_int_metadata(plan.merge_indptr, device=self.device)
             o_indptr = _copy_int_metadata(plan.o_indptr, device=self.device)
-            block_valid_mask = torch.tensor(plan.block_valid_mask, dtype=torch.int32, device=self.device)
+            block_valid_mask = torch.tensor(
+                plan.block_valid_mask, dtype=torch.int32, device=self.device
+            )
+            kv_window_start_tokens = _copy_int_metadata(
+                plan.kv_window_start_tokens, device=self.device
+            )
 
         with record_function("paged_workspace.plan_metadata_zero_buffers"):
             self.request_indices.zero_()
             self.qo_tile_indices.zero_()
             self.kv_tile_indices.zero_()
             self.block_valid_mask.zero_()
+            self.kv_window_start_tokens.zero_()
         with record_function("paged_workspace.plan_metadata_copy_buffers"):
             self.request_indices[: request_indices.shape[0]].copy_(request_indices)
             self.qo_tile_indices[: qo_tile_indices.shape[0]].copy_(qo_tile_indices)
@@ -1044,6 +1945,9 @@ class PagedAttentionWorkspace:
             self.merge_indptr[: merge_indptr.shape[0]].copy_(merge_indptr)
             self.o_indptr[: o_indptr.shape[0]].copy_(o_indptr)
             self.block_valid_mask[: block_valid_mask.shape[0]].copy_(block_valid_mask)
+            self.kv_window_start_tokens[: kv_window_start_tokens.shape[0]].copy_(
+                kv_window_start_tokens
+            )
         with record_function("paged_workspace.plan_metadata_scalar_updates"):
             self.kv_chunk_size_ptr[0] = int(plan.kv_chunk_size)
             self.total_num_rows_ptr[0] = int(plan.total_q)

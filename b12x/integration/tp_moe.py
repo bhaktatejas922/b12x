@@ -16,6 +16,7 @@ from torch.profiler import record_function
 
 from b12x.cute.fp4 import align_up, as_grouped_scale_view
 from b12x.cute.utils import current_cuda_stream, get_max_active_clusters, get_num_sm, make_ptr
+from cutlass.cutlass_dsl import Int32
 from b12x.integration.triton_compact import compact_topk_ids as triton_compact_topk_ids
 from b12x.integration.triton_route import route_topk as triton_route_topk
 from b12x.integration._silu_dsv4_decode import is_exact_silu_dsv4_case
@@ -29,6 +30,20 @@ from b12x.moe.fused.silu import (
     MoEMicroKernelSilu,
     MoEStaticKernelSilu,
 )
+from b12x.moe.fused.micro import (
+    _BLOCK_DIM as _DIRECT_MICRO_BLOCK_DIM,
+    _direct_k_segments_supported,
+)
+from b12x.moe.fused.w4a16.relu2 import (
+    MoEDynamicKernelRelu2 as W4A16MoEDynamicKernelRelu2,
+    MoEMicroKernelRelu2 as W4A16MoEMicroKernelRelu2,
+    MoEStaticKernelRelu2 as W4A16MoEStaticKernelRelu2,
+)
+from b12x.moe.fused.w4a16.silu import (
+    MoEDynamicKernelSilu as W4A16MoEDynamicKernelSilu,
+    MoEMicroKernelSilu as W4A16MoEMicroKernelSilu,
+    MoEStaticKernelSilu as W4A16MoEStaticKernelSilu,
+)
 from b12x.moe.tuning import lookup_max_active_clusters
 from b12x.runtime_control import raise_if_kernel_resolution_frozen
 
@@ -36,16 +51,19 @@ _NVFP4_BLOCK_SIZE = 16
 _RUNTIME_MEMREF_LIMIT = (1 << 31) - 1
 _LEVEL_TILE_M = 128
 _LEVEL_TILE_N = 128
+_W4A16_LEVEL_TILE_N = 64
 _DYNAMIC_SLICE_CHUNK = 2
 _LOGGER = logging.getLogger(__name__)
 _DSV4_SILU_DIRECT_HITS = 0
 _DSV4_SILU_DIRECT_LOGGED = False
+_MOE_FORCE_A16_ENV = "B12X_MOE_FORCE_A16"
 
 
 @dataclass(kw_only=True)
 class TPMoEWorkspace:
     """Reusable scratch buffers for one `b12x_moe_fp4` shape family."""
     implementation: str
+    quant_mode: str
     state_E: int
     weight_E: int
     max_rows: int
@@ -67,6 +85,7 @@ class TPMoEWorkspace:
     scale_flat: torch.Tensor | None = None
     packed_a_storage_ptr: object = None
     route_workspace: "_TPRouteWorkspace | None" = None
+    volatile_launch_state: bool = False
 
 
 @dataclass(kw_only=True)
@@ -76,6 +95,7 @@ class TPCompactStaticWorkspace(TPMoEWorkspace):
     weight_expert_ids: torch.Tensor
     global_to_local_expert: torch.Tensor
     compact_topk_ids: torch.Tensor
+    micro_intermediate: torch.Tensor
 
 
 @dataclass(kw_only=True)
@@ -105,32 +125,63 @@ class TPDynamicWorkspace(TPMoEWorkspace):
 
 @dataclass
 class TPMoEWorkspacePool:
-    """Caller-owned capacity-based workspace cache partitioned by CUDA stream.
+    """Caller-owned capacity-based workspace cache for one execution lane.
 
-    A single explicit pool may be shared across multiple layers, but overlapping
-    launches on different CUDA streams must still use distinct scratch buffers.
-    The pool therefore keys allocations by both launch shape and current stream.
+    A single explicit pool may be shared across layers in a lane. Independent
+    overlapping lanes must use distinct pools; internal fork/join streams share
+    the lane pool and therefore the same scratch arena.
     """
 
     workspaces: Dict[Tuple, TPMoEWorkspace] = field(default_factory=dict)
     route_workspaces: Dict[Tuple, "_TPRouteWorkspace"] = field(default_factory=dict)
     core_arenas: Dict[Tuple, "_TPCoreArena"] = field(default_factory=dict)
+    shared_arena: torch.Tensor | None = None
+    shared_arena_nbytes: int = 0
+    route_workspace_nbytes: int = 0
+    core_arena_offset_bytes: int = 0
+    core_arena_nbytes: int = 0
+    frozen: bool = False
 
     def clear(self) -> None:
         self.workspaces.clear()
         self.route_workspaces.clear()
         self.core_arenas.clear()
 
+    def bind_shared_arena(
+        self,
+        shared_arena: torch.Tensor,
+        *,
+        route_workspace_nbytes: int,
+        core_workspace_nbytes: int,
+        frozen: bool = True,
+    ) -> None:
+        if shared_arena.dtype != torch.uint8:
+            raise TypeError(f"shared_arena must have dtype torch.uint8, got {shared_arena.dtype}")
+        route_workspace_nbytes = align_up(max(int(route_workspace_nbytes), 0), 16)
+        core_workspace_nbytes = max(int(core_workspace_nbytes), 0)
+        required = route_workspace_nbytes + core_workspace_nbytes
+        if shared_arena.numel() < max(required, 1):
+            raise ValueError(
+                f"shared_arena has {shared_arena.numel()} bytes, but MoE workspace requires {required}"
+            )
+        self.clear()
+        self.shared_arena = shared_arena
+        self.shared_arena_nbytes = int(shared_arena.numel())
+        self.route_workspace_nbytes = route_workspace_nbytes
+        self.core_arena_offset_bytes = route_workspace_nbytes
+        self.core_arena_nbytes = core_workspace_nbytes
+        self.frozen = bool(frozen)
+
 
 @dataclass(frozen=True, kw_only=True)
 class B12XFP4ExpertWeights:
     """Packaged FP4 expert tensors for routed-expert MoE entrypoints."""
 
-    a1_gscale: torch.Tensor
+    a1_gscale: torch.Tensor  # reciprocal activation global scale for FC1 input
     w1_fp4: torch.Tensor
     w1_blockscale: torch.Tensor
     w1_alphas: torch.Tensor
-    a2_gscale: torch.Tensor
+    a2_gscale: torch.Tensor  # reciprocal activation global scale for FC2 input
     w2_fp4: torch.Tensor
     w2_blockscale: torch.Tensor
     w2_alphas: torch.Tensor
@@ -166,6 +217,7 @@ class _TensorAllocSpec:
 @dataclass(frozen=True, kw_only=True)
 class _TPCoreWorkspacePlan:
     implementation: str
+    quant_mode: str
     state_E: int
     weight_E: int
     routed_rows: int
@@ -188,10 +240,19 @@ class _TPCoreArena:
 
 
 @dataclass(frozen=True, kw_only=True)
+class TPMoEArenaLayout:
+    route_workspace_nbytes: int
+    core_workspace_nbytes: int
+    total_nbytes: int
+    core_token_counts: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
 class TPMoEPlan:
     """Logical launch plan shared by the static and dynamic backends."""
 
     implementation: str
+    quant_mode: str
     state_E: int
     weight_E: int
     routed_rows: int
@@ -221,6 +282,10 @@ class _WeightViews:
     down_sf: torch.Tensor    # [E, down_sf_rows, sf_cols] uint8 (view)
     w1_alpha: torch.Tensor   # [E] float32 contiguous tensor in plain CUDA storage
     w2_alpha: torch.Tensor   # [E] float32 contiguous tensor in plain CUDA storage
+    w1_storage: torch.Tensor  # original [E, w1_n, k//2] tensor for direct micro
+    w1_scale_storage: torch.Tensor
+    w2_storage: torch.Tensor  # original [E, k, n//2] tensor for direct micro
+    w2_scale_storage: torch.Tensor
     # Pre-computed fp4 views and CuTe pointers
     w13_fp4: object = None
     down_fp4: object = None
@@ -279,11 +344,68 @@ _ACTIVATION_KERNEL_SPECS = {
 }
 
 
-def _get_activation_kernel_spec(activation: str) -> _ActivationKernelSpec:
+_W4A16_ACTIVATION_KERNEL_SPECS = {
+    "silu": _ActivationKernelSpec(
+        activation="silu",
+        is_gated=True,
+        micro_kernel_cls=W4A16MoEMicroKernelSilu,
+        static_kernel_cls=W4A16MoEStaticKernelSilu,
+        dynamic_kernel_cls=W4A16MoEDynamicKernelSilu,
+    ),
+    "relu2": _ActivationKernelSpec(
+        activation="relu2",
+        is_gated=False,
+        micro_kernel_cls=W4A16MoEMicroKernelRelu2,
+        static_kernel_cls=W4A16MoEStaticKernelRelu2,
+        dynamic_kernel_cls=W4A16MoEDynamicKernelRelu2,
+    ),
+}
+
+
+def _env_flag(name: str, *, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value not in ("", "0", "false", "False")
+
+
+def default_moe_quant_mode() -> str:
+    return "w4a16" if _env_flag(_MOE_FORCE_A16_ENV, default=False) else "nvfp4"
+
+
+def _normalize_quant_mode(quant_mode: str | None) -> str:
+    if quant_mode is None:
+        return default_moe_quant_mode()
+    normalized = quant_mode.lower()
+    if normalized not in {"nvfp4", "w4a16"}:
+        raise ValueError(f"unsupported quant_mode {quant_mode!r}")
+    return normalized
+
+
+def _assert_reciprocal_input_scale_contract(input_scales_are_reciprocal: bool | None) -> None:
+    assert input_scales_are_reciprocal is None or input_scales_are_reciprocal is True, (
+        "input_scales_are_reciprocal is deprecated; b12x always expects reciprocal input scales"
+    )
+
+
+def _get_activation_kernel_spec(
+    activation: str,
+    *,
+    quant_mode: str = "nvfp4",
+) -> _ActivationKernelSpec:
+    specs = (
+        _W4A16_ACTIVATION_KERNEL_SPECS
+        if _normalize_quant_mode(quant_mode) == "w4a16"
+        else _ACTIVATION_KERNEL_SPECS
+    )
     try:
-        return _ACTIVATION_KERNEL_SPECS[activation]
+        return specs[activation]
     except KeyError as exc:
         raise ValueError(f"unsupported activation {activation!r}") from exc
+
+
+def _dynamic_tile_n(quant_mode: str = "nvfp4") -> int:
+    return _W4A16_LEVEL_TILE_N if _normalize_quant_mode(quant_mode) == "w4a16" else _LEVEL_TILE_N
 
 
 _WEIGHT_CACHE: Dict[Tuple[int, int, int], _WeightViews] = {}
@@ -292,15 +414,18 @@ _STATIC_KERNEL_CACHE: Dict[Tuple, Tuple] = {}
 _DYNAMIC_KERNEL_CACHE: Dict[Tuple, Tuple] = {}
 _MAC_CACHE: Dict[Tuple[int, str], int] = {}  # (device_idx, impl) → max_active_clusters
 _PLAIN_PARAM_CACHE: Dict[Tuple[int, Tuple[int, ...], Tuple[int, ...], torch.dtype, torch.dtype, int], torch.Tensor] = {}
+_W4A16_ALPHA_CACHE: Dict[Tuple, torch.Tensor] = {}
 _MICRO_COMPACT_CUTOVER_PAIRS_DEFAULT = 20
-_MICRO_COMPACT_CUTOVER_PAIRS_MULTI_TOPK_DEFAULT = 40
+_MICRO_COMPACT_CUTOVER_PAIRS_MULTI_TOPK_DEFAULT = 80
 _STATIC_COMPACT_CUTOVER_PAIRS_DEFAULT = 640
 _MICRO_COMPACT_CUTOVER_PAIRS_CACHE: int | None = None
 _STATIC_COMPACT_CUTOVER_PAIRS_CACHE: int | None = None
 _DYNAMIC_MULTICTA_CACHE: bool | None = None
 _DYNAMIC_CHUNK_MULTIPLIER_CACHE: int | None = None
+_DYNAMIC_DOWN_SCALE_CACHE: bool | None = None
 _LAST_WEIGHTS: Tuple = (None, None)  # (cache_key, views)
 _LAST_KERNEL: Tuple = (None, None)  # (cache_key, (compiled, mac))
+_MICRO_DIRECT_LAUNCH_CAP_CACHE: Dict[Tuple[int, int], bool] = {}
 _EXACT_RELU2_BS1_NEMOTRON_CACHE: Dict[Tuple, _ExactRelu2Bs1NemotronLauncher] = {}
 _LAST_EXACT_RELU2_BS1_NEMOTRON: Tuple = (None, None)  # (cache_key, launcher)
 _CURRENT_DISPATCH_STAGE: str | None = None
@@ -332,29 +457,26 @@ def clear_tp_moe_caches() -> None:
     global _DYNAMIC_CHUNK_MULTIPLIER_CACHE
     global _DSV4_SILU_DIRECT_HITS
     global _DSV4_SILU_DIRECT_LOGGED
+    global _DYNAMIC_DOWN_SCALE_CACHE
     _WEIGHT_CACHE.clear()
     _MICRO_KERNEL_CACHE.clear()
     _STATIC_KERNEL_CACHE.clear()
     _DYNAMIC_KERNEL_CACHE.clear()
     _MAC_CACHE.clear()
+    _MICRO_DIRECT_LAUNCH_CAP_CACHE.clear()
     _EXACT_RELU2_BS1_NEMOTRON_CACHE.clear()
     _PLAIN_PARAM_CACHE.clear()
+    _W4A16_ALPHA_CACHE.clear()
     _MICRO_COMPACT_CUTOVER_PAIRS_CACHE = None
     _STATIC_COMPACT_CUTOVER_PAIRS_CACHE = None
     _DYNAMIC_MULTICTA_CACHE = None
     _DYNAMIC_CHUNK_MULTIPLIER_CACHE = None
     _DSV4_SILU_DIRECT_HITS = 0
     _DSV4_SILU_DIRECT_LOGGED = False
+    _DYNAMIC_DOWN_SCALE_CACHE = None
     _LAST_WEIGHTS = (None, None)
     _LAST_KERNEL = (None, None)
     _LAST_EXACT_RELU2_BS1_NEMOTRON = (None, None)
-
-
-def _env_flag(name: str, *, default: bool) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value not in ("", "0", "false", "False")
 
 
 _FAST_MATH_DEFAULT = _env_flag("B12X_FAST_MATH", default=True)
@@ -408,6 +530,13 @@ def _dynamic_multicta_enabled() -> bool:
             multicta_env = "1"
         _DYNAMIC_MULTICTA_CACHE = multicta_env == "1"
     return _DYNAMIC_MULTICTA_CACHE
+
+
+def _dynamic_down_scale_enabled() -> bool:
+    global _DYNAMIC_DOWN_SCALE_CACHE
+    if _DYNAMIC_DOWN_SCALE_CACHE is None:
+        _DYNAMIC_DOWN_SCALE_CACHE = _env_flag("B12X_ENABLE_DYNAMIC_DOWN_SCALE", default=False)
+    return _DYNAMIC_DOWN_SCALE_CACHE
 
 
 def _get_dynamic_chunk_multiplier() -> int:
@@ -489,6 +618,38 @@ def _get_plain_cuda_tensor(t: torch.Tensor, *, dtype: torch.dtype | None = None)
         return plain
 
 
+def _tensor_cache_key(t: torch.Tensor) -> Tuple[int, Tuple[int, ...], Tuple[int, ...], torch.dtype, int]:
+    return (
+        t.data_ptr(),
+        tuple(t.shape),
+        tuple(t.stride()),
+        t.dtype,
+        int(t._version),
+    )
+
+
+def _w4a16_default_alpha(
+    alpha: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_E: int,
+) -> torch.Tensor:
+    key = (
+        _tensor_cache_key(alpha),
+        _tensor_cache_key(input_scale),
+        weight_E,
+    )
+    cached = _W4A16_ALPHA_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    alpha_plain = _get_plain_cuda_tensor(alpha, dtype=torch.float32)
+    scale_plain = _prepare_expert_scale(input_scale, weight_E)
+    adjusted = torch.empty_like(alpha_plain)
+    torch.mul(alpha_plain, scale_plain, out=adjusted)
+    _W4A16_ALPHA_CACHE[key] = adjusted
+    return adjusted
+
+
 def _safe_max_rows_per_launch(E: int, k: int, n: int) -> int:
     """Largest padded row count that fits within CuTe runtime memref limits."""
     cols_pad_k = align_up(k // _NVFP4_BLOCK_SIZE, 4)
@@ -513,7 +674,12 @@ def _safe_token_chunk(E: int, k: int, n: int, num_topk: int) -> int:
     return max_tokens
 
 
-def _safe_dynamic_max_rows_per_launch(E: int, k: int, _n: int) -> int:
+def _safe_dynamic_max_rows_per_launch(
+    E: int,
+    k: int,
+    _n: int,
+    quant_mode: str = "nvfp4",
+) -> int:
     """Largest graph-safe routed-row budget for the compact dynamic workspace.
 
     Dynamic now stores routed activations in a compact physical-tile pool, so
@@ -522,7 +688,7 @@ def _safe_dynamic_max_rows_per_launch(E: int, k: int, _n: int) -> int:
     active-expert envelope, so it reserves `E - 1` extra 128-row tiles in that
     large-row regime.
     """
-    rows_padded_limit = _dynamic_rows_padded_limit(k)
+    rows_padded_limit = _dynamic_rows_padded_limit(k, quant_mode=quant_mode)
     extra_rows = max(0, E - 1) * _LEVEL_TILE_M
     safe_rows = rows_padded_limit - extra_rows
     if safe_rows <= 0:
@@ -530,27 +696,40 @@ def _safe_dynamic_max_rows_per_launch(E: int, k: int, _n: int) -> int:
     return max(_LEVEL_TILE_M, safe_rows - (safe_rows % _LEVEL_TILE_M))
 
 
-def _dynamic_rows_padded_limit(k: int) -> int:
+def _dynamic_rows_padded_limit(k: int, *, quant_mode: str = "nvfp4") -> int:
     cols_pad_k = align_up(k // _NVFP4_BLOCK_SIZE, 4)
+    input_cols = k if _normalize_quant_mode(quant_mode) == "w4a16" else k // 2
     rows_padded_limit = min(
-        _RUNTIME_MEMREF_LIMIT // max(1, k // 2),
+        _RUNTIME_MEMREF_LIMIT // max(1, input_cols),
         _RUNTIME_MEMREF_LIMIT // max(1, cols_pad_k),
     )
     return rows_padded_limit - (rows_padded_limit % _LEVEL_TILE_M)
 
 
-def _safe_dynamic_token_chunk(E: int, k: int, n: int, num_topk: int) -> int:
+def _safe_dynamic_token_chunk(
+    E: int,
+    k: int,
+    n: int,
+    num_topk: int,
+    quant_mode: str = "nvfp4",
+) -> int:
     """Largest token chunk that fits the compact dynamic launch ABI."""
-    safe_rows = _safe_dynamic_max_rows_per_launch(E, k, n)
+    safe_rows = _safe_dynamic_max_rows_per_launch(E, k, n, quant_mode)
     max_tokens = max(1, safe_rows // max(1, num_topk))
     while max_tokens > 1 and align_up(max_tokens * num_topk, _LEVEL_TILE_M) > safe_rows:
         max_tokens -= 1
     return max_tokens
 
 
-def _dynamic_token_chunk_limit(E: int, k: int, n: int, num_topk: int) -> int:
+def _dynamic_token_chunk_limit(
+    E: int,
+    k: int,
+    n: int,
+    num_topk: int,
+    quant_mode: str = "nvfp4",
+) -> int:
     """Dynamic chunk limit with a compatibility clamp for the old multiplier knob."""
-    compact_limit = _safe_dynamic_token_chunk(E, k, n, num_topk)
+    compact_limit = _safe_dynamic_token_chunk(E, k, n, num_topk, quant_mode)
     legacy_env = os.environ.get("B12X_DYNAMIC_CHUNK_MULTIPLIER")
     if legacy_env is None:
         return compact_limit
@@ -565,11 +744,18 @@ def _eager_dynamic_token_chunk_limit(
     k: int,
     n: int,
     num_topk: int,
+    quant_mode: str = "nvfp4",
 ) -> int:
     """Largest eager token chunk whose exact routed tile pool fits in one launch."""
-    rows_padded_limit = _dynamic_rows_padded_limit(k)
+    rows_padded_limit = _dynamic_rows_padded_limit(k, quant_mode=quant_mode)
+    tile_n = _dynamic_tile_n(quant_mode)
     total_tokens = topk_ids.shape[0]
-    exact_tiles, _, _ = _dynamic_task_geometry_from_routing(topk_ids, weight_E=weight_E, n=n)
+    exact_tiles, _, _ = _dynamic_task_geometry_from_routing(
+        topk_ids,
+        weight_E=weight_E,
+        n=n,
+        tile_n=tile_n,
+    )
     if exact_tiles * _LEVEL_TILE_M <= rows_padded_limit:
         exact_limit = total_tokens
     else:
@@ -582,6 +768,7 @@ def _eager_dynamic_token_chunk_limit(
                 topk_ids[:mid],
                 weight_E=weight_E,
                 n=n,
+                tile_n=tile_n,
             )
             if prefix_tiles * _LEVEL_TILE_M <= rows_padded_limit:
                 exact_limit = mid
@@ -618,14 +805,19 @@ def select_tp_moe_backend(
     return "dynamic"
 
 
-def _dynamic_task_geometry(E: int, n: int, routed_rows: int) -> tuple[int, int, int]:
+def _dynamic_task_geometry(
+    E: int,
+    n: int,
+    routed_rows: int,
+    tile_n: int = _LEVEL_TILE_N,
+) -> tuple[int, int, int]:
     routed_rows = max(1, routed_rows)
     base_m_tiles = align_up(routed_rows, _LEVEL_TILE_M) // _LEVEL_TILE_M
     # At most one new physical tile is introduced per active expert beyond the
     # first, and the routed workload cannot touch more experts than routed rows.
     active_expert_upper_bound = min(E, routed_rows)
     max_m_tiles = max(1, base_m_tiles + active_expert_upper_bound - 1)
-    gate_tile_cnt = max(1, (n + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N)
+    gate_tile_cnt = max(1, (n + tile_n - 1) // tile_n)
     slice_groups = max(1, (gate_tile_cnt + _DYNAMIC_SLICE_CHUNK - 1) // _DYNAMIC_SLICE_CHUNK)
     max_tasks = max_m_tiles * slice_groups
     return max_m_tiles, gate_tile_cnt, max_tasks
@@ -636,6 +828,7 @@ def _dynamic_task_geometry_from_routing(
     *,
     weight_E: int,
     n: int,
+    tile_n: int = _LEVEL_TILE_N,
 ) -> tuple[int, int, int]:
     flat_ids = topk_ids.reshape(-1)
     if flat_ids.dtype != torch.int64:
@@ -643,7 +836,7 @@ def _dynamic_task_geometry_from_routing(
     counts = torch.bincount(flat_ids, minlength=weight_E)
     tiles_per_expert = (counts + (_LEVEL_TILE_M - 1)) // _LEVEL_TILE_M
     exact_tiles = max(1, int(tiles_per_expert.sum().item()))
-    gate_tile_cnt = max(1, (n + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N)
+    gate_tile_cnt = max(1, (n + tile_n - 1) // tile_n)
     slice_groups = max(1, (gate_tile_cnt + _DYNAMIC_SLICE_CHUNK - 1) // _DYNAMIC_SLICE_CHUNK)
     max_tasks = exact_tiles * slice_groups
     return exact_tiles, gate_tile_cnt, max_tasks
@@ -655,11 +848,13 @@ def _refresh_dynamic_workspace_scales(
     a2_gscale: torch.Tensor,
     *,
     input_scales_static: bool,
+    force: bool = False,
 ) -> None:
     a1_src_ptr = a1_gscale.data_ptr()
     a2_src_ptr = a2_gscale.data_ptr()
     if (
-        not input_scales_static
+        force
+        or not input_scales_static
         or workspace.input_gs_src_ptr != a1_src_ptr
         or workspace.down_input_scale_src_ptr != a2_src_ptr
     ):
@@ -671,6 +866,23 @@ def _refresh_dynamic_workspace_scales(
 
 def _finalize_workspace_views(workspace: TPMoEWorkspace) -> None:
     sf_dtype = cutlass.Float8E4M3FN
+    if workspace.quant_mode == "w4a16":
+        workspace.packed_a_view = workspace.packed_input.permute(1, 2, 0)
+        workspace.packed_a_flat = workspace.packed_input.view(torch.uint8)
+        workspace.scale_flat = workspace.packed_input_scale.view(-1)
+        workspace.sfa_ptr = make_ptr(
+            sf_dtype,
+            workspace.packed_input_scale.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        )
+        workspace.packed_a_storage_ptr = make_ptr(
+            cutlass.Uint8,
+            workspace.packed_a_flat.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        )
+        return
     # Keep as uint8 — the float4 element type is conveyed to CUTLASS via
     # _gptr / compile-time dtype, and dlpack does not support float4.
     workspace.packed_a_view = workspace.packed_input.permute(1, 2, 0)
@@ -690,6 +902,16 @@ def _finalize_workspace_views(workspace: TPMoEWorkspace) -> None:
     )
 
 
+def _prepare_workspace_for_launch(workspace: TPMoEWorkspace) -> None:
+    if not workspace.volatile_launch_state:
+        return
+    # Shared execution-lane arenas overlay MoE scratch with attention/indexer
+    # scratch. The resident-grid barrier scalars are launch state, so refresh
+    # them after any previous phase may have overwritten them.
+    workspace.barrier_count.zero_()
+    workspace.barrier_epoch.zero_()
+
+
 def _dtype_nbytes(dtype: torch.dtype) -> int:
     return torch.empty((), dtype=dtype).element_size()
 
@@ -703,6 +925,7 @@ def _tensor_numel(shape: Tuple[int, ...]) -> int:
 
 def _plan_core_workspace(
     implementation: str,
+    quant_mode: str,
     state_E: int,
     weight_E: int,
     k: int,
@@ -716,16 +939,46 @@ def _plan_core_workspace(
     dynamic_physical_tiles: int | None = None,
     dynamic_task_capacity: int | None = None,
 ) -> _TPCoreWorkspacePlan:
+    quant_mode = _normalize_quant_mode(quant_mode)
     cols_pad_k = align_up(k // _NVFP4_BLOCK_SIZE, 4)
+    direct_micro_candidate = (
+        implementation == "static"
+        and n % _NVFP4_BLOCK_SIZE == 0
+        and k % (32 * _NVFP4_BLOCK_SIZE) == 0
+        and k % 128 == 0
+        and _direct_k_segments_supported(k // (32 * _NVFP4_BLOCK_SIZE))
+        and 0 < num_topk <= 32
+        and weight_E > 0
+        and routed_rows <= 8 * num_topk
+    )
+    direct_micro_tokens = max(1, routed_rows // max(1, num_topk))
+    barrier_slots = max(1, routed_rows)
+    if direct_micro_candidate:
+        barrier_slots = max(barrier_slots, routed_rows + direct_micro_tokens * 16)
     common_specs = (
         _TensorAllocSpec("row_counts", (state_E,), torch.int32, init="zeros"),
-        _TensorAllocSpec("barrier_count", (1,), torch.int32, init="zeros"),
-        _TensorAllocSpec("barrier_epoch", (1,), torch.int32, init="zeros"),
+        _TensorAllocSpec("barrier_count", (barrier_slots,), torch.int32, init="zeros"),
+        _TensorAllocSpec("barrier_epoch", (barrier_slots,), torch.int32, init="zeros"),
     )
     if implementation == "static":
+        if quant_mode == "w4a16":
+            max_rows = max(max_rows, 128)
         static_rows_pad_k = align_up(max_rows, 128)
+        packed_input_shape = (state_E, max_rows, k // 2)
+        packed_input_dtype = torch.uint8
+        if quant_mode == "w4a16":
+            packed_input_shape = (state_E, max_rows, k)
+            packed_input_dtype = torch.bfloat16
+        micro_intermediate_elements = state_E * n
+        if direct_micro_candidate:
+            fc2_n_chunks = (n // 2 + 127) // 128
+            micro_intermediate_elements = max(
+                micro_intermediate_elements,
+                direct_micro_tokens * num_topk * k + direct_micro_tokens * num_topk * fc2_n_chunks * 128,
+            )
         return _TPCoreWorkspacePlan(
             implementation=implementation,
+            quant_mode=quant_mode,
             state_E=state_E,
             weight_E=weight_E,
             routed_rows=routed_rows,
@@ -739,7 +992,7 @@ def _plan_core_workspace(
             + (
                 _TensorAllocSpec("token_map", (state_E, max_rows), torch.int32, init="zeros"),
                 _TensorAllocSpec("token_weights", (state_E, max_rows), torch.float32, init="zeros"),
-                _TensorAllocSpec("packed_input", (state_E, max_rows, k // 2), torch.uint8),
+                _TensorAllocSpec("packed_input", packed_input_shape, packed_input_dtype),
                 _TensorAllocSpec(
                     "packed_input_scale",
                     (state_E, static_rows_pad_k, cols_pad_k),
@@ -749,17 +1002,29 @@ def _plan_core_workspace(
                 _TensorAllocSpec("weight_expert_ids", (state_E,), torch.int32, init="arange"),
                 _TensorAllocSpec("global_to_local_expert", (weight_E,), torch.int32),
                 _TensorAllocSpec("compact_topk_ids", (state_E,), torch.int32),
+                _TensorAllocSpec("micro_intermediate", (micro_intermediate_elements,), torch.float32, init="zeros"),
             ),
         )
 
     if dynamic_physical_tiles is None or dynamic_task_capacity is None:
-        dynamic_tiles, _, dynamic_max_tasks = _dynamic_task_geometry(state_E, n, routed_rows)
+        dynamic_tiles, _, dynamic_max_tasks = _dynamic_task_geometry(
+            state_E,
+            n,
+            routed_rows,
+            tile_n=_dynamic_tile_n(quant_mode),
+        )
     else:
         dynamic_tiles = dynamic_physical_tiles
         dynamic_max_tasks = dynamic_task_capacity
     dynamic_rows_padded = dynamic_tiles * _LEVEL_TILE_M
+    packed_input_shape = (1, dynamic_rows_padded, k // 2)
+    packed_input_dtype = torch.uint8
+    if quant_mode == "w4a16":
+        packed_input_shape = (1, dynamic_rows_padded, k)
+        packed_input_dtype = torch.bfloat16
     return _TPCoreWorkspacePlan(
         implementation=implementation,
+        quant_mode=quant_mode,
         state_E=state_E,
         weight_E=weight_E,
         routed_rows=routed_rows,
@@ -775,7 +1040,7 @@ def _plan_core_workspace(
         + (
             _TensorAllocSpec("token_map", (dynamic_rows_padded,), torch.int32, init="zeros"),
             _TensorAllocSpec("token_weights", (dynamic_rows_padded,), torch.float32, init="zeros"),
-            _TensorAllocSpec("packed_input", (1, dynamic_rows_padded, k // 2), torch.uint8),
+            _TensorAllocSpec("packed_input", packed_input_shape, packed_input_dtype),
             _TensorAllocSpec("packed_input_scale", (dynamic_rows_padded, cols_pad_k), torch.uint8),
             _TensorAllocSpec("expert_write_rows", (state_E,), torch.int32, init="zeros"),
             _TensorAllocSpec("expert_tile_base", (state_E + 1,), torch.int32, init="zeros"),
@@ -821,17 +1086,66 @@ def _allocate_arena_tensor(
     return tensor, offset + nbytes
 
 
-def _allocate_core_arena(plan: _TPCoreWorkspacePlan) -> _TPCoreArena:
+def _core_workspace_nbytes(plan: _TPCoreWorkspacePlan) -> int:
     arena_nbytes = 0
     for spec in plan.tensor_specs:
         arena_nbytes = align_up(arena_nbytes, max(16, _dtype_nbytes(spec.dtype)))
         arena_nbytes += _tensor_numel(spec.shape) * _dtype_nbytes(spec.dtype)
-    shared_arena = torch.empty(arena_nbytes, dtype=torch.uint8, device=plan.device)
-    offset = 0
+    return int(arena_nbytes)
+
+
+def _emit_core_workspace_stats(
+    plan: _TPCoreWorkspacePlan,
+    *,
+    storage: str,
+    required_nbytes: int,
+    capacity_nbytes: int | None = None,
+) -> None:
+    return
+
+
+def _materialize_core_arena(
+    plan: _TPCoreWorkspacePlan,
+    shared_arena: torch.Tensor,
+    *,
+    offset_bytes: int = 0,
+    capacity_nbytes: int | None = None,
+) -> _TPCoreArena:
+    arena_nbytes = _core_workspace_nbytes(plan)
+    offset_bytes = int(offset_bytes)
+    if capacity_nbytes is None:
+        capacity_nbytes = shared_arena.numel() - offset_bytes
+    if capacity_nbytes < arena_nbytes:
+        raise ValueError(
+            f"MoE core arena requires {arena_nbytes} bytes, but only {capacity_nbytes} are available"
+        )
+    relative_offset = 0
     tensors: Dict[str, torch.Tensor] = {}
     for spec in plan.tensor_specs:
-        tensors[spec.name], offset = _allocate_arena_tensor(shared_arena, offset, spec)
+        tensor, absolute_next = _allocate_arena_tensor(
+            shared_arena,
+            offset_bytes + relative_offset,
+            spec,
+        )
+        tensors[spec.name] = tensor
+        relative_offset = absolute_next - offset_bytes
     return _TPCoreArena(plan=plan, shared_arena=shared_arena, tensors=tensors)
+
+
+def _allocate_core_arena(plan: _TPCoreWorkspacePlan) -> _TPCoreArena:
+    arena_nbytes = _core_workspace_nbytes(plan)
+    shared_arena = torch.empty(
+        arena_nbytes,
+        dtype=torch.uint8,
+        device=plan.device,
+    )
+    arena = _materialize_core_arena(plan, shared_arena)
+    _emit_core_workspace_stats(
+        plan,
+        storage="standalone",
+        required_nbytes=arena_nbytes,
+    )
+    return arena
 
 
 def _materialize_workspace_from_core_arena(
@@ -841,10 +1155,12 @@ def _materialize_workspace_from_core_arena(
     a1_gscale: torch.Tensor,
     a2_gscale: torch.Tensor,
     input_scales_static: bool,
+    volatile_launch_state: bool = False,
 ) -> TPMoEWorkspace:
     tensors = arena.tensors
     common_kwargs = dict(
         implementation=plan.implementation,
+        quant_mode=plan.quant_mode,
         state_E=plan.state_E,
         weight_E=plan.weight_E,
         max_rows=plan.max_rows,
@@ -856,6 +1172,7 @@ def _materialize_workspace_from_core_arena(
         row_counts=tensors["row_counts"],
         barrier_count=tensors["barrier_count"],
         barrier_epoch=tensors["barrier_epoch"],
+        volatile_launch_state=bool(volatile_launch_state),
     )
     if plan.implementation == "static":
         workspace = TPCompactStaticWorkspace(
@@ -869,6 +1186,7 @@ def _materialize_workspace_from_core_arena(
             weight_expert_ids=tensors["weight_expert_ids"],
             global_to_local_expert=tensors["global_to_local_expert"],
             compact_topk_ids=tensors["compact_topk_ids"],
+            micro_intermediate=tensors["micro_intermediate"],
         )
         _finalize_workspace_views(workspace)
         return workspace
@@ -906,6 +1224,7 @@ def _materialize_workspace_from_core_arena(
         a1_gscale,
         a2_gscale,
         input_scales_static=input_scales_static,
+        force=volatile_launch_state,
     )
     _finalize_workspace_views(workspace)
     return workspace
@@ -913,6 +1232,7 @@ def _materialize_workspace_from_core_arena(
 
 def _alloc_workspace(
     implementation: str,
+    quant_mode: str,
     state_E: int,
     weight_E: int,
     k: int,
@@ -933,6 +1253,7 @@ def _alloc_workspace(
 ) -> TPMoEWorkspace:
     plan = _plan_core_workspace(
         implementation,
+        quant_mode,
         state_E,
         weight_E,
         k,
@@ -950,7 +1271,25 @@ def _alloc_workspace(
             raise ValueError("storage_key is required when allocating from a workspace pool")
         arena = pool.core_arenas.get(storage_key)
         if arena is None or arena.plan != plan:
-            arena = _allocate_core_arena(plan)
+            if pool.shared_arena is None:
+                arena = _allocate_core_arena(plan)
+            else:
+                if pool.shared_arena.device != plan.device:
+                    raise ValueError(
+                        f"MoE pool arena device {pool.shared_arena.device} does not match plan device {plan.device}"
+                    )
+                arena = _materialize_core_arena(
+                    plan,
+                    pool.shared_arena,
+                    offset_bytes=pool.core_arena_offset_bytes,
+                    capacity_nbytes=pool.core_arena_nbytes,
+                )
+                _emit_core_workspace_stats(
+                    plan,
+                    storage="shared",
+                    required_nbytes=_core_workspace_nbytes(plan),
+                    capacity_nbytes=pool.core_arena_nbytes,
+                )
             pool.core_arenas[storage_key] = arena
     else:
         arena = _allocate_core_arena(plan)
@@ -960,6 +1299,7 @@ def _alloc_workspace(
         a1_gscale=a1_gscale,
         a2_gscale=a2_gscale,
         input_scales_static=input_scales_static,
+        volatile_launch_state=bool(pool is not None and pool.shared_arena is not None),
     )
 
 
@@ -1014,6 +1354,10 @@ def _get_weight_views(
         w13_sf=w13_sf, down_sf=down_sf,
         w1_alpha=_get_plain_cuda_tensor(w1_alphas),
         w2_alpha=_get_plain_cuda_tensor(w2_alphas),
+        w1_storage=w1_fp4,
+        w1_scale_storage=w1_blockscale,
+        w2_storage=w2_fp4,
+        w2_scale_storage=w2_blockscale,
     )
     # Keep as uint8 for dlpack compatibility — torch float4 types are not
     # supported by dlpack, and sglang may load weights as native float4.
@@ -1053,9 +1397,11 @@ def _make_workspace_plan(
     num_topk: int,
     device: torch.device,
     dtype: torch.dtype,
+    quant_mode: str = "nvfp4",
     topk_ids: torch.Tensor | None = None,
     eager_exact_dynamic: bool = False,
 ) -> TPMoEPlan:
+    quant_mode = _normalize_quant_mode(quant_mode)
     routed_rows = num_tokens * num_topk
     implementation, state_E, max_rows = _resolve_workspace_layout(
         num_tokens=num_tokens,
@@ -1066,6 +1412,7 @@ def _make_workspace_plan(
     dynamic_task_capacity = None
     max_tokens_per_launch = num_tokens
     if implementation == "dynamic":
+        dynamic_tile_n = _dynamic_tile_n(quant_mode)
         if eager_exact_dynamic:
             if topk_ids is None:
                 raise ValueError("routing-aware dynamic planning requires topk_ids")
@@ -1073,6 +1420,7 @@ def _make_workspace_plan(
                 topk_ids,
                 weight_E=weight_E,
                 n=n,
+                tile_n=dynamic_tile_n,
             )
             max_tokens_per_launch = _eager_dynamic_token_chunk_limit(
                 topk_ids,
@@ -1080,16 +1428,25 @@ def _make_workspace_plan(
                 k=k,
                 n=n,
                 num_topk=num_topk,
+                quant_mode=quant_mode,
             )
         else:
             dynamic_physical_tiles, _, dynamic_task_capacity = _dynamic_task_geometry(
                 state_E,
                 n,
                 routed_rows,
+                tile_n=dynamic_tile_n,
             )
-            max_tokens_per_launch = _dynamic_token_chunk_limit(weight_E, k, n, num_topk)
+            max_tokens_per_launch = _dynamic_token_chunk_limit(
+                weight_E,
+                k,
+                n,
+                num_topk,
+                quant_mode,
+            )
     return TPMoEPlan(
         implementation=implementation,
+        quant_mode=quant_mode,
         state_E=state_E,
         weight_E=weight_E,
         routed_rows=routed_rows,
@@ -1115,6 +1472,7 @@ def _make_exact_relu2_bs1_nemotron_plan(
     total_pairs = num_topk * num_tokens
     return TPMoEPlan(
         implementation="static",
+        quant_mode="nvfp4",
         state_E=total_pairs,
         weight_E=512,
         routed_rows=total_pairs,
@@ -1159,6 +1517,7 @@ def _validate_workspace(
 ) -> None:
     expected = (
         plan.implementation,
+        plan.quant_mode,
         plan.weight_E,
         plan.k,
         plan.n,
@@ -1168,6 +1527,7 @@ def _validate_workspace(
     )
     actual = (
         workspace.implementation,
+        workspace.quant_mode,
         workspace.weight_E,
         workspace.k,
         workspace.n,
@@ -1178,7 +1538,7 @@ def _validate_workspace(
     if actual != expected:
         raise ValueError(
             "workspace metadata mismatch: "
-            f"expected {(plan.implementation, plan.weight_E, plan.k, plan.n, plan.num_topk, plan.device, plan.dtype)}, "
+            f"expected {(plan.implementation, plan.quant_mode, plan.weight_E, plan.k, plan.n, plan.num_topk, plan.device, plan.dtype)}, "
             f"got {actual}"
         )
     if workspace.state_E < plan.state_E:
@@ -1228,7 +1588,7 @@ def _validate_workspace(
 def _workspace_pool_key(
     implementation: str,
     *,
-    stream_key: int,
+    quant_mode: str,
     state_E: int,
     weight_E: int,
     max_rows: int,
@@ -1246,7 +1606,7 @@ def _workspace_pool_key(
         max_rows = -1
     return (
         implementation,
-        stream_key,
+        quant_mode,
         state_E,
         weight_E,
         max_rows,
@@ -1270,6 +1630,7 @@ def _lookup_capture_static_workspace(
             continue
         if (
             candidate.implementation != plan.implementation
+            or candidate.quant_mode != plan.quant_mode
             or candidate.weight_E != plan.weight_E
             or candidate.k != plan.k
             or candidate.n != plan.n
@@ -1312,10 +1673,8 @@ def _resolve_workspace(
             "workspace must be a TPMoEWorkspace or TPMoEWorkspacePool"
         )
 
-    stream_key = int(torch.cuda.current_stream(plan.device).stream_id)
     key = _workspace_pool_key(
         plan.implementation,
-        stream_key=stream_key,
         state_E=plan.state_E,
         weight_E=plan.weight_E,
         max_rows=plan.max_rows,
@@ -1324,6 +1683,7 @@ def _resolve_workspace(
         num_topk=plan.num_topk,
         device=plan.device,
         dtype=plan.dtype,
+        quant_mode=plan.quant_mode,
     )
     resolved = workspace.workspaces.get(key)
     if resolved is None and torch.cuda.is_current_stream_capturing():
@@ -1337,6 +1697,7 @@ def _resolve_workspace(
     if resolved is None:
         resolved = _alloc_workspace(
             plan.implementation,
+            plan.quant_mode,
             plan.state_E,
             plan.weight_E,
             plan.k,
@@ -1383,6 +1744,7 @@ def _resolve_workspace(
             dynamic_tasks = max(dynamic_tasks or 0, resolved.task_capacity)
         resolved = _alloc_workspace(
             plan.implementation,
+            plan.quant_mode,
             max(plan.state_E, resolved.state_E),
             plan.weight_E,
             plan.k,
@@ -1409,6 +1771,7 @@ def _resolve_workspace(
             a1_gscale,
             a2_gscale,
             input_scales_static=input_scales_static,
+            force=resolved.volatile_launch_state,
         )
     return resolved
 
@@ -1422,8 +1785,10 @@ def allocate_tp_moe_workspace(
     topk_ids: torch.Tensor,
     *,
     input_scales_static: bool = False,
+    quant_mode: str | None = None,
 ) -> TPMoEWorkspace:
     """Allocate reusable scratch covering one unchunked `b12x_moe_fp4` call."""
+    quant_mode = _normalize_quant_mode(quant_mode)
     if a.ndim != 2:
         raise ValueError(f"expected input activations with rank 2, got shape {tuple(a.shape)}")
     if topk_ids.ndim != 2:
@@ -1442,6 +1807,7 @@ def allocate_tp_moe_workspace(
         num_topk=num_topk,
         device=a.device,
         dtype=a.dtype,
+        quant_mode=quant_mode,
     )
     effective_input_scales_static = (
         input_scales_static
@@ -1449,6 +1815,7 @@ def allocate_tp_moe_workspace(
     )
     return _alloc_workspace(
         plan.implementation,
+        plan.quant_mode,
         plan.state_E,
         plan.weight_E,
         plan.k,
@@ -1466,9 +1833,103 @@ def allocate_tp_moe_workspace(
     )
 
 
-def allocate_tp_moe_workspace_pool() -> TPMoEWorkspacePool:
-    """Allocate an explicit caller-owned workspace pool."""
-    return TPMoEWorkspacePool()
+def plan_tp_moe_arena_layout(
+    *,
+    max_tokens: int,
+    weight_E: int,
+    k: int,
+    n: int,
+    num_topk: int,
+    device: torch.device | str,
+    dtype: torch.dtype,
+    core_token_counts: tuple[int, ...] | None = None,
+    route_num_experts: int | None = None,
+    route_logits_dtype: torch.dtype | None = None,
+    quant_mode: str | None = None,
+) -> TPMoEArenaLayout:
+    """Compute the byte layout needed by one lane-owned MoE pool."""
+    quant_mode = _normalize_quant_mode(quant_mode)
+    device = torch.device(device)
+    max_tokens = max(int(max_tokens), 1)
+    weight_E = max(int(weight_E), 1)
+    k = max(int(k), 1)
+    n = max(int(n), 1)
+    num_topk = max(int(num_topk), 1)
+    if core_token_counts is None:
+        core_token_counts = (max_tokens,)
+    else:
+        core_token_counts = tuple(max(int(token_count), 1) for token_count in core_token_counts)
+        if max_tokens not in core_token_counts:
+            core_token_counts = (max_tokens, *core_token_counts)
+    static_cutover_pairs = _get_static_compact_cutover_pairs()
+    max_static_tokens = static_cutover_pairs // num_topk
+    if max_static_tokens >= 1:
+        static_boundary_tokens = min(max_tokens, max_static_tokens)
+        if static_boundary_tokens not in core_token_counts:
+            core_token_counts = (*core_token_counts, static_boundary_tokens)
+    route_num_experts = int(route_num_experts if route_num_experts is not None else weight_E)
+    route_logits_dtype = route_logits_dtype or dtype
+    core_nbytes = 0
+    for token_count in core_token_counts:
+        plan = _make_workspace_plan(
+            num_tokens=token_count,
+            weight_E=weight_E,
+            k=k,
+            n=n,
+            num_topk=num_topk,
+            device=device,
+            dtype=dtype,
+            quant_mode=quant_mode,
+            eager_exact_dynamic=False,
+        )
+        core_plan = _plan_core_workspace(
+            plan.implementation,
+            plan.quant_mode,
+            plan.state_E,
+            plan.weight_E,
+            plan.k,
+            plan.n,
+            plan.num_topk,
+            plan.device,
+            plan.dtype,
+            routed_rows=plan.routed_rows,
+            max_rows=plan.max_rows,
+            dynamic_physical_tiles=plan.dynamic_physical_tiles,
+            dynamic_task_capacity=plan.dynamic_task_capacity,
+        )
+        core_nbytes = max(core_nbytes, _core_workspace_nbytes(core_plan))
+    route_nbytes = _route_workspace_nbytes(
+        num_tokens=max_tokens,
+        num_experts=route_num_experts,
+        top_k=num_topk,
+        logits_dtype=route_logits_dtype,
+    )
+    route_nbytes = align_up(route_nbytes, 16)
+    return TPMoEArenaLayout(
+        route_workspace_nbytes=route_nbytes,
+        core_workspace_nbytes=core_nbytes,
+        total_nbytes=max(route_nbytes + core_nbytes, 1),
+        core_token_counts=core_token_counts,
+    )
+
+
+def allocate_tp_moe_workspace_pool(
+    *,
+    shared_arena: torch.Tensor | None = None,
+    route_workspace_nbytes: int = 0,
+    core_workspace_nbytes: int = 0,
+    frozen: bool = False,
+) -> TPMoEWorkspacePool:
+    """Allocate an explicit caller-owned workspace pool for one execution lane."""
+    pool = TPMoEWorkspacePool()
+    if shared_arena is not None:
+        pool.bind_shared_arena(
+            shared_arena,
+            route_workspace_nbytes=route_workspace_nbytes,
+            core_workspace_nbytes=core_workspace_nbytes,
+            frozen=frozen,
+        )
+    return pool
 
 
 def _get_kernel_cache(impl: str) -> Dict[Tuple, Tuple]:
@@ -1511,19 +1972,38 @@ def _get_impl_mac(impl: str, *, routed_rows: int | None = None) -> int:
     return mac
 
 
-def _select_micro_mma_tiler_mn(max_rows: int, n: int) -> tuple[int, int]:
+def _select_micro_mma_tiler_mn(
+    max_rows: int,
+    n: int,
+    *,
+    resident_clusters: int | None = None,
+) -> tuple[int, int]:
     if os.environ.get("B12X_MOE_TILE_MN"):
         return tuple(int(x) for x in os.environ["B12X_MOE_TILE_MN"].split("x"))
     sm_count = get_num_sm(torch.device("cuda"))
     coarse_tile = (128, 128)
+    if max_rows <= 32 and n <= 256:
+        return (64, 128)
+    if resident_clusters is not None and resident_clusters < sm_count:
+        return coarse_tile
     coarse_tiles = ((max_rows + coarse_tile[0] - 1) // coarse_tile[0]) * (
         (n + coarse_tile[1] - 1) // coarse_tile[1]
     )
     # Single-token decode often lands exactly on the "half the machine" boundary.
     # Keeping the coarse 128x128 tile there leaves the M dimension badly underfilled.
-    if max_rows <= 128 and coarse_tiles <= max(1, sm_count // 2):
+    if max_rows <= 64 or (max_rows <= 128 and coarse_tiles <= max(1, sm_count // 2)):
         return (64, 128)
     return (128, 128)
+
+
+def _select_w4a16_micro_mma_tiler_mn(max_rows: int, n: int) -> tuple[int, int]:
+    if os.environ.get("B12X_MOE_TILE_MN"):
+        return tuple(int(x) for x in os.environ["B12X_MOE_TILE_MN"].split("x"))
+    # The W4A16 compact micro path follows the old micro structure, but the
+    # BF16 inline-dequant tile contract needs a 64-wide N/K tile.
+    if max_rows <= 128:
+        return (64, 64)
+    return (128, 64)
 
 
 def _get_static_kernel(
@@ -1536,23 +2016,36 @@ def _get_static_kernel(
     max_rows: int,
     *,
     topk_ids_dtype: torch.dtype,
-    input_scales_are_reciprocal: bool,
     fast_math: bool,
     mac_override: int | None = None,
     activation: str = "silu",
+    single_token: bool = False,
+    share_input_across_experts: bool = False,
+    share_expert_scales: bool = False,
+    quant_mode: str = "nvfp4",
 ):
-    activation_spec = _get_activation_kernel_spec(activation)
+    quant_mode = _normalize_quant_mode(quant_mode)
+    activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     sf_vec_size = 16
     mac = mac_override if mac_override is not None else _get_impl_mac("static")
     routed_rows = m * num_topk
-    mma_tiler_mn = (128, 128)
-    if num_topk > 1:
-        mma_tiler_mn = _select_micro_mma_tiler_mn(routed_rows, n)
+    # The W4A16 static path follows the BF16 fused-kernel tile contract:
+    # FC1 N is reused as FC2 K, and a 64-wide BF16 tile keeps the gated
+    # A/B/up-B/C shared-memory footprint within the SM120 launch limit.
+    if quant_mode == "w4a16":
+        mma_tiler_mn = (32, 128) if routed_rows <= 100 or routed_rows >= 320 else (32, 64)
+    else:
+        mma_tiler_mn = (128, 128)
+    dynamic_down_scale = False if quant_mode == "w4a16" else _dynamic_down_scale_enabled()
+    if quant_mode != "w4a16" and num_topk > 1:
+        mma_tiler_mn = _select_micro_mma_tiler_mn(routed_rows, n, resident_clusters=mac)
 
     global _LAST_KERNEL
     cache_key = (
-        "static", state_E, weight_E, m, k, n, num_topk, max_rows, mac, mma_tiler_mn, topk_ids_dtype,
-        input_scales_are_reciprocal, fast_math, activation,
+        quant_mode, "static", state_E, weight_E, m, k, n, num_topk, max_rows, mac, mma_tiler_mn, topk_ids_dtype,
+        fast_math, activation,
+        single_token, share_input_across_experts, share_expert_scales,
+        dynamic_down_scale,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -1565,7 +2058,8 @@ def _get_static_kernel(
             return cached
 
 
-    ab_dtype = cutlass.Float4E2M1FN
+    weight_dtype = cutlass.Float4E2M1FN
+    a_scratch_dtype = cutlass.BFloat16 if quant_mode == "w4a16" else weight_dtype
     sf_dtype = cutlass.Float8E4M3FN
     a_dtype = cutlass.BFloat16
     alpha_dtype = cutlass.Float32
@@ -1574,12 +2068,15 @@ def _get_static_kernel(
         sf_vec_size=sf_vec_size,
         mma_tiler_mn=mma_tiler_mn,
         output_tile_count_n=max(1, (n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1]),
-        input_scales_are_reciprocal=input_scales_are_reciprocal,
         fast_math=fast_math,
+        dynamic_down_scale=dynamic_down_scale,
     )
     kernel = activation_spec.make_static_kernel(
         **kernel_kwargs,
         num_topk=num_topk,
+        single_token=single_token,
+        share_input_across_experts=share_input_across_experts,
+        share_expert_scales=share_expert_scales,
     )
 
     rows_pad_k = align_up(max_rows, 128)
@@ -1597,11 +2094,14 @@ def _get_static_kernel(
         cutlass.Float32, (m * num_topk,), assumed_align=4,
     )
     packed_a_fake = cute.runtime.make_fake_compact_tensor(
-        ab_dtype, (max_rows, k, state_E), stride_order=(1, 0, 2), assumed_align=16,
+        a_scratch_dtype, (max_rows, k, state_E), stride_order=(1, 0, 2), assumed_align=16,
     )
     sfa_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+    packed_a_storage_elements = state_E * max_rows * (k // 2)
+    if quant_mode == "w4a16":
+        packed_a_storage_elements = state_E * max_rows * k * _dtype_nbytes(torch.bfloat16)
     packed_a_storage_fake = cute.runtime.make_fake_compact_tensor(
-        cutlass.Uint8, (state_E * max_rows * (k // 2),), assumed_align=16,
+        cutlass.Uint8, (packed_a_storage_elements,), assumed_align=16,
     )
     scale_storage_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Uint8, (state_E * rows_pad_k * cols_pad_k,), assumed_align=16,
@@ -1614,11 +2114,11 @@ def _get_static_kernel(
     )
     w1_n = activation_spec.w1_rows(n)
     b_w13_fake = cute.runtime.make_fake_compact_tensor(
-        ab_dtype, (w1_n, k, weight_E), stride_order=(1, 0, 2), assumed_align=16,
+        weight_dtype, (w1_n, k, weight_E), stride_order=(1, 0, 2), assumed_align=16,
     )
     sfb_w13_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     b_down_fake = cute.runtime.make_fake_compact_tensor(
-        ab_dtype, (k, n, weight_E), stride_order=(1, 0, 2), assumed_align=16,
+        weight_dtype, (k, n, weight_E), stride_order=(1, 0, 2), assumed_align=16,
     )
     sfb_down_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     row_counts_fake = cute.runtime.make_fake_compact_tensor(
@@ -1676,7 +2176,7 @@ def _get_static_kernel(
     return result
 
 
-def _get_micro_kernel(
+def _get_w4a16_micro_compact_kernel(
     state_E: int,
     weight_E: int,
     m: int,
@@ -1686,25 +2186,27 @@ def _get_micro_kernel(
     max_rows: int,
     *,
     topk_ids_dtype: torch.dtype,
-    input_scales_are_reciprocal: bool,
     fast_math: bool,
-    share_input_across_experts: bool = False,
-    share_expert_scales: bool = False,
-    single_token: bool = False,
     mac_override: int | None = None,
     activation: str = "silu",
+    single_token: bool = False,
+    share_input_across_experts: bool = False,
+    share_expert_scales: bool = False,
 ):
-    activation_spec = _get_activation_kernel_spec(activation)
+    quant_mode = "w4a16"
+    activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     sf_vec_size = 16
     mac = mac_override if mac_override is not None else _get_impl_mac("micro")
     routed_rows = m * num_topk
-    mma_tiler_mn = _select_micro_mma_tiler_mn(routed_rows, n)
+    mma_tiler_mn = _select_w4a16_micro_mma_tiler_mn(routed_rows, n)
+    dynamic_down_scale = False
 
     global _LAST_KERNEL
     cache_key = (
-        "micro", state_E, weight_E, m, k, n, num_topk, max_rows, mac, mma_tiler_mn, topk_ids_dtype,
-        input_scales_are_reciprocal, fast_math, share_input_across_experts, share_expert_scales, single_token,
-        activation,
+        quant_mode, "micro_compact", state_E, weight_E, m, k, n, num_topk,
+        max_rows, mac, mma_tiler_mn, topk_ids_dtype,
+        fast_math, activation, single_token, share_input_across_experts,
+        share_expert_scales, dynamic_down_scale,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -1716,22 +2218,21 @@ def _get_micro_kernel(
             _LAST_KERNEL = (cache_key, cached)
             return cached
 
-    ab_dtype = cutlass.Float4E2M1FN
+    weight_dtype = cutlass.Float4E2M1FN
     sf_dtype = cutlass.Float8E4M3FN
     a_dtype = cutlass.BFloat16
     alpha_dtype = cutlass.Float32
 
-    kernel_kwargs = dict(
+    kernel = activation_spec.make_micro_kernel(
         sf_vec_size=sf_vec_size,
         mma_tiler_mn=mma_tiler_mn,
         output_tile_count_n=max(1, (n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1]),
-        input_scales_are_reciprocal=input_scales_are_reciprocal,
         fast_math=fast_math,
         share_input_across_experts=share_input_across_experts,
         share_expert_scales=share_expert_scales,
         single_token=single_token,
+        dynamic_down_scale=dynamic_down_scale,
     )
-    kernel = activation_spec.make_micro_kernel(**kernel_kwargs)
 
     rows_pad_k = align_up(max_rows, 128)
     cols_pad_k = align_up(k // _NVFP4_BLOCK_SIZE, 4)
@@ -1748,11 +2249,13 @@ def _get_micro_kernel(
         cutlass.Float32, (m * num_topk,), assumed_align=4,
     )
     packed_a_fake = cute.runtime.make_fake_compact_tensor(
-        ab_dtype, (max_rows, k, state_E), stride_order=(1, 0, 2), assumed_align=16,
+        cutlass.BFloat16, (max_rows, k, state_E), stride_order=(1, 0, 2), assumed_align=16,
     )
     sfa_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     packed_a_storage_fake = cute.runtime.make_fake_compact_tensor(
-        cutlass.Uint8, (state_E * max_rows * (k // 2),), assumed_align=16,
+        cutlass.Uint8,
+        (state_E * max_rows * k * _dtype_nbytes(torch.bfloat16),),
+        assumed_align=16,
     )
     scale_storage_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Uint8, (state_E * rows_pad_k * cols_pad_k,), assumed_align=16,
@@ -1765,11 +2268,11 @@ def _get_micro_kernel(
     )
     w1_n = activation_spec.w1_rows(n)
     b_w13_fake = cute.runtime.make_fake_compact_tensor(
-        ab_dtype, (w1_n, k, weight_E), stride_order=(1, 0, 2), assumed_align=16,
+        weight_dtype, (w1_n, k, weight_E), stride_order=(1, 0, 2), assumed_align=16,
     )
     sfb_w13_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     b_down_fake = cute.runtime.make_fake_compact_tensor(
-        ab_dtype, (k, n, weight_E), stride_order=(1, 0, 2), assumed_align=16,
+        weight_dtype, (k, n, weight_E), stride_order=(1, 0, 2), assumed_align=16,
     )
     sfb_down_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     row_counts_fake = cute.runtime.make_fake_compact_tensor(
@@ -1825,6 +2328,157 @@ def _get_micro_kernel(
         _MICRO_KERNEL_CACHE[cache_key] = result
     _LAST_KERNEL = (cache_key, result)
     return result
+
+
+def _get_micro_kernel(
+    weight_E: int,
+    m: int,
+    k: int,
+    n: int,
+    num_topk: int,
+    *,
+    topk_ids_dtype: torch.dtype,
+    fast_math: bool,
+    share_input_across_experts: bool = False,
+    share_expert_scales: bool = False,
+    single_token: bool = False,
+    mac_override: int | None = None,
+    activation: str = "silu",
+    device: torch.device | None = None,
+    quant_mode: str = "nvfp4",
+):
+    quant_mode = _normalize_quant_mode(quant_mode)
+    activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
+    mac = mac_override if mac_override is not None else _get_impl_mac("micro")
+    if (
+        mac_override is None
+        and quant_mode == "w4a16"
+        and m > 8
+        and _first_env("B12X_MICRO_MAX_ACTIVE_CLUSTERS") is None
+    ):
+        # Static-window W4A16 direct batches are L1TEX/DRAM-bound; a slightly
+        # smaller resident grid reduces memory pressure on bs10-32.
+        mac = min(mac, 171)
+    dynamic_down_scale = False if quant_mode == "w4a16" else _dynamic_down_scale_enabled()
+
+    global _LAST_KERNEL
+    cache_key = (
+        quant_mode, "micro_direct", m, k, n, num_topk, weight_E, topk_ids_dtype,
+        fast_math, share_input_across_experts,
+        share_expert_scales, single_token, activation, dynamic_down_scale,
+    )
+    last_kkey, last_kval = _LAST_KERNEL
+    if last_kkey == cache_key:
+        return last_kval
+    reuse_compiled = os.environ.get("B12X_MICRO_REUSE_COMPILED", "1") != "0"
+    if reuse_compiled:
+        cached = _MICRO_KERNEL_CACHE.get(cache_key)
+        if cached is not None:
+            _LAST_KERNEL = (cache_key, cached)
+            return cached
+
+    kernel = activation_spec.make_micro_kernel(
+        sf_vec_size=16,
+        mma_tiler_mn=(64, 128),
+        output_tile_count_n=1,
+        fast_math=fast_math,
+        share_input_across_experts=share_input_across_experts,
+        share_expert_scales=share_expert_scales,
+        single_token=single_token,
+        dynamic_down_scale=dynamic_down_scale,
+    )
+    kernel.configure(m, k, n, num_topk, weight_E, max_active_ctas=mac, device=device)
+
+    def dummy(dt):
+        return make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=16)
+
+    ids_dtype = cutlass.Int32 if topk_ids_dtype == torch.int32 else cutlass.Int64
+    barrier_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Int32, (1,), assumed_align=4,
+    )
+
+    raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=cache_key)
+    compile_kwargs = {}
+    compile_options = os.environ.get("B12X_DIRECT_CUTE_OPTIONS", "")
+    if compile_options:
+        compile_kwargs["options"] = compile_options
+    compiled = cute.compile(
+        kernel,
+        dummy(cutlass.BFloat16),     # x_ptr
+        dummy(cutlass.Uint8),         # w1_ptr
+        dummy(cutlass.Uint8),         # w1s_ptr
+        dummy(cutlass.Float32),       # w1a_ptr
+        dummy(cutlass.Float32),       # a1_ptr
+        dummy(cutlass.Float32),       # a2_ptr
+        dummy(cutlass.Uint32),        # inter_ptr
+        dummy(cutlass.Uint8),         # w2_ptr
+        dummy(cutlass.Uint8),         # w2s_ptr
+        dummy(cutlass.Float32),       # w2a_ptr
+        dummy(ids_dtype),             # tid_ptr
+        dummy(cutlass.Float32),       # tw_ptr
+        dummy(cutlass.BFloat16),      # out_ptr
+        barrier_fake,                 # barrier_count
+        barrier_fake,                 # barrier_epoch
+        Int32(m),                     # m_val
+        Int32(kernel.grid_x),         # grid_x
+        current_cuda_stream(),        # stream
+        **compile_kwargs,
+    )
+
+    result = (compiled, kernel.grid_x)
+    if reuse_compiled:
+        _MICRO_KERNEL_CACHE[cache_key] = result
+    _LAST_KERNEL = (cache_key, result)
+    return result
+
+
+def _compiled_direct_micro_accepts_block_dim(compiled, block_dim: int) -> bool:
+    """Return whether the compiled direct micro kernel can launch `block_dim` threads."""
+    cache_key = (id(compiled), int(block_dim))
+    cached = _MICRO_DIRECT_LAUNCH_CAP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    accepted = False
+    try:
+        from cuda.bindings import driver, runtime
+
+        executor = compiled.to(None)
+        kernel_info = getattr(compiled, "kernel_info", None) or {}
+        kernel_name = next(iter(kernel_info.keys()), None)
+        if kernel_name is None and hasattr(compiled, "_get_name"):
+            kernel_name = compiled._get_name()
+        if isinstance(kernel_name, str):
+            kernel_name = kernel_name.encode()
+        if kernel_name is None:
+            raise RuntimeError("compiled micro kernel did not expose a kernel name")
+
+        jit_module = getattr(executor, "jit_module", None)
+        cuda_library = getattr(jit_module, "cuda_library", None)
+        if isinstance(cuda_library, (list, tuple)):
+            cuda_library = cuda_library[0] if cuda_library else None
+        if cuda_library is None:
+            cuda_library = getattr(executor, "kernel", None)
+        if cuda_library is None:
+            raise RuntimeError("compiled micro kernel did not expose a CUDA library")
+
+        err, kernel = runtime.cudaLibraryGetKernel(cuda_library, kernel_name)
+        if err != runtime.cudaError_t.cudaSuccess:
+            raise RuntimeError(f"cudaLibraryGetKernel failed with {err}")
+        cu_kernel = driver.CUkernel(int(kernel))
+        err, max_threads = driver.cuKernelGetAttribute(
+            driver.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+            cu_kernel,
+            0,
+        )
+        if err != driver.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuKernelGetAttribute failed with {err}")
+        accepted = int(max_threads) >= int(block_dim)
+    except Exception:
+        accepted = False
+
+    _MICRO_DIRECT_LAUNCH_CAP_CACHE[cache_key] = accepted
+    return accepted
 
 
 class _DynamicMoELaunch:
@@ -1943,19 +2597,25 @@ def _get_dynamic_kernel(
     max_rows: int,
     *,
     topk_ids_dtype: torch.dtype,
-    input_scales_are_reciprocal: bool,
     fast_math: bool,
     mac_override: int | None = None,
     activation: str = "silu",
+    quant_mode: str = "nvfp4",
 ):
-    activation_spec = _get_activation_kernel_spec(activation)
+    quant_mode = _normalize_quant_mode(quant_mode)
+    activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     sf_vec_size = 16
     mac = mac_override if mac_override is not None else _get_impl_mac("dynamic")
+    dynamic_down_scale = False if quant_mode == "w4a16" else _dynamic_down_scale_enabled()
+    mma_tiler_mn = (
+        _LEVEL_TILE_M,
+        _dynamic_tile_n(quant_mode),
+    )
 
     global _LAST_KERNEL
     cache_key = (
-        "dynamic", E, k, n, num_topk, mac, topk_ids_dtype,
-        input_scales_are_reciprocal, fast_math, activation,
+        quant_mode, "dynamic", E, k, n, num_topk, mac, mma_tiler_mn, topk_ids_dtype,
+        fast_math, activation, dynamic_down_scale,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -1970,16 +2630,17 @@ def _get_dynamic_kernel(
             _LAST_KERNEL = (cache_key, cached)
             return cached
 
-    ab_dtype = cutlass.Float4E2M1FN
+    weight_dtype = cutlass.Float4E2M1FN
+    a_scratch_dtype = cutlass.BFloat16 if quant_mode == "w4a16" else weight_dtype
     sf_dtype = cutlass.Float8E4M3FN
     a_dtype = cutlass.BFloat16
     alpha_dtype = cutlass.Float32
 
     kernel_kwargs = dict(
         sf_vec_size=sf_vec_size,
-        mma_tiler_mn=(_LEVEL_TILE_M, _LEVEL_TILE_N),
-        input_scales_are_reciprocal=input_scales_are_reciprocal,
+        mma_tiler_mn=mma_tiler_mn,
         fast_math=fast_math,
+        dynamic_down_scale=dynamic_down_scale,
     )
     kernel = activation_spec.make_dynamic_kernel(**kernel_kwargs)
     launch = _DynamicMoELaunch(kernel, k=k, num_topk=num_topk)
@@ -1993,7 +2654,7 @@ def _get_dynamic_kernel(
     topk_ids_fake = make_ptr(topk_ids_cutlass_dtype, topk_ids_align, cute.AddressSpace.gmem, assumed_align=topk_ids_align)
     topk_weights_fake = make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4)
 
-    packed_a_fake = make_ptr(ab_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+    packed_a_fake = make_ptr(a_scratch_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     sfa_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     packed_a_storage_fake = make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
     scale_storage_fake = make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
@@ -2029,11 +2690,11 @@ def _get_dynamic_kernel(
     tile_write_count_fake = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
     w1_n = activation_spec.w1_rows(n)
     b_w13_fake = cute.runtime.make_fake_compact_tensor(
-        ab_dtype, (w1_n, k, E), stride_order=(1, 0, 2), assumed_align=16,
+        weight_dtype, (w1_n, k, E), stride_order=(1, 0, 2), assumed_align=16,
     )
     sfb_w13_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     b_down_fake = cute.runtime.make_fake_compact_tensor(
-        ab_dtype, (k, n, E), stride_order=(1, 0, 2), assumed_align=16,
+        weight_dtype, (k, n, E), stride_order=(1, 0, 2), assumed_align=16,
     )
     sfb_down_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     row_counts_fake = cute.runtime.make_fake_compact_tensor(
@@ -2098,6 +2759,7 @@ def _is_exact_relu2_bs1_nemotron_case(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
 ) -> bool:
+    return False
     if not (
         activation == "relu2"
         and a.dtype == torch.bfloat16
@@ -2112,11 +2774,11 @@ def _is_exact_relu2_bs1_nemotron_case(
         and a2_gscale.numel() == 1
     ):
         return False
-    num_tokens = a.shape[0]
-    # Specialized decode path supports bs=1 and bs=2 (the common chatbot
-    # single-request / speculative-verify regime). Larger batches go through
-    # the generic static/dynamic path.
-    return num_tokens in (1, 2) and topk_ids.shape[0] == num_tokens
+    if os.environ.get("B12X_MICRO_SHARE_INPUT_ACROSS_EXPERTS", "1") == "0":
+        return False
+    # This exact launcher compiles the micro-kernel's single-token shared-input
+    # path. Multi-token batches must use the generic static/dynamic path.
+    return a.shape[0] == 1 and topk_ids.shape[0] == 1
 
 
 def _get_exact_relu2_bs1_nemotron_launcher(
@@ -2131,7 +2793,6 @@ def _get_exact_relu2_bs1_nemotron_launcher(
     w2_blockscale: torch.Tensor,
     w2_alphas: torch.Tensor,
     topk_ids_dtype: torch.dtype,
-    input_scales_are_reciprocal: bool,
     fast_math: bool,
 ) -> _ExactRelu2Bs1NemotronLauncher:
     global _LAST_EXACT_RELU2_BS1_NEMOTRON
@@ -2143,7 +2804,6 @@ def _get_exact_relu2_bs1_nemotron_launcher(
         plan.device.index or 0,
         plan.dtype,
         topk_ids_dtype,
-        input_scales_are_reciprocal,
         fast_math,
         num_tokens,
         w1_fp4.data_ptr(),
@@ -2178,11 +2838,11 @@ def _get_exact_relu2_bs1_nemotron_launcher(
     )
     input_gs = _prepare_expert_scale(a1_gscale, plan.weight_E)
     down_input_scale = _prepare_expert_scale(a2_gscale, plan.weight_E)
-    micro_work_tiles = plan.routed_rows * max(1, (plan.n + 128 - 1) // 128)
-    micro_mac = min(_get_impl_mac("micro", routed_rows=plan.routed_rows), micro_work_tiles)
+    static_work_tiles = plan.routed_rows * max(1, (plan.n + 127) // 128)
+    static_mac = min(_get_impl_mac("static", routed_rows=plan.routed_rows), static_work_tiles)
     if get_num_sm(plan.device) <= 96:
-        micro_mac = min(micro_mac, _get_relu2_bs1_spark_micro_cap())
-    compiled, mac = _get_micro_kernel(
+        static_mac = min(static_mac, _get_relu2_bs1_spark_micro_cap())
+    compiled, mac = _get_static_kernel(
         plan.state_E,
         plan.weight_E,
         num_tokens,
@@ -2191,7 +2851,6 @@ def _get_exact_relu2_bs1_nemotron_launcher(
         plan.num_topk,
         plan.max_rows,
         topk_ids_dtype=topk_ids_dtype,
-        input_scales_are_reciprocal=input_scales_are_reciprocal,
         fast_math=fast_math,
         share_input_across_experts=True,
         share_expert_scales=False,
@@ -2252,7 +2911,6 @@ def _launch_exact_relu2_bs1_nemotron(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     scatter_output: torch.Tensor,
-    input_scales_are_reciprocal: bool,
     fast_math: bool,
     input_scales_static: bool,
 ) -> torch.Tensor:
@@ -2269,7 +2927,6 @@ def _launch_exact_relu2_bs1_nemotron(
         w2_blockscale=w2_blockscale,
         w2_alphas=w2_alphas,
         topk_ids_dtype=flat_ids.dtype,
-        input_scales_are_reciprocal=input_scales_are_reciprocal,
         fast_math=fast_math,
     )
     resolved = _resolve_workspace(
@@ -2280,6 +2937,7 @@ def _launch_exact_relu2_bs1_nemotron(
         input_scales_static=input_scales_static,
     )
     assert isinstance(resolved, TPCompactStaticWorkspace)
+    _prepare_workspace_for_launch(resolved)
     launcher.compiled(
         a, flat_ids, flat_weights,
         resolved.packed_a_view, resolved.sfa_ptr,
@@ -2435,30 +3093,33 @@ def _launch_dynamic(
     routed_rows: int,
     max_rows: int,
     topk_ids_dtype: torch.dtype,
-    input_scales_are_reciprocal: bool,
     fast_math: bool,
     stream,
     activation: str = "silu",
+    quant_mode: str = "nvfp4",
 ) -> None:
+    quant_mode = _normalize_quant_mode(quant_mode)
     effective_mac = _get_impl_mac("dynamic", routed_rows=routed_rows)
     if not _dynamic_multicta_enabled():
         effective_mac = 1
     compiled, mac = _get_dynamic_kernel(
         E, m, k, n, num_topk, max_rows,
         topk_ids_dtype=topk_ids_dtype,
-        input_scales_are_reciprocal=input_scales_are_reciprocal,
         fast_math=fast_math,
         mac_override=effective_mac,
         activation=activation,
+        quant_mode=quant_mode,
     )
+    _prepare_workspace_for_launch(workspace)
     _gptr = lambda dtype, t, align=16: make_ptr(dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
     ids_cutlass_dtype = cutlass.Int32 if flat_ids.dtype == torch.int32 else cutlass.Int64
     ids_align = 4 if flat_ids.dtype == torch.int32 else 8
+    scratch_cutlass_dtype = cutlass.BFloat16 if quant_mode == "w4a16" else cutlass.Float4E2M1FN
     compiled(
         _gptr(cutlass.BFloat16, a),
         _gptr(ids_cutlass_dtype, flat_ids, ids_align),
         _gptr(cutlass.Float32, flat_weights, 4),
-        _gptr(cutlass.Float4E2M1FN, workspace.packed_a_view),
+        _gptr(scratch_cutlass_dtype, workspace.packed_a_view),
         workspace.sfa_ptr,
         _gptr(cutlass.Uint8, workspace.packed_a_flat),
         _gptr(cutlass.Uint8, workspace.scale_flat),
@@ -2504,91 +3165,121 @@ def _launch_compact_static(
     num_topk: int,
     routed_rows: int,
     topk_ids_dtype: torch.dtype,
-    input_scales_are_reciprocal: bool,
     fast_math: bool,
     stream,
     share_input_across_experts: bool = False,
     share_expert_scales: bool = False,
     activation: str = "silu",
+    quant_mode: str = "nvfp4",
 ) -> None:
-    micro_cutover_pairs = _get_micro_compact_cutover_pairs()
-    if (
-        micro_cutover_pairs == _MICRO_COMPACT_CUTOVER_PAIRS_DEFAULT
-        and num_topk > 1
-    ):
-        micro_cutover_pairs = _MICRO_COMPACT_CUTOVER_PAIRS_MULTI_TOPK_DEFAULT
-    use_micro = routed_rows <= micro_cutover_pairs
-    static_mac = _get_impl_mac("static", routed_rows=routed_rows)
-    if not use_micro and routed_rows < 40:
-        # Tiny compact launches have very little FC2 tile work, so capping
-        # resident clusters avoids idle CTA participation in the barrier phases.
-        static_mac = min(static_mac, 64)
-    if use_micro:
-        # Micro work can cover at most one m-tile per routed pair and one
-        # FC2 output tile per N tile. Launching more persistent CTAs than that
-        # upper bound only creates idle clusters that sit through the grid
-        # barriers without owning useful work.
-        micro_work_tiles = max(1, routed_rows * max(1, (n + 128 - 1) // 128))
-        micro_mac = min(_get_impl_mac("micro", routed_rows=routed_rows), micro_work_tiles)
-        if (
-            activation == "relu2"
-            and m == 1
-            and routed_rows <= 24
-            and get_num_sm(a.device) <= 96
-        ):
-            # Spark-class parts are bandwidth-limited in this single-token
-            # relu2 path. The generic decode ladder over-resides the micro
-            # kernel here, which shows up as extra barrier churn in graph replay.
-            micro_mac = min(micro_mac, _get_relu2_bs1_spark_micro_cap())
-            # The shared-scale specialization trims a couple of global reads, but
-            # on Spark's single-token relu2 path it also shifts the micro kernel's
-            # register/occupancy balance enough to lose the cap-43 win.
-            share_expert_scales = False
-        # m==1 relu2 shortcut: a single token's top-k is already a dense local
-        # expert set. Keep the routed expert ids in-place so graph replay does
-        # not pay to restage compact ids every launch.
-        if m == 1 and activation == "relu2":
+    quant_mode = _normalize_quant_mode(quant_mode)
+    activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
+    micro_cls = activation_spec.micro_kernel_cls
+    use_micro_direct = quant_mode in {"nvfp4", "w4a16"} and micro_cls.is_supported(
+        m=m, k=k, n=n, num_topk=num_topk,
+        weight_E=weight_E,
+    )
+    use_w4a16_micro_compact = False
+    if use_micro_direct:
+        if flat_ids.dtype in (torch.int32, torch.int64) and flat_ids.is_contiguous():
             launch_ids = flat_ids
-        # Other m==1 activations still need the compact local-id mapping.
-        elif m == 1:
-            compact_ids = workspace.compact_topk_ids[: flat_ids.numel()]
-            compact_ids.copy_(torch.arange(flat_ids.numel(), device=flat_ids.device, dtype=torch.int32))
-            workspace.weight_expert_ids[: flat_ids.numel()].copy_(flat_ids.to(torch.int32))
-            workspace.active_expert_count.fill_(flat_ids.numel())
-            launch_ids = compact_ids
         else:
-            compact_ids = workspace.compact_topk_ids[: flat_ids.numel()]
-            triton_compact_topk_ids(
-                flat_ids,
-                compact_ids,
-                workspace.weight_expert_ids,
-                workspace.active_expert_count,
-            )
-            launch_ids = compact_ids
-        compiled, mac = _get_micro_kernel(
-            workspace.state_E, weight_E, m, k, n, num_topk, workspace.max_rows,
-            topk_ids_dtype=launch_ids.dtype,
-            input_scales_are_reciprocal=input_scales_are_reciprocal,
+            launch_ids = workspace.compact_topk_ids[: flat_ids.numel()]
+            launch_ids.copy_(flat_ids.to(torch.int32))
+        compiled, grid_x = _get_micro_kernel(
+            weight_E, m, k, n, num_topk,
+            topk_ids_dtype=topk_ids_dtype,
             fast_math=fast_math,
             share_input_across_experts=share_input_across_experts,
             share_expert_scales=share_expert_scales,
-            single_token=(
-                m == 1
-                and (activation == "relu2" or share_input_across_experts)
-            ),
-            mac_override=micro_mac,
+            single_token=(m == 1),
             activation=activation,
+            device=a.device,
+            quant_mode=quant_mode,
         )
-    else:
-        compiled, mac = _get_static_kernel(
+        if _compiled_direct_micro_accepts_block_dim(
+            compiled,
+            _DIRECT_MICRO_BLOCK_DIM,
+        ):
+            _prepare_workspace_for_launch(workspace)
+            micro_cls.launch(
+                compiled,
+                x=a,
+                w1_fp4=weights.w1_storage,
+                w1_blockscale=weights.w1_scale_storage,
+                w1_alphas=weights.w1_alpha,
+                a1_gscale=input_gs,
+                a2_gscale=down_input_scale,
+                inter_fp32=workspace.micro_intermediate,
+                w2_fp4=weights.w2_storage,
+                w2_blockscale=weights.w2_scale_storage,
+                w2_alphas=weights.w2_alpha,
+                topk_ids=launch_ids.view(m, num_topk),
+                topk_weights=flat_weights.view(m, num_topk),
+                out=scatter_output,
+                barrier_count=workspace.barrier_count,
+                barrier_epoch=workspace.barrier_epoch,
+                m=m,
+                grid_x=grid_x,
+            )
+            return
+
+    if use_w4a16_micro_compact:
+        micro_tile_n = _select_w4a16_micro_mma_tiler_mn(routed_rows, n)[1]
+        micro_work_tiles = max(1, routed_rows * max(1, (n + micro_tile_n - 1) // micro_tile_n))
+        micro_mac = min(_get_impl_mac("micro", routed_rows=routed_rows), micro_work_tiles)
+        compiled, mac = _get_w4a16_micro_compact_kernel(
             workspace.state_E, weight_E, m, k, n, num_topk, workspace.max_rows,
             topk_ids_dtype=topk_ids_dtype,
-            input_scales_are_reciprocal=input_scales_are_reciprocal,
             fast_math=fast_math,
-            mac_override=static_mac,
+            mac_override=micro_mac,
             activation=activation,
+            single_token=(m == 1),
+            share_input_across_experts=share_input_across_experts,
+            share_expert_scales=share_expert_scales,
         )
-        launch_ids = flat_ids
+        _prepare_workspace_for_launch(workspace)
+        compiled(
+            a, flat_ids, flat_weights,
+            workspace.packed_a_view, workspace.sfa_ptr,
+            workspace.packed_a_flat, workspace.scale_flat,
+            workspace.barrier_count, workspace.barrier_epoch,
+            weights.w13_fp4, weights.sfb_w13_ptr,
+            weights.down_fp4, weights.sfb_down_ptr,
+            workspace.row_counts, workspace.active_expert_count, workspace.weight_expert_ids, workspace.global_to_local_expert,
+            input_gs, weights.w1_alpha, weights.w2_alpha, down_input_scale,
+            scatter_output, workspace.token_map, workspace.token_weights,
+            mac, stream,
+        )
+        return
+
+    if quant_mode == "w4a16":
+        # Existing static MAC tuning was collected for the NVFP4 path. W4A16's
+        # inline BF16 dequant keeps each CTA latency-bound, so compact decode
+        # needs all SMs active instead of the lower NVFP4 ladder entries.
+        static_mac = _get_impl_mac("static")
+    else:
+        static_mac = _get_impl_mac("static", routed_rows=routed_rows)
+        if routed_rows <= 16:
+            static_mac = min(static_mac, 32)
+        elif routed_rows < 40:
+            # Tiny compact launches have very little FC2 tile work, so capping
+            # resident clusters avoids idle CTA participation in the barrier phases.
+            static_mac = min(static_mac, 64)
+
+    compiled, mac = _get_static_kernel(
+        workspace.state_E, weight_E, m, k, n, num_topk, workspace.max_rows,
+        topk_ids_dtype=topk_ids_dtype,
+        fast_math=fast_math,
+        mac_override=static_mac,
+        activation=activation,
+        single_token=(m == 1),
+        share_input_across_experts=share_input_across_experts,
+        share_expert_scales=share_expert_scales,
+        quant_mode=quant_mode,
+    )
+    launch_ids = flat_ids
+    _prepare_workspace_for_launch(workspace)
     compiled(
         a, launch_ids, flat_weights,
         workspace.packed_a_view, workspace.sfa_ptr,
@@ -2606,11 +3297,11 @@ def _launch_compact_static(
 @torch._dynamo.disable
 def b12x_moe_fp4(
     a: torch.Tensor,           # [m, k] bf16 activations
-    a1_gscale: torch.Tensor,   # [E] or scalar — input quant scale
+    a1_gscale: torch.Tensor,   # [E] or scalar — reciprocal input quant global scale
     w1_fp4: torch.Tensor,      # [E, 2*n, k//2] uint8
     w1_blockscale: torch.Tensor,  # [E, ...] float8_e4m3fn swizzled
     w1_alphas: torch.Tensor,   # [E] float32
-    a2_gscale: torch.Tensor,   # [E] or scalar — intermediate quant scale
+    a2_gscale: torch.Tensor,   # [E] or scalar — reciprocal intermediate quant global scale
     w2_fp4: torch.Tensor,      # [E, k, n//2] uint8
     w2_blockscale: torch.Tensor,  # [E, ...] float8_e4m3fn swizzled
     w2_alphas: torch.Tensor,   # [E] float32
@@ -2620,10 +3311,11 @@ def b12x_moe_fp4(
     *,
     workspace: TPMoEWorkspace | TPMoEWorkspacePool,
     output: torch.Tensor | None = None,
-    input_scales_are_reciprocal: bool = False,
+    input_scales_are_reciprocal: bool | None = None,
     input_scales_static: bool = False,
     fast_math: bool | None = None,
     activation: str = "silu",
+    quant_mode: str | None = None,
 ) -> torch.Tensor:
     """MoE with shape-selected fused static or dynamic kernels.
 
@@ -2631,7 +3323,10 @@ def b12x_moe_fp4(
     workloads use dynamic. Large token batches are chunked only when the chosen
     backend cannot describe the required work buffers in a single launch.
     """
-    activation_spec = _get_activation_kernel_spec(activation)
+    _assert_reciprocal_input_scale_contract(input_scales_are_reciprocal)
+    quant_mode_arg = quant_mode
+    quant_mode = _normalize_quant_mode(quant_mode_arg)
+    activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     m, k = a.shape
     E = w1_fp4.shape[0]
     weight_E = E
@@ -2649,6 +3344,17 @@ def b12x_moe_fp4(
         raise NotImplementedError("apply_router_weight_on_input is not implemented in b12x_moe_fp4")
     if fast_math is None:
         fast_math = _FAST_MATH_DEFAULT
+    if quant_mode_arg is None and quant_mode == "w4a16":
+        w1_alphas = _w4a16_default_alpha(
+            w1_alphas,
+            a1_gscale,
+            weight_E,
+        )
+        w2_alphas = _w4a16_default_alpha(
+            w2_alphas,
+            a2_gscale,
+            weight_E,
+        )
     # Shared scalar input scales are weight-side constants in the benchmarked
     # path, so treat them as static and avoid re-expanding them every launch.
     effective_input_scales_static = (
@@ -2717,7 +3423,6 @@ def b12x_moe_fp4(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             scatter_output=scatter_output,
-            input_scales_are_reciprocal=input_scales_are_reciprocal,
             fast_math=fast_math,
             input_scales_static=effective_input_scales_static,
         )
@@ -2730,6 +3435,7 @@ def b12x_moe_fp4(
         num_topk=num_topk,
         device=device,
         dtype=a.dtype,
+        quant_mode=quant_mode,
         topk_ids=topk_ids,
         eager_exact_dynamic=workspace_policy.eager_exact_dynamic,
     )
@@ -2762,10 +3468,10 @@ def b12x_moe_fp4(
                 apply_router_weight_on_input=apply_router_weight_on_input,
                 output=chunk_output[start:end],
                 workspace=workspace,
-                input_scales_are_reciprocal=input_scales_are_reciprocal,
                 input_scales_static=effective_input_scales_static,
                 fast_math=fast_math,
                 activation=activation,
+                quant_mode=quant_mode,
             )
         return chunk_output
 
@@ -2848,10 +3554,10 @@ def b12x_moe_fp4(
             routed_rows=routed_rows,
             max_rows=max_rows,
             topk_ids_dtype=flat_ids.dtype,
-            input_scales_are_reciprocal=input_scales_are_reciprocal,
             fast_math=fast_math,
             stream=stream,
             activation=activation,
+            quant_mode=quant_mode,
         )
     else:
         _launch_compact_static(
@@ -2870,7 +3576,6 @@ def b12x_moe_fp4(
             num_topk=num_topk,
             routed_rows=routed_rows,
             topk_ids_dtype=flat_ids.dtype,
-            input_scales_are_reciprocal=input_scales_are_reciprocal,
             fast_math=fast_math,
             stream=stream,
             share_input_across_experts=(
@@ -2879,8 +3584,13 @@ def b12x_moe_fp4(
                 and a1_gscale.numel() == 1
                 and os.environ.get("B12X_MICRO_SHARE_INPUT_ACROSS_EXPERTS", "1") != "0"
             ),
-            share_expert_scales=(a1_gscale.numel() == 1 and a2_gscale.numel() == 1),
+            share_expert_scales=(
+                activation in ("relu2", "silu")
+                and a1_gscale.numel() == 1
+                and a2_gscale.numel() == 1
+            ),
             activation=activation,
+            quant_mode=quant_mode,
         )
     return scatter_output
 
@@ -2930,11 +3640,132 @@ def _alloc_route_workspace(
     device: torch.device,
     logits_dtype: torch.dtype,
 ) -> _TPRouteWorkspace:
+    required = _route_workspace_nbytes(
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        top_k=top_k,
+        logits_dtype=logits_dtype,
+    )
+    _emit_route_workspace_stats(
+        storage="standalone",
+        required_nbytes=required,
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        top_k=top_k,
+        device=device,
+        logits_dtype=logits_dtype,
+    )
     return _TPRouteWorkspace(
         router_logits=torch.empty(num_tokens, num_experts, device=device, dtype=logits_dtype),
         topk_logits=torch.empty(num_tokens, top_k, device=device, dtype=torch.float32),
         topk_ids=torch.empty(num_tokens, top_k, device=device, dtype=torch.int32),
         topk_weights=torch.empty(num_tokens, top_k, device=device, dtype=torch.float32),
+    )
+
+
+def _route_workspace_specs(
+    *,
+    num_tokens: int,
+    num_experts: int,
+    top_k: int,
+    logits_dtype: torch.dtype,
+) -> tuple[_TensorAllocSpec, ...]:
+    return (
+        _TensorAllocSpec("router_logits", (num_tokens, num_experts), logits_dtype),
+        _TensorAllocSpec("topk_logits", (num_tokens, top_k), torch.float32),
+        _TensorAllocSpec("topk_ids", (num_tokens, top_k), torch.int32),
+        _TensorAllocSpec("topk_weights", (num_tokens, top_k), torch.float32),
+    )
+
+
+def _route_workspace_nbytes(
+    *,
+    num_tokens: int,
+    num_experts: int,
+    top_k: int,
+    logits_dtype: torch.dtype,
+) -> int:
+    offset = 0
+    for spec in _route_workspace_specs(
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        top_k=top_k,
+        logits_dtype=logits_dtype,
+    ):
+        offset = align_up(offset, max(16, _dtype_nbytes(spec.dtype)))
+        offset += _tensor_numel(spec.shape) * _dtype_nbytes(spec.dtype)
+    return int(offset)
+
+
+def _emit_route_workspace_stats(
+    *,
+    storage: str,
+    required_nbytes: int,
+    capacity_nbytes: int | None = None,
+    num_tokens: int,
+    num_experts: int,
+    top_k: int,
+    device: torch.device,
+    logits_dtype: torch.dtype,
+) -> None:
+    return
+
+
+def _materialize_route_workspace(
+    shared_arena: torch.Tensor,
+    *,
+    offset_bytes: int,
+    capacity_nbytes: int,
+    num_tokens: int,
+    num_experts: int,
+    top_k: int,
+    logits_dtype: torch.dtype,
+) -> _TPRouteWorkspace:
+    required = _route_workspace_nbytes(
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        top_k=top_k,
+        logits_dtype=logits_dtype,
+    )
+    if capacity_nbytes < required:
+        raise ValueError(
+            f"MoE route workspace requires {required} bytes, but only {capacity_nbytes} are available"
+        )
+    _emit_route_workspace_stats(
+        storage="shared",
+        required_nbytes=required,
+        capacity_nbytes=capacity_nbytes,
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        top_k=top_k,
+        device=shared_arena.device,
+        logits_dtype=logits_dtype,
+    )
+    offset = int(offset_bytes)
+    tensors: Dict[str, torch.Tensor] = {}
+    for spec in _route_workspace_specs(
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        top_k=top_k,
+        logits_dtype=logits_dtype,
+    ):
+        tensors[spec.name], offset = _allocate_arena_tensor(shared_arena, offset, spec)
+    return _TPRouteWorkspace(
+        router_logits=tensors["router_logits"],
+        topk_logits=tensors["topk_logits"],
+        topk_ids=tensors["topk_ids"],
+        topk_weights=tensors["topk_weights"],
+    )
+
+
+def _slice_route_workspace(route_workspace: _TPRouteWorkspace, num_tokens: int) -> _TPRouteWorkspace:
+    if route_workspace.router_logits.shape[0] == num_tokens:
+        return route_workspace
+    return _TPRouteWorkspace(
+        router_logits=route_workspace.router_logits[:num_tokens],
+        topk_logits=route_workspace.topk_logits[:num_tokens],
+        topk_ids=route_workspace.topk_ids[:num_tokens],
+        topk_weights=route_workspace.topk_weights[:num_tokens],
     )
 
 
@@ -2954,24 +3785,45 @@ def _get_route_workspace(
 
     if isinstance(workspace, TPMoEWorkspacePool):
         key = (
-            int(torch.cuda.current_stream(device=device).stream_id),
             device.index,
-            m,
             num_experts,
             top_k,
             logits_dtype,
         )
         route_workspace = workspace.route_workspaces.get(key)
-        if route_workspace is None:
-            route_workspace = _alloc_route_workspace(
-                num_tokens=m,
-                num_experts=num_experts,
-                top_k=top_k,
-                device=device,
-                logits_dtype=logits_dtype,
-            )
+        needs_growth = (
+            route_workspace is None
+            or route_workspace.router_logits.shape[0] < m
+            or route_workspace.router_logits.shape[1] != num_experts
+            or route_workspace.topk_ids.shape[1] != top_k
+            or route_workspace.router_logits.dtype != logits_dtype
+            or route_workspace.router_logits.device != device
+        )
+        if needs_growth:
+            if workspace.shared_arena is None:
+                route_workspace = _alloc_route_workspace(
+                    num_tokens=m,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    device=device,
+                    logits_dtype=logits_dtype,
+                )
+            else:
+                if workspace.shared_arena.device != device:
+                    raise ValueError(
+                        f"MoE pool arena device {workspace.shared_arena.device} does not match hidden_states device {device}"
+                    )
+                route_workspace = _materialize_route_workspace(
+                    workspace.shared_arena,
+                    offset_bytes=0,
+                    capacity_nbytes=workspace.route_workspace_nbytes,
+                    num_tokens=m,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    logits_dtype=logits_dtype,
+                )
             workspace.route_workspaces[key] = route_workspace
-        return route_workspace
+        return _slice_route_workspace(route_workspace, m)
 
     route_workspace = workspace.route_workspace
     if (
@@ -3218,10 +4070,11 @@ def b12x_sparse_moe_fp4(
     routed_scaling_factor: float = 1.0,
     output: torch.Tensor | None = None,
     return_routing: bool = False,
-    input_scales_are_reciprocal: bool = False,
+    input_scales_are_reciprocal: bool | None = None,
     input_scales_static: bool = False,
     fast_math: bool | None = None,
     activation: str = "silu",
+    quant_mode: str | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
     """Sparse-block FP4 MoE wrapper above the routed-expert TP primitive.
 
@@ -3229,6 +4082,10 @@ def b12x_sparse_moe_fp4(
     low-level contract while giving higher-level integrations a single call that
     can own `gate -> topk -> routed experts` at the sparse MoE block seam.
     """
+
+    _assert_reciprocal_input_scale_contract(input_scales_are_reciprocal)
+    quant_mode_arg = quant_mode
+    _normalize_quant_mode(quant_mode_arg)
 
     if routing is not None:
         if top_k is not None or gate_weight is not None or gate_bias is not None or router_logits is not None:

@@ -16,23 +16,34 @@ class MoEMicroKernelRelu2(MoEMicroKernelBackend):
         mma_tiler_mn: Tuple[int, int],
         output_tile_count_n: int,
         *,
-        input_scales_are_reciprocal: bool = False,
         fast_math: bool = False,
         share_input_across_experts: bool = False,
         share_expert_scales: bool = False,
         single_token: bool = False,
+        dynamic_down_scale: bool = False,
     ):
         super().__init__(
             sf_vec_size,
             mma_tiler_mn,
             output_tile_count_n,
-            input_scales_are_reciprocal=input_scales_are_reciprocal,
             fast_math=fast_math,
             activation="relu2",
             share_input_across_experts=share_input_across_experts,
             share_expert_scales=share_expert_scales,
             single_token=single_token,
+            dynamic_down_scale=dynamic_down_scale,
         )
+
+    @classmethod
+    def is_supported(
+        cls,
+        m: int,
+        k: int,
+        n: int,
+        num_topk: int,
+        weight_E: int,
+    ) -> bool:
+        return super().is_supported(m, k, n, num_topk, weight_E)
 
 
 class MoEStaticKernelRelu2(MoEStaticKernelBackend):
@@ -43,17 +54,23 @@ class MoEStaticKernelRelu2(MoEStaticKernelBackend):
         output_tile_count_n: int,
         *,
         exact_mma_m_tiles: bool = False,
-        input_scales_are_reciprocal: bool = False,
         fast_math: bool = False,
+        single_token: bool = False,
+        share_input_across_experts: bool = False,
+        share_expert_scales: bool = False,
+        dynamic_down_scale: bool = False,
     ):
         super().__init__(
             sf_vec_size,
             mma_tiler_mn,
             output_tile_count_n,
             exact_mma_m_tiles=exact_mma_m_tiles,
-            input_scales_are_reciprocal=input_scales_are_reciprocal,
             fast_math=fast_math,
             activation="relu2",
+            single_token=single_token,
+            share_input_across_experts=share_input_across_experts,
+            share_expert_scales=share_expert_scales,
+            dynamic_down_scale=dynamic_down_scale,
         )
 
 
@@ -63,15 +80,15 @@ class MoEDynamicKernelRelu2(MoEDynamicKernelBackend):
         sf_vec_size: int,
         mma_tiler_mn: Tuple[int, int],
         *,
-        input_scales_are_reciprocal: bool = False,
         fast_math: bool = False,
+        dynamic_down_scale: bool = False,
     ):
         super().__init__(
             sf_vec_size,
             mma_tiler_mn,
-            input_scales_are_reciprocal=input_scales_are_reciprocal,
             fast_math=fast_math,
             activation="relu2",
+            dynamic_down_scale=dynamic_down_scale,
         )
 
 

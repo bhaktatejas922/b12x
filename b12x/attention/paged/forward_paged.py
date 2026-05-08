@@ -766,6 +766,48 @@ def _exp2_approx_ftz_f32(a: Float32, *, loc=None, ip=None) -> Float32:
     )
 
 
+@cute.jit
+def _apply_attention_sink_after_lse_scale(
+    o_frag: cute.Tensor,
+    m_frag: cute.Tensor,
+    d_frag: cute.Tensor,
+    mAttentionSinkBias: cute.Tensor,
+    mma_q,
+    row_slot,
+    q_head_idx: Int32,
+    row_valid: Int32,
+    causal_k_limit: Int32,
+    chunk_start: Int32,
+    chunk_end: Int32,
+    warp_kv_idx: Int32,
+    num_mma_d_vo,
+    softmax_scale_log2: Float32,
+    has_attention_sink_bias,
+    split_kv,
+):
+    if m_frag[mma_q, row_slot] != -Float32.inf:
+        m_frag[mma_q, row_slot] = Float32(m_frag[mma_q, row_slot] * softmax_scale_log2)
+    if const_expr(has_attention_sink_bias):
+        sink_owner = (row_valid != Int32(0)) and (warp_kv_idx == Int32(0))
+        if const_expr(split_kv):
+            if sink_owner:
+                sink_owner = (chunk_start <= causal_k_limit) and (causal_k_limit < chunk_end)
+        if sink_owner:
+            old_m = m_frag[mma_q, row_slot]
+            sink_m = Float32(mAttentionSinkBias[q_head_idx] * attention_utils.LOG2_E)
+            new_m = attention_utils.fmax(old_m, sink_m)
+            old_scale = Float32(0.0) if old_m == -Float32.inf else _exp2_approx_ftz_f32(old_m - new_m)
+            sink_scale = _exp2_approx_ftz_f32(sink_m - new_m)
+            d_frag[mma_q, row_slot] = Float32(d_frag[mma_q, row_slot] * old_scale + sink_scale)
+            for mma_d in cutlass.range_constexpr(num_mma_d_vo):
+                reg_base = row_slot * 2
+                o_frag[mma_q, mma_d, reg_base + 0] = Float32(o_frag[mma_q, mma_d, reg_base + 0] * old_scale)
+                o_frag[mma_q, mma_d, reg_base + 1] = Float32(o_frag[mma_q, mma_d, reg_base + 1] * old_scale)
+                o_frag[mma_q, mma_d, reg_base + 4] = Float32(o_frag[mma_q, mma_d, reg_base + 4] * old_scale)
+                o_frag[mma_q, mma_d, reg_base + 5] = Float32(o_frag[mma_q, mma_d, reg_base + 5] * old_scale)
+            m_frag[mma_q, row_slot] = Float32(new_m)
+
+
 @dsl_user_op
 def _exit_thread(
     *,
@@ -2061,7 +2103,7 @@ def _literal_update_mdo_states_fp32_pack_p_pairwise(
 
 
 class PagedForwardKernel:
-    DECODE_MXFP8_RUNTIME_CHUNK_THRESHOLD = 11 * 64
+    DECODE_NATIVE_FP8_RUNTIME_CHUNK_THRESHOLD = 11 * 64
 
     def __init__(
         self,
@@ -2071,25 +2113,31 @@ class PagedForwardKernel:
         dtype_o: Type[cutlass.Numeric],
         *,
         traits: PagedForwardTraits,
+        gqa_group_size: int,
         split_kv: bool,
         single_request_decode_graph: bool = False,
         single_qtile_decode_graph: bool = False,
         regularized_decode_graph: bool = False,
-        mxfp8_turbo: bool = False,
-        enable_mxfp8_pv: bool = False,
+        use_native_fp8_qk: bool = False,
+        use_native_fp8_pv: bool = False,
         decode_only: bool = False,
-        decode_mxfp8_runtime_chunk_guard: bool = False,
+        decode_native_fp8_runtime_chunk_guard: bool = False,
+        window_left: int = -1,
+        has_attention_sink_bias: bool = False,
     ):
         self.dtype_q = dtype_q
         self.dtype_kv = dtype_kv
         self.dtype_kv_storage = dtype_kv_storage
         self.dtype_o = dtype_o
         self.traits = traits
+        self.gqa_group_size = int(gqa_group_size)
         self.split_kv = split_kv
         self.single_request_decode_graph = single_request_decode_graph
         self.single_qtile_decode_graph = single_qtile_decode_graph
         self.regularized_decode_graph = regularized_decode_graph
         self.decode_only = decode_only
+        self.window_left = int(window_left)
+        self.has_attention_sink_bias = bool(has_attention_sink_bias)
         self.kv_is_fp8 = dtype_kv == cutlass.Float8E4M3FN
         self.vec_size = traits.head_dim_vo // 32
         self.total_warps = traits.num_warps_q * traits.num_warps_kv
@@ -2103,11 +2151,25 @@ class PagedForwardKernel:
             if traits.num_warps_kv > 1 or self.kv_is_fp8
             else (2 if q_stage_bytes + 2 * kv_stage_bytes <= traits.max_smem_per_threadblock else 1)
         )
+        bf16_plane_decode_dims_supported = (
+            not self.kv_is_fp8
+            and traits.head_dim_qk % 64 == 0
+            and traits.head_dim_vo % 64 == 0
+            and traits.head_dim_qk <= 256
+            and traits.head_dim_vo <= 256
+        )
+        fp8_plane_decode_dims_supported = (
+            self.kv_is_fp8
+            and traits.head_dim_qk % 64 == 0
+            and traits.head_dim_vo % 128 == 0
+            and traits.head_dim_qk > 128
+            and traits.head_dim_qk <= 256
+            and traits.head_dim_vo <= 256
+        )
         base_use_paged_kv_tma_decode = (
             dtype_q == cutlass.BFloat16
             and dtype_o == cutlass.BFloat16
-            and traits.head_dim_qk == 256
-            and traits.head_dim_vo == 256
+            and (bf16_plane_decode_dims_supported or fp8_plane_decode_dims_supported)
             and self.num_stages == 1
             and traits.num_warps_kv > 1
             and traits.num_warps_q == 1
@@ -2166,28 +2228,41 @@ class PagedForwardKernel:
         self.kv_tma_plane_head_dim = 128 if self.kv_is_fp8 else 64
         self.kv_tma_plane_mem_dtype = cutlass.Uint8 if self.kv_is_fp8 else self.dtype_kv_storage
         self.kv_tma_internal_type = None
-        self.kv_tma_plane_count = (
-            (2 if self.kv_is_fp8 else 4)
+        self.k_tma_plane_count = (
+            (traits.head_dim_qk + self.kv_tma_plane_head_dim - 1) // self.kv_tma_plane_head_dim
             if self.use_paged_kv_tma_exact_plane_bf16_layout
             else 1
         )
-        self.kv_tma_copy_bytes_k = self.stage_tile_rows * traits.head_dim_qk * (dtype_kv_storage.width // 8)
-        self.kv_tma_copy_bytes_v = self.stage_tile_rows * traits.head_dim_vo * (dtype_kv_storage.width // 8)
-        self.use_mxfp8_qk = (
-            mxfp8_turbo
+        self.v_tma_plane_count = (
+            (traits.head_dim_vo + self.kv_tma_plane_head_dim - 1) // self.kv_tma_plane_head_dim
+            if self.use_paged_kv_tma_exact_plane_bf16_layout
+            else 1
+        )
+        self.kv_tma_plane_count = max(self.k_tma_plane_count, self.v_tma_plane_count)
+        kv_storage_bytes = dtype_kv_storage.width // 8
+        self.kv_tma_copy_bytes_k = (
+            self.stage_tile_rows * self.k_tma_plane_count * self.kv_tma_plane_head_dim * kv_storage_bytes
+        )
+        self.kv_tma_copy_bytes_v = (
+            self.stage_tile_rows * self.v_tma_plane_count * self.kv_tma_plane_head_dim * kv_storage_bytes
+        )
+        self.use_native_fp8_qk_mma = (
+            use_native_fp8_qk
             and self.kv_is_fp8
             and dtype_q == cutlass.BFloat16
             and traits.head_dim_qk % 32 == 0
             and traits.num_mma_d_qk % 2 == 0
         )
-        self.use_mxfp8_pv = (
-            enable_mxfp8_pv
+        self.use_native_fp8_pv_mma = (
+            use_native_fp8_pv
             and self.kv_is_fp8
             and dtype_q == cutlass.BFloat16
             and traits.num_warps_kv == 1
             and traits.num_mma_kv % 2 == 0
         )
-        self.decode_mxfp8_runtime_chunk_guard = self.use_mxfp8_qk and decode_only and decode_mxfp8_runtime_chunk_guard
+        self.decode_native_fp8_runtime_chunk_guard = (
+            self.use_native_fp8_qk_mma and decode_only and decode_native_fp8_runtime_chunk_guard
+        )
         self.softmax_scale_log2 = Float32((traits.head_dim_qk ** -0.5) * attention_utils.LOG2_E)
 
     def _get_shared_storage_cls(self):
@@ -2298,21 +2373,22 @@ class PagedForwardKernel:
             page_id = mPageTable[request_idx, page_iter]
             row_valid = row_idx < valid_rows
             row_byte_base = (((page_id * page_size + entry_idx) * num_kv_heads) + kv_head_idx) * row_bytes
-            for vec_iter in cutlass.range_constexpr(row_bytes // 128):
+            for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
                 vec_idx = Int32(lane_col + vec_iter * 8)
                 src_byte_idx = row_byte_base + vec_idx * 16
                 dst_byte_idx = stage_byte_offset + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
+                vec_valid = row_valid and (vec_idx * Int32(16) < row_bytes)
                 if const_expr(fill_zero):
                     _cp_async_load_128b_zfill(
                         shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
                         get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                        cutlass.select_(row_valid, Int32(16), Int32(0)),
+                        cutlass.select_(vec_valid, Int32(16), Int32(0)),
                     )
                 else:
                     _cp_async_load_128b_pred(
                         shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
                         get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                        Int32(row_valid),
+                        Int32(vec_valid),
                     )
 
     @cute.jit
@@ -2341,6 +2417,29 @@ class PagedForwardKernel:
         load_tma3(src_idx=src_idx, producer_state=producer_state)
 
     @cute.jit
+    def _issue_paged_kv_tma_copy_3planes(
+        self,
+        load_tma0,
+        load_tma1,
+        load_tma2,
+        pipeline_tma,
+        producer_state,
+        mPageTable: cute.Tensor,
+        request_idx,
+        tile_token_base,
+        page_size,
+        stage_tile_rows,
+    ):
+        page_idx = tile_token_base // page_size
+        del stage_tile_rows
+        page_id = Int32(0) if const_expr(os.environ.get("B12X_PAGED_KV_TMA_FORCE_PAGE0", "0") == "1") else mPageTable[request_idx, page_idx]
+        pipeline_tma.producer_acquire(producer_state)
+        src_idx = page_id
+        load_tma0(src_idx=src_idx, producer_state=producer_state)
+        load_tma1(src_idx=src_idx, producer_state=producer_state)
+        load_tma2(src_idx=src_idx, producer_state=producer_state)
+
+    @cute.jit
     def _issue_paged_kv_tma_copy_2planes(
         self,
         load_tma0,
@@ -2360,6 +2459,25 @@ class PagedForwardKernel:
         src_idx = page_id
         load_tma0(src_idx=src_idx, producer_state=producer_state)
         load_tma1(src_idx=src_idx, producer_state=producer_state)
+
+    @cute.jit
+    def _issue_paged_kv_tma_copy_1plane(
+        self,
+        load_tma0,
+        pipeline_tma,
+        producer_state,
+        mPageTable: cute.Tensor,
+        request_idx,
+        tile_token_base,
+        page_size,
+        stage_tile_rows,
+    ):
+        page_idx = tile_token_base // page_size
+        del stage_tile_rows
+        page_id = Int32(0) if const_expr(os.environ.get("B12X_PAGED_KV_TMA_FORCE_PAGE0", "0") == "1") else mPageTable[request_idx, page_idx]
+        pipeline_tma.producer_acquire(producer_state)
+        src_idx = page_id
+        load_tma0(src_idx=src_idx, producer_state=producer_state)
 
     @cute.jit
     def _async_copy_q_tile_permuted_128b(
@@ -2441,9 +2559,7 @@ class PagedForwardKernel:
             return False
         if dtype_o not in (cutlass.Float16, cutlass.BFloat16):
             return False
-        if traits.head_dim_qk != traits.head_dim_vo:
-            return False
-        if traits.head_dim_qk % 32 != 0:
+        if traits.head_dim_qk % 32 != 0 or traits.head_dim_vo % 32 != 0:
             return False
         if traits.num_threads != 128:
             return False
@@ -2465,7 +2581,9 @@ class PagedForwardKernel:
         mKvTileIndices: cute.Tensor,
         mOIndptr: cute.Tensor,
         mKvChunkSizePtr: cute.Tensor,
+        mKvWindowStartTokens: cute.Tensor,
         mBlockValidMask: cute.Tensor,
+        mAttentionSinkBias: cute.Tensor,
         mO: cute.Tensor,
         mLSE: cute.Tensor,
         mKDescale: cute.Tensor | None,
@@ -2482,8 +2600,13 @@ class PagedForwardKernel:
             raise ValueError("mCacheSeqlens and mCuSeqlensQ must be rank-1")
         if const_expr(len(mRequestIndices.shape) != 1 or len(mQoTileIndices.shape) != 1 or len(mKvTileIndices.shape) != 1):
             raise ValueError("worklist tensors must be rank-1")
-        if const_expr(len(mOIndptr.shape) != 1 or len(mKvChunkSizePtr.shape) != 1 or len(mBlockValidMask.shape) != 1):
-            raise ValueError("mOIndptr, mKvChunkSizePtr, and mBlockValidMask must be rank-1")
+        if const_expr(
+            len(mOIndptr.shape) != 1
+            or len(mKvChunkSizePtr.shape) != 1
+            or len(mKvWindowStartTokens.shape) != 1
+            or len(mBlockValidMask.shape) != 1
+        ):
+            raise ValueError("mOIndptr, mKvChunkSizePtr, mKvWindowStartTokens, and mBlockValidMask must be rank-1")
         if const_expr(len(mO.shape) != 3 or len(mLSE.shape) != 2):
             raise ValueError("mO must be rank-3 and mLSE must be rank-2")
         if const_expr(mKDescale is not None and len(mKDescale.shape) not in (1, 2)):
@@ -2572,7 +2695,9 @@ class PagedForwardKernel:
             mKvTileIndices,
             mOIndptr,
             mKvChunkSizePtr,
+            mKvWindowStartTokens,
             mBlockValidMask,
+            mAttentionSinkBias,
             mO,
             mLSE,
             mKDescale,
@@ -2601,7 +2726,9 @@ class PagedForwardKernel:
         mKvTileIndices: cute.Tensor,
         mOIndptr: cute.Tensor,
         mKvChunkSizePtr: cute.Tensor,
+        mKvWindowStartTokens: cute.Tensor,
         mBlockValidMask: cute.Tensor,
+        mAttentionSinkBias: cute.Tensor,
         mO: cute.Tensor,
         mLSE: cute.Tensor,
         mKDescale: cute.Tensor | None,
@@ -2645,12 +2772,15 @@ class PagedForwardKernel:
                 request_partial_end = mOIndptr[1]
             elif const_expr(self.single_qtile_decode_graph):
                 request_idx = mRequestIndices[work_idx]
-                kv_tile_idx = work_idx - mOIndptr[mRequestIndices[work_idx]]
+                max_chunks_per_req = Int32(mO.shape[0] // mPageTable.shape[0])
+                request_partial_start = request_idx * max_chunks_per_req
+                kv_tile_idx = work_idx - request_partial_start
                 q_start = request_idx
                 q_end = request_idx + 1
                 qo_len = Int32(1)
-                request_partial_start = mOIndptr[request_idx]
-                request_partial_end = mOIndptr[request_idx + 1]
+                request_partial_end = request_partial_start + (
+                    mOIndptr[request_idx + 1] - mOIndptr[request_idx]
+                )
             elif const_expr(self.decode_only):
                 request_idx = mRequestIndices[work_idx]
                 kv_tile_idx = mKvTileIndices[work_idx]
@@ -2688,11 +2818,12 @@ class PagedForwardKernel:
             )
         kv_chunk_size = mKvChunkSizePtr[0]
 
-        chunk_start = kv_tile_idx * kv_chunk_size if const_expr(self.split_kv) else 0
+        kv_window_start = mKvWindowStartTokens[request_idx] if const_expr(self.window_left >= 0) else Int32(0)
+        chunk_start = kv_window_start + kv_tile_idx * kv_chunk_size if const_expr(self.split_kv) else kv_window_start
         chunk_end = (
             cutlass.select_(
-                (kv_tile_idx + 1) * kv_chunk_size < cache_len,
-                (kv_tile_idx + 1) * kv_chunk_size,
+                kv_window_start + (kv_tile_idx + 1) * kv_chunk_size < cache_len,
+                kv_window_start + (kv_tile_idx + 1) * kv_chunk_size,
                 cache_len,
             )
             if const_expr(self.split_kv)
@@ -2719,6 +2850,9 @@ class PagedForwardKernel:
             stage_tile_rows * self.kv_tma_plane_head_dim * (self.dtype_kv_storage.width // 8)
         )
         kv_plane_total_bytes = self.num_stages * kv_plane_stage_bytes
+        k_payload_bytes = max(k_bytes, self.k_tma_plane_count * kv_plane_total_bytes)
+        v_payload_bytes = max(v_bytes, self.v_tma_plane_count * kv_plane_total_bytes)
+        v_payload_offset = q_bytes + k_payload_bytes
         warp_linear_idx = warp_kv_idx * self.traits.num_warps_q + warp_q_idx
         tidx = lane + 32 * (warp_q_idx + self.traits.num_warps_q * warp_kv_idx)
         packed_tile_rows = packed_tile_end - packed_tile_start
@@ -2754,12 +2888,12 @@ class PagedForwardKernel:
             payload_u8,
             cutlass.Uint8,
             q_bytes,
-            cute.make_layout((k_bytes,), stride=(1,)),
+            cute.make_layout((k_payload_bytes,), stride=(1,)),
         )
         sV = _make_payload_tensor(
             payload_u8,
             self.dtype_kv_storage,
-            q_bytes + k_bytes,
+            v_payload_offset,
             cute.make_layout(
                 (stage_tile_rows, self.traits.head_dim_vo, self.num_stages),
                 stride=(self.traits.head_dim_vo, 1, stage_tile_rows * self.traits.head_dim_vo),
@@ -2768,8 +2902,8 @@ class PagedForwardKernel:
         sVStageBytes = _make_payload_tensor(
             payload_u8,
             cutlass.Uint8,
-            q_bytes + k_bytes,
-            cute.make_layout((v_bytes,), stride=(1,)),
+            v_payload_offset,
+            cute.make_layout((v_payload_bytes,), stride=(1,)),
         )
         sKTma = None
         sVTma = None
@@ -2782,14 +2916,18 @@ class PagedForwardKernel:
             ),
             self._get_paged_kv_tma_plane_stage_layout(),
         )
-        sKPlane1 = _get_memrange_tensor(
-            _make_payload_memrange(
-                payload_u8,
-                self.kv_tma_plane_mem_dtype,
-                q_bytes + 1 * kv_plane_total_bytes,
-                self.num_stages * stage_tile_rows * self.kv_tma_plane_head_dim,
-            ),
-            self._get_paged_kv_tma_plane_stage_layout(),
+        sKPlane1 = (
+            _get_memrange_tensor(
+                _make_payload_memrange(
+                    payload_u8,
+                    self.kv_tma_plane_mem_dtype,
+                    q_bytes + 1 * kv_plane_total_bytes,
+                    self.num_stages * stage_tile_rows * self.kv_tma_plane_head_dim,
+                ),
+                self._get_paged_kv_tma_plane_stage_layout(),
+            )
+            if const_expr(self.k_tma_plane_count > 1)
+            else None
         )
         sKPlane2 = (
             _get_memrange_tensor(
@@ -2801,7 +2939,7 @@ class PagedForwardKernel:
                 ),
                 self._get_paged_kv_tma_plane_stage_layout(),
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.k_tma_plane_count > 2)
             else None
         )
         sKPlane3 = (
@@ -2814,38 +2952,42 @@ class PagedForwardKernel:
                 ),
                 self._get_paged_kv_tma_plane_stage_layout(),
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.k_tma_plane_count > 3)
             else None
         )
         sVPlane0 = _get_memrange_tensor(
             _make_payload_memrange(
                 payload_u8,
                 self.kv_tma_plane_mem_dtype,
-                q_bytes + k_bytes + 0 * kv_plane_total_bytes,
+                v_payload_offset + 0 * kv_plane_total_bytes,
                 self.num_stages * stage_tile_rows * self.kv_tma_plane_head_dim,
             ),
             self._get_paged_kv_tma_plane_stage_layout(),
         )
-        sVPlane1 = _get_memrange_tensor(
-            _make_payload_memrange(
-                payload_u8,
-                self.kv_tma_plane_mem_dtype,
-                q_bytes + k_bytes + 1 * kv_plane_total_bytes,
-                self.num_stages * stage_tile_rows * self.kv_tma_plane_head_dim,
-            ),
-            self._get_paged_kv_tma_plane_stage_layout(),
+        sVPlane1 = (
+            _get_memrange_tensor(
+                _make_payload_memrange(
+                    payload_u8,
+                    self.kv_tma_plane_mem_dtype,
+                    v_payload_offset + 1 * kv_plane_total_bytes,
+                    self.num_stages * stage_tile_rows * self.kv_tma_plane_head_dim,
+                ),
+                self._get_paged_kv_tma_plane_stage_layout(),
+            )
+            if const_expr(self.v_tma_plane_count > 1)
+            else None
         )
         sVPlane2 = (
             _get_memrange_tensor(
                 _make_payload_memrange(
                     payload_u8,
                     self.kv_tma_plane_mem_dtype,
-                    q_bytes + k_bytes + 2 * kv_plane_total_bytes,
+                    v_payload_offset + 2 * kv_plane_total_bytes,
                     self.num_stages * stage_tile_rows * self.kv_tma_plane_head_dim,
                 ),
                 self._get_paged_kv_tma_plane_stage_layout(),
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.v_tma_plane_count > 2)
             else None
         )
         sVPlane3 = (
@@ -2853,12 +2995,12 @@ class PagedForwardKernel:
                 _make_payload_memrange(
                     payload_u8,
                     self.kv_tma_plane_mem_dtype,
-                    q_bytes + k_bytes + 3 * kv_plane_total_bytes,
+                    v_payload_offset + 3 * kv_plane_total_bytes,
                     self.num_stages * stage_tile_rows * self.kv_tma_plane_head_dim,
                 ),
                 self._get_paged_kv_tma_plane_stage_layout(),
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.v_tma_plane_count > 3)
             else None
         )
         pipeline_kv_consumer_group = cutlass.pipeline.CooperativeGroup(
@@ -2907,10 +3049,14 @@ class PagedForwardKernel:
             (self.stage_tile_rows, self.kv_tma_plane_head_dim),
             (0, 0, None),
         )
-        gKTma1 = cute.local_tile(
-            mKCacheTHead,
-            (self.stage_tile_rows, self.kv_tma_plane_head_dim),
-            (0, 1, None),
+        gKTma1 = (
+            cute.local_tile(
+                mKCacheTHead,
+                (self.stage_tile_rows, self.kv_tma_plane_head_dim),
+                (0, 1, None),
+            )
+            if const_expr(self.k_tma_plane_count > 1)
+            else None
         )
         gKTma2 = (
             cute.local_tile(
@@ -2918,7 +3064,7 @@ class PagedForwardKernel:
                 (self.stage_tile_rows, self.kv_tma_plane_head_dim),
                 (0, 2, None),
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.k_tma_plane_count > 2)
             else None
         )
         gKTma3 = (
@@ -2927,39 +3073,47 @@ class PagedForwardKernel:
                 (self.stage_tile_rows, self.kv_tma_plane_head_dim),
                 (0, 3, None),
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.k_tma_plane_count > 3)
             else None
         )
         load_K_tma0, _, _ = copy_utils.tma_get_copy_fn(
             tma_atom_K, 0, cute.make_layout(1), gKTma0, sKPlane0
         )
-        load_K_tma1, _, _ = copy_utils.tma_get_copy_fn(
-            tma_atom_K, 0, cute.make_layout(1), gKTma1, sKPlane1
+        load_K_tma1, _, _ = (
+            copy_utils.tma_get_copy_fn(
+                tma_atom_K, 0, cute.make_layout(1), gKTma1, sKPlane1
+            )
+            if const_expr(self.k_tma_plane_count > 1)
+            else (None, None, None)
         )
         load_K_tma2, _, _ = (
             copy_utils.tma_get_copy_fn(
                 tma_atom_K, 0, cute.make_layout(1), gKTma2, sKPlane2
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.k_tma_plane_count > 2)
             else (None, None, None)
         )
         load_K_tma3, _, _ = (
             copy_utils.tma_get_copy_fn(
                 tma_atom_K, 0, cute.make_layout(1), gKTma3, sKPlane3
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.k_tma_plane_count > 3)
             else (None, None, None)
         )
         load_K_tma0 = copy_utils.tma_producer_copy_fn(load_K_tma0, pipeline_k)
-        load_K_tma1 = copy_utils.tma_producer_copy_fn(load_K_tma1, pipeline_k)
+        load_K_tma1 = (
+            copy_utils.tma_producer_copy_fn(load_K_tma1, pipeline_k)
+            if const_expr(self.k_tma_plane_count > 1)
+            else None
+        )
         load_K_tma2 = (
             copy_utils.tma_producer_copy_fn(load_K_tma2, pipeline_k)
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.k_tma_plane_count > 2)
             else None
         )
         load_K_tma3 = (
             copy_utils.tma_producer_copy_fn(load_K_tma3, pipeline_k)
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.k_tma_plane_count > 3)
             else None
         )
         gVTma0 = cute.local_tile(
@@ -2967,10 +3121,14 @@ class PagedForwardKernel:
             (self.stage_tile_rows, self.kv_tma_plane_head_dim),
             (0, 0, None),
         )
-        gVTma1 = cute.local_tile(
-            mVCacheTHead,
-            (self.stage_tile_rows, self.kv_tma_plane_head_dim),
-            (0, 1, None),
+        gVTma1 = (
+            cute.local_tile(
+                mVCacheTHead,
+                (self.stage_tile_rows, self.kv_tma_plane_head_dim),
+                (0, 1, None),
+            )
+            if const_expr(self.v_tma_plane_count > 1)
+            else None
         )
         gVTma2 = (
             cute.local_tile(
@@ -2978,7 +3136,7 @@ class PagedForwardKernel:
                 (self.stage_tile_rows, self.kv_tma_plane_head_dim),
                 (0, 2, None),
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.v_tma_plane_count > 2)
             else None
         )
         gVTma3 = (
@@ -2987,39 +3145,47 @@ class PagedForwardKernel:
                 (self.stage_tile_rows, self.kv_tma_plane_head_dim),
                 (0, 3, None),
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.v_tma_plane_count > 3)
             else None
         )
         load_V_tma0, _, _ = copy_utils.tma_get_copy_fn(
             tma_atom_V, 0, cute.make_layout(1), gVTma0, sVPlane0
         )
-        load_V_tma1, _, _ = copy_utils.tma_get_copy_fn(
-            tma_atom_V, 0, cute.make_layout(1), gVTma1, sVPlane1
+        load_V_tma1, _, _ = (
+            copy_utils.tma_get_copy_fn(
+                tma_atom_V, 0, cute.make_layout(1), gVTma1, sVPlane1
+            )
+            if const_expr(self.v_tma_plane_count > 1)
+            else (None, None, None)
         )
         load_V_tma2, _, _ = (
             copy_utils.tma_get_copy_fn(
                 tma_atom_V, 0, cute.make_layout(1), gVTma2, sVPlane2
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.v_tma_plane_count > 2)
             else (None, None, None)
         )
         load_V_tma3, _, _ = (
             copy_utils.tma_get_copy_fn(
                 tma_atom_V, 0, cute.make_layout(1), gVTma3, sVPlane3
             )
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.v_tma_plane_count > 3)
             else (None, None, None)
         )
         load_V_tma0 = copy_utils.tma_producer_copy_fn(load_V_tma0, pipeline_v)
-        load_V_tma1 = copy_utils.tma_producer_copy_fn(load_V_tma1, pipeline_v)
+        load_V_tma1 = (
+            copy_utils.tma_producer_copy_fn(load_V_tma1, pipeline_v)
+            if const_expr(self.v_tma_plane_count > 1)
+            else None
+        )
         load_V_tma2 = (
             copy_utils.tma_producer_copy_fn(load_V_tma2, pipeline_v)
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.v_tma_plane_count > 2)
             else None
         )
         load_V_tma3 = (
             copy_utils.tma_producer_copy_fn(load_V_tma3, pipeline_v)
-            if const_expr(self.kv_tma_plane_count > 2)
+            if const_expr(self.v_tma_plane_count > 3)
             else None
         )
         sKU8 = (
@@ -3099,6 +3265,7 @@ class PagedForwardKernel:
             and self.traits.num_mma_q == 1
             and self.traits.num_warps_q == 1
             and self.traits.num_warps_kv == 4
+            and self.gqa_group_size == 8
         )
         decode_row_metadata_fastpath = const_expr(
             self.decode_only
@@ -3298,7 +3465,7 @@ class PagedForwardKernel:
             )
             tile_tokens = tile_limit - prefetch_base
             if warp_linear_idx == Int32(0):
-                if const_expr(self.kv_tma_plane_count > 2):
+                if const_expr(self.k_tma_plane_count > 3):
                     self._issue_paged_kv_tma_copy_planes(
                         load_K_tma0,
                         load_K_tma1,
@@ -3312,6 +3479,43 @@ class PagedForwardKernel:
                         page_size,
                         stage_tile_rows,
                     )
+                elif const_expr(self.k_tma_plane_count > 2):
+                    self._issue_paged_kv_tma_copy_3planes(
+                        load_K_tma0,
+                        load_K_tma1,
+                        load_K_tma2,
+                        pipeline_k,
+                        k_producer_state,
+                        mPageTable,
+                        request_idx,
+                        prefetch_base,
+                        page_size,
+                        stage_tile_rows,
+                    )
+                elif const_expr(self.k_tma_plane_count > 1):
+                    self._issue_paged_kv_tma_copy_2planes(
+                        load_K_tma0,
+                        load_K_tma1,
+                        pipeline_k,
+                        k_producer_state,
+                        mPageTable,
+                        request_idx,
+                        prefetch_base,
+                        page_size,
+                        stage_tile_rows,
+                    )
+                else:
+                    self._issue_paged_kv_tma_copy_1plane(
+                        load_K_tma0,
+                        pipeline_k,
+                        k_producer_state,
+                        mPageTable,
+                        request_idx,
+                        prefetch_base,
+                        page_size,
+                        stage_tile_rows,
+                    )
+                if const_expr(self.v_tma_plane_count > 3):
                     self._issue_paged_kv_tma_copy_planes(
                         load_V_tma0,
                         load_V_tma1,
@@ -3325,21 +3529,34 @@ class PagedForwardKernel:
                         page_size,
                         stage_tile_rows,
                     )
-                else:
-                    self._issue_paged_kv_tma_copy_2planes(
-                        load_K_tma0,
-                        load_K_tma1,
-                        pipeline_k,
-                        k_producer_state,
+                elif const_expr(self.v_tma_plane_count > 2):
+                    self._issue_paged_kv_tma_copy_3planes(
+                        load_V_tma0,
+                        load_V_tma1,
+                        load_V_tma2,
+                        pipeline_v,
+                        v_producer_state,
                         mPageTable,
                         request_idx,
                         prefetch_base,
                         page_size,
                         stage_tile_rows,
                     )
+                elif const_expr(self.v_tma_plane_count > 1):
                     self._issue_paged_kv_tma_copy_2planes(
                         load_V_tma0,
                         load_V_tma1,
+                        pipeline_v,
+                        v_producer_state,
+                        mPageTable,
+                        request_idx,
+                        prefetch_base,
+                        page_size,
+                        stage_tile_rows,
+                    )
+                else:
+                    self._issue_paged_kv_tma_copy_1plane(
+                        load_V_tma0,
                         pipeline_v,
                         v_producer_state,
                         mPageTable,
@@ -3393,7 +3610,7 @@ class PagedForwardKernel:
                         sKStageBytes.iterator + Int32(consume_stage_idx * k_stage_bytes)
                     )
                     k_stage_plane_offset = Int32(consume_stage_idx * kv_plane_stage_bytes)
-                    if const_expr(self.use_mxfp8_qk and not self.decode_mxfp8_runtime_chunk_guard):
+                    if const_expr(self.use_native_fp8_qk_mma and not self.decode_native_fp8_runtime_chunk_guard):
                         _literal_qk_mma_into_sfrag_mxfp8_raw(
                             frag_S,
                             q_smem_base_addr,
@@ -3408,8 +3625,8 @@ class PagedForwardKernel:
                             tc_upcast_stride_qk,
                             self.traits.upcast_stride_k,
                         )
-                    elif const_expr(self.use_mxfp8_qk and self.decode_mxfp8_runtime_chunk_guard):
-                        if kv_chunk_size >= Int32(self.DECODE_MXFP8_RUNTIME_CHUNK_THRESHOLD):
+                    elif const_expr(self.use_native_fp8_qk_mma and self.decode_native_fp8_runtime_chunk_guard):
+                        if kv_chunk_size >= Int32(self.DECODE_NATIVE_FP8_RUNTIME_CHUNK_THRESHOLD):
                             _literal_qk_mma_into_sfrag_mxfp8_raw(
                                 frag_S,
                                 q_smem_base_addr,
@@ -3473,7 +3690,15 @@ class PagedForwardKernel:
                                             key_local = (
                                                 warp_kv_base + mma_kv * 16 + lane_pair_base + 8 * (reg_id // 4) + (reg_id % 2)
                                             )
-                                            if key_local < tile_tokens:
+                                            valid = key_local < tile_tokens
+                                            if const_expr(self.window_left >= 0):
+                                                if valid:
+                                                    key_pos = tile_base + key_local
+                                                    row_causal_k_limit = Int32(cache_len - qo_len)
+                                                    window_start = row_causal_k_limit - Int32(self.window_left)
+                                                    window_start = cutlass.select_(window_start > Int32(0), window_start, Int32(0))
+                                                    valid = valid and key_pos >= window_start
+                                            if valid:
                                                 frag_S[mma_q, mma_kv, reg_id] = frag_S[mma_q, mma_kv, reg_id] * k_scale
                                             else:
                                                 frag_S[mma_q, mma_kv, reg_id] = Float32(-Float32.inf)
@@ -3488,6 +3713,13 @@ class PagedForwardKernel:
                                         valid = row_valid[mma_q, row_slot] != 0
                                         if valid:
                                             valid = valid and key_local < tile_tokens
+                                        if const_expr(self.window_left >= 0):
+                                            if valid:
+                                                key_pos = tile_base + key_local
+                                                row_causal_k_limit = Int32(cache_len - qo_len)
+                                                window_start = row_causal_k_limit - Int32(self.window_left)
+                                                window_start = cutlass.select_(window_start > Int32(0), window_start, Int32(0))
+                                                valid = valid and key_pos >= window_start
                                         if valid:
                                             frag_S[mma_q, mma_kv, reg_id] = frag_S[mma_q, mma_kv, reg_id] * k_scale
                                         else:
@@ -3503,7 +3735,25 @@ class PagedForwardKernel:
                                         valid = valid and key_local < tile_tokens
                                     if const_expr(not decode_row_metadata_fastpath):
                                         if valid:
-                                            valid = valid and (tile_base + key_local) <= causal_k_limit[mma_q, row_slot]
+                                            key_pos = tile_base + (
+                                                warp_kv_base
+                                                + mma_kv * 16
+                                                + lane_pair_base
+                                                + 8 * (reg_id // 4)
+                                                + (reg_id % 2)
+                                            )
+                                            valid = valid and key_pos <= causal_k_limit[mma_q, row_slot]
+                                            if const_expr(self.window_left >= 0):
+                                                window_start = causal_k_limit[mma_q, row_slot] - Int32(self.window_left)
+                                                window_start = cutlass.select_(window_start > Int32(0), window_start, Int32(0))
+                                                valid = valid and key_pos >= window_start
+                                    elif const_expr(self.window_left >= 0):
+                                        if valid:
+                                            key_pos = tile_base + key_local
+                                            row_causal_k_limit = Int32(cache_len - qo_len)
+                                            window_start = row_causal_k_limit - Int32(self.window_left)
+                                            window_start = cutlass.select_(window_start > Int32(0), window_start, Int32(0))
+                                            valid = valid and key_pos >= window_start
                                     if valid:
                                         frag_S[mma_q, mma_kv, reg_id] = frag_S[mma_q, mma_kv, reg_id] * k_scale
                                     else:
@@ -3546,14 +3796,26 @@ class PagedForwardKernel:
                             for reg_id in cutlass.range_constexpr(8):
                                 row_slot = (reg_id % 4) // 2
                                 key_local = (
-                                    literal_key_base + mma_kv * 16 + lane_pair_base + 8 * (reg_id // 4) + (reg_id % 2)
+                                    warp_kv_base + mma_kv * 16 + lane_pair_base + 8 * (reg_id // 4) + (reg_id % 2)
                                 )
                                 valid = row_valid[mma_q, row_slot] != 0
                                 if valid:
                                     valid = valid and key_local < tile_tokens
                                 if const_expr(not decode_row_metadata_fastpath):
                                     if valid:
-                                        valid = valid and (tile_base + key_local) <= causal_k_limit[mma_q, row_slot]
+                                        key_pos = tile_base + key_local
+                                        valid = valid and key_pos <= causal_k_limit[mma_q, row_slot]
+                                        if const_expr(self.window_left >= 0):
+                                            window_start = causal_k_limit[mma_q, row_slot] - Int32(self.window_left)
+                                            window_start = cutlass.select_(window_start > Int32(0), window_start, Int32(0))
+                                            valid = valid and key_pos >= window_start
+                                elif const_expr(self.window_left >= 0):
+                                    if valid:
+                                        key_pos = tile_base + key_local
+                                        row_causal_k_limit = Int32(cache_len - qo_len)
+                                        window_start = row_causal_k_limit - Int32(self.window_left)
+                                        window_start = cutlass.select_(window_start > Int32(0), window_start, Int32(0))
+                                        valid = valid and key_pos >= window_start
                                 if not valid:
                                     frag_S[mma_q, mma_kv, reg_id] = Float32(-Float32.inf)
 
@@ -3664,7 +3926,7 @@ class PagedForwardKernel:
                 next_tile_base = prefetch_base
                 if next_tile_base < chunk_end:
                     if warp_linear_idx == Int32(0):
-                        if const_expr(self.kv_tma_plane_count > 2):
+                        if const_expr(self.k_tma_plane_count > 3):
                             self._issue_paged_kv_tma_copy_planes(
                                 load_K_tma0,
                                 load_K_tma1,
@@ -3678,10 +3940,34 @@ class PagedForwardKernel:
                                 page_size,
                                 stage_tile_rows,
                             )
-                        else:
+                        elif const_expr(self.k_tma_plane_count > 2):
+                            self._issue_paged_kv_tma_copy_3planes(
+                                load_K_tma0,
+                                load_K_tma1,
+                                load_K_tma2,
+                                pipeline_k,
+                                k_producer_state,
+                                mPageTable,
+                                request_idx,
+                                next_tile_base,
+                                page_size,
+                                stage_tile_rows,
+                            )
+                        elif const_expr(self.k_tma_plane_count > 1):
                             self._issue_paged_kv_tma_copy_2planes(
                                 load_K_tma0,
                                 load_K_tma1,
+                                pipeline_k,
+                                k_producer_state,
+                                mPageTable,
+                                request_idx,
+                                next_tile_base,
+                                page_size,
+                                stage_tile_rows,
+                            )
+                        else:
+                            self._issue_paged_kv_tma_copy_1plane(
+                                load_K_tma0,
                                 pipeline_k,
                                 k_producer_state,
                                 mPageTable,
@@ -3709,6 +3995,9 @@ class PagedForwardKernel:
                         pv_row_base = Int32(0) if const_expr(self.traits.num_warps_kv > 1) else subtile_base
                         if const_expr(self.kv_is_fp8):
                             v_stage_plane_offset = Int32(consume_stage_idx * kv_plane_stage_bytes)
+                            v_plane1_total_offset = Int32(
+                                kv_plane_total_bytes if const_expr(self.v_tma_plane_count > 1) else 0
+                            )
                             _literal_pv_mma_into_ofrag_plane_fp8_raw(
                                 o_frag,
                                 p_frag,
@@ -3716,7 +4005,7 @@ class PagedForwardKernel:
                                     sVStageBytes.iterator + v_stage_plane_offset + Int32(0 * kv_plane_total_bytes)
                                 ),
                                 shared_ptr_to_u32(
-                                    sVStageBytes.iterator + v_stage_plane_offset + Int32(1 * kv_plane_total_bytes)
+                                    sVStageBytes.iterator + v_stage_plane_offset + v_plane1_total_offset
                                 ),
                                 lane,
                                 warp_kv_idx,
@@ -3730,6 +4019,9 @@ class PagedForwardKernel:
                             )
                         else:
                             v_stage_plane_offset = Int32(consume_stage_idx * kv_plane_stage_bytes)
+                            v_plane1_total_offset = Int32(
+                                kv_plane_total_bytes if const_expr(self.v_tma_plane_count > 1) else 0
+                            )
                             _literal_pv_mma_into_ofrag_plane_bf16_packed(
                                 o_frag,
                                 p_frag,
@@ -3737,7 +4029,7 @@ class PagedForwardKernel:
                                     sVStageBytes.iterator + v_stage_plane_offset + Int32(0 * kv_plane_total_bytes)
                                 ),
                                 shared_ptr_to_u32(
-                                    sVStageBytes.iterator + v_stage_plane_offset + Int32(1 * kv_plane_total_bytes)
+                                    sVStageBytes.iterator + v_stage_plane_offset + v_plane1_total_offset
                                 ),
                                 shared_ptr_to_u32(
                                     sVStageBytes.iterator + v_stage_plane_offset + Int32(2 * kv_plane_total_bytes)
@@ -3771,7 +4063,7 @@ class PagedForwardKernel:
                         )
                     _exit_thread()
 
-                if const_expr(self.use_mxfp8_pv):
+                if const_expr(self.use_native_fp8_pv_mma):
                     v_smem_base_addr = shared_ptr_to_u32(sVStageBytes.iterator + Int32(consume_stage_idx * v_stage_bytes))
                     _literal_pv_mma_into_ofrag_mxfp8_raw(
                         o_frag,
@@ -3788,6 +4080,9 @@ class PagedForwardKernel:
                     )
                 elif const_expr(self.kv_is_fp8):
                     v_stage_plane_offset = Int32(consume_stage_idx * kv_plane_stage_bytes)
+                    v_plane1_total_offset = Int32(
+                        kv_plane_total_bytes if const_expr(self.v_tma_plane_count > 1) else 0
+                    )
                     if const_expr(self.decode_only and self.traits.num_warps_q == 1 and num_mma_q == 1):
                         if group_size == Int32(8):
                             if const_expr(num_mma_kv == 1):
@@ -3798,7 +4093,7 @@ class PagedForwardKernel:
                                         sVStageBytes.iterator + v_stage_plane_offset + Int32(0 * kv_plane_total_bytes)
                                     ),
                                     shared_ptr_to_u32(
-                                        sVStageBytes.iterator + v_stage_plane_offset + Int32(1 * kv_plane_total_bytes)
+                                        sVStageBytes.iterator + v_stage_plane_offset + v_plane1_total_offset
                                     ),
                                     lane,
                                     warp_kv_idx,
@@ -3815,7 +4110,7 @@ class PagedForwardKernel:
                                         sVStageBytes.iterator + v_stage_plane_offset + Int32(0 * kv_plane_total_bytes)
                                     ),
                                     shared_ptr_to_u32(
-                                        sVStageBytes.iterator + v_stage_plane_offset + Int32(1 * kv_plane_total_bytes)
+                                        sVStageBytes.iterator + v_stage_plane_offset + v_plane1_total_offset
                                     ),
                                     lane,
                                     warp_kv_idx,
@@ -3834,7 +4129,7 @@ class PagedForwardKernel:
                                     sVStageBytes.iterator + v_stage_plane_offset + Int32(0 * kv_plane_total_bytes)
                                 ),
                                 shared_ptr_to_u32(
-                                    sVStageBytes.iterator + v_stage_plane_offset + Int32(1 * kv_plane_total_bytes)
+                                    sVStageBytes.iterator + v_stage_plane_offset + v_plane1_total_offset
                                 ),
                                 lane,
                                 warp_kv_idx,
@@ -3853,7 +4148,7 @@ class PagedForwardKernel:
                                 sVStageBytes.iterator + v_stage_plane_offset + Int32(0 * kv_plane_total_bytes)
                             ),
                             shared_ptr_to_u32(
-                                sVStageBytes.iterator + v_stage_plane_offset + Int32(1 * kv_plane_total_bytes)
+                                sVStageBytes.iterator + v_stage_plane_offset + v_plane1_total_offset
                             ),
                             lane,
                             warp_kv_idx,
@@ -3866,6 +4161,9 @@ class PagedForwardKernel:
                         )
                 else:
                     v_stage_plane_offset = Int32(consume_stage_idx * kv_plane_stage_bytes)
+                    v_plane1_total_offset = Int32(
+                        kv_plane_total_bytes if const_expr(self.v_tma_plane_count > 1) else 0
+                    )
                     _literal_pv_mma_into_ofrag_plane_bf16_packed(
                         o_frag,
                         p_frag,
@@ -3873,7 +4171,7 @@ class PagedForwardKernel:
                             sVStageBytes.iterator + v_stage_plane_offset + Int32(0 * kv_plane_total_bytes)
                         ),
                         shared_ptr_to_u32(
-                            sVStageBytes.iterator + v_stage_plane_offset + Int32(1 * kv_plane_total_bytes)
+                            sVStageBytes.iterator + v_stage_plane_offset + v_plane1_total_offset
                         ),
                         shared_ptr_to_u32(
                             sVStageBytes.iterator + v_stage_plane_offset + Int32(2 * kv_plane_total_bytes)
@@ -3895,7 +4193,7 @@ class PagedForwardKernel:
                 v_consumer_state.advance()
                 if next_tile_base < chunk_end:
                     if warp_linear_idx == Int32(0):
-                        if const_expr(self.kv_tma_plane_count > 2):
+                        if const_expr(self.v_tma_plane_count > 3):
                             self._issue_paged_kv_tma_copy_planes(
                                 load_V_tma0,
                                 load_V_tma1,
@@ -3909,10 +4207,34 @@ class PagedForwardKernel:
                                 page_size,
                                 stage_tile_rows,
                             )
-                        else:
+                        elif const_expr(self.v_tma_plane_count > 2):
+                            self._issue_paged_kv_tma_copy_3planes(
+                                load_V_tma0,
+                                load_V_tma1,
+                                load_V_tma2,
+                                pipeline_v,
+                                v_producer_state,
+                                mPageTable,
+                                request_idx,
+                                next_tile_base,
+                                page_size,
+                                stage_tile_rows,
+                            )
+                        elif const_expr(self.v_tma_plane_count > 1):
                             self._issue_paged_kv_tma_copy_2planes(
                                 load_V_tma0,
                                 load_V_tma1,
+                                pipeline_v,
+                                v_producer_state,
+                                mPageTable,
+                                request_idx,
+                                next_tile_base,
+                                page_size,
+                                stage_tile_rows,
+                            )
+                        else:
+                            self._issue_paged_kv_tma_copy_1plane(
+                                load_V_tma0,
                                 pipeline_v,
                                 v_producer_state,
                                 mPageTable,
@@ -3934,15 +4256,68 @@ class PagedForwardKernel:
             pipeline_v.producer_tail(v_producer_state)
 
 
-        if const_expr(self.single_request_decode_graph or self.single_qtile_decode_graph):
+        if const_expr(not self.has_attention_sink_bias):
+            if const_expr(self.single_request_decode_graph or self.single_qtile_decode_graph):
+                for mma_q in cutlass.range_constexpr(num_mma_q):
+                    if m_frag[mma_q, 0] != -Float32.inf:
+                        m_frag[mma_q, 0] = Float32(m_frag[mma_q, 0] * self.softmax_scale_log2)
+            else:
+                for mma_q in cutlass.range_constexpr(num_mma_q):
+                    for row_slot in cutlass.range_constexpr(2):
+                        if m_frag[mma_q, row_slot] != -Float32.inf:
+                            m_frag[mma_q, row_slot] = Float32(m_frag[mma_q, row_slot] * self.softmax_scale_log2)
+        elif const_expr(self.single_request_decode_graph or self.single_qtile_decode_graph):
             for mma_q in cutlass.range_constexpr(num_mma_q):
-                if m_frag[mma_q, 0] != -Float32.inf:
-                    m_frag[mma_q, 0] = Float32(m_frag[mma_q, 0] * self.softmax_scale_log2)
+                q_head_idx_sink = Int32(kv_head_idx * group_size + row_local_idx[mma_q, 0])
+                _apply_attention_sink_after_lse_scale(
+                    o_frag,
+                    m_frag,
+                    d_frag,
+                    mAttentionSinkBias,
+                    mma_q,
+                    0,
+                    q_head_idx_sink,
+                    row_valid[mma_q, 0],
+                    causal_k_limit[mma_q, 0],
+                    chunk_start,
+                    chunk_end,
+                    warp_kv_idx,
+                    num_mma_d_vo,
+                    self.softmax_scale_log2,
+                    self.has_attention_sink_bias,
+                    self.split_kv,
+                )
         else:
             for mma_q in cutlass.range_constexpr(num_mma_q):
                 for row_slot in cutlass.range_constexpr(2):
-                    if m_frag[mma_q, row_slot] != -Float32.inf:
-                        m_frag[mma_q, row_slot] = Float32(m_frag[mma_q, row_slot] * self.softmax_scale_log2)
+                    q_head_idx_sink = (
+                        Int32(decode_q_head_base + row_local_idx[mma_q, row_slot])
+                        if const_expr(decode_row_metadata_fastpath)
+                        else q_head_idx_frag[mma_q, row_slot]
+                    )
+                    row_causal_k_limit = (
+                        Int32(cache_len - qo_len)
+                        if const_expr(decode_row_metadata_fastpath)
+                        else causal_k_limit[mma_q, row_slot]
+                    )
+                    _apply_attention_sink_after_lse_scale(
+                        o_frag,
+                        m_frag,
+                        d_frag,
+                        mAttentionSinkBias,
+                        mma_q,
+                        row_slot,
+                        q_head_idx_sink,
+                        row_valid[mma_q, row_slot],
+                        row_causal_k_limit,
+                        chunk_start,
+                        chunk_end,
+                        warp_kv_idx,
+                        num_mma_d_vo,
+                        self.softmax_scale_log2,
+                        self.has_attention_sink_bias,
+                        self.split_kv,
+                    )
 
         if const_expr(self.traits.num_warps_kv > 1):
             if const_expr(decode_qwen_single_row_fastpath):
