@@ -32,6 +32,7 @@ from b12x.cute.fp4 import (
     ld_global_nc_v4_u32,
     pack_f32x2_to_f16x2,
     quant_dequant_2,
+    rcp_approx_ftz,
     spin_wait_global_eq_i32,
     st_global_i32,
     st_global_release_i32,
@@ -297,6 +298,15 @@ class MoEMicroKernelBackend:
         weight_E: int,
         input_scales_are_reciprocal: bool,
     ) -> bool:
+        # Escape hatch for paired before/after measurement: when
+        # ``B12X_MOE_DISABLE_MICRO_RECIP=1`` is set, refuse the reciprocal
+        # contract so dispatch falls back to the static kernel even on
+        # supported shapes. This is the only path that lets us A/B the new
+        # micro reciprocal kernel against the prior static-only baseline
+        # without rebuilding the image.
+        import os
+        if input_scales_are_reciprocal and os.environ.get("B12X_MOE_DISABLE_MICRO_RECIP") == "1":
+            return False
         if m not in (1, 2, 4, 8):
             return False
         if k <= 0 or k % (32 * _BLOCK_SIZE) != 0 or k % 128 != 0:
@@ -313,12 +323,34 @@ class MoEMicroKernelBackend:
         if i_chunk % _BLOCK_SIZE != 0:
             return False
         k_segments = k // (32 * _BLOCK_SIZE)
+        # Reciprocal input scales are flipped to forward at every per-expert load
+        # site inside the kernel (see _normalize_input_scale), matching the
+        # static kernel contract. Both contracts are now supported.
+        del input_scales_are_reciprocal
         return (
-            not input_scales_are_reciprocal
-            and k_segments in (2, 8)
+            k_segments in (2, 8)
             and 0 < num_topk <= 32
             and weight_E > 0
         )
+
+    @cute.jit
+    def _normalize_input_scale(self, gs_value: Float32) -> Float32:
+        """Return the forward per-expert input scale.
+
+        SGLang passes ``input_scales_are_reciprocal=True`` (the contract is
+        ``a1_gscale = 1 / forward_scale``), but the kernel arithmetic was
+        written for forward scales. When the contract is reciprocal, flip the
+        loaded value once at the per-expert load site; otherwise pass through.
+        Mirrors the static kernel pattern (b12x/moe/fused/static.py:810-815)
+        and uses single-return mutation (DSL rejects mid-body ``return``).
+        """
+        if cutlass.const_expr(self.input_scales_are_reciprocal):
+            if gs_value != Float32(0.0):
+                if cutlass.const_expr(self.fast_math):
+                    gs_value = rcp_approx_ftz(gs_value)
+                else:
+                    gs_value = Float32(1.0) / gs_value
+        return gs_value
 
     def configure(
         self,
@@ -808,7 +840,7 @@ class MoEMicroKernelBackend:
                 route_idx_0 = fc1_task // Int32(cfg.fc1_chunks)
                 t0 = route_idx_0 // Int32(cfg.num_topk)
                 eid_addr_0 = t0 * Int32(cfg.num_topk) + (route_idx_0 - t0 * Int32(cfg.num_topk))
-                gs_fc1_0 = input_gs[Int32(topk_ids[eid_addr_0])]
+                gs_fc1_0 = self._normalize_input_scale(input_gs[Int32(topk_ids[eid_addr_0])])
                 if tidx < Int32(cfg.k_dim // _BLOCK_SIZE):
                     in_blk = tidx
                     x_base = t0 * Int32(cfg.k_dim) + in_blk * Int32(_BLOCK_SIZE)
@@ -848,8 +880,8 @@ class MoEMicroKernelBackend:
             eid_addr = t * Int32(cfg.num_topk) + k_idx
             eid = Int32(topk_ids[eid_addr])
             alpha_fc1 = w1_alphas[eid]
-            gs_fc1 = input_gs[eid]
-            gs_fc2 = down_input_scale[eid]
+            gs_fc1 = self._normalize_input_scale(input_gs[eid])
+            gs_fc2 = self._normalize_input_scale(down_input_scale[eid])
 
             # ---- Input quantization ----
             if cutlass.const_expr(cfg.k_segments == 8):
@@ -1042,7 +1074,7 @@ class MoEMicroKernelBackend:
                         need_quant_next = Int32(1) if t_next != t else Int32(0)
                 if need_quant_next > Int32(0):
                     next_eid_addr = t_next * Int32(cfg.num_topk) + (next_route - t_next * Int32(cfg.num_topk))
-                    gs_fc1_next = input_gs[Int32(topk_ids[next_eid_addr])]
+                    gs_fc1_next = self._normalize_input_scale(input_gs[Int32(topk_ids[next_eid_addr])])
                     next_buf_base = (Int32(1) - buf_idx) * Int32(cfg.smem_xh_size)
                     if tidx < Int32(cfg.k_dim // _BLOCK_SIZE):
                         in_blk = tidx

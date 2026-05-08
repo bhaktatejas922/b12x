@@ -2686,43 +2686,54 @@ def _launch_compact_static(
         weight_E=weight_E,
         input_scales_are_reciprocal=input_scales_are_reciprocal,
     ):
-        if flat_ids.dtype in (torch.int32, torch.int64) and flat_ids.is_contiguous():
-            launch_ids = flat_ids
-        else:
-            launch_ids = workspace.compact_topk_ids[: flat_ids.numel()]
-            launch_ids.copy_(flat_ids.to(torch.int32))
-        _prepare_workspace_for_launch(workspace)
-        compiled, grid_x = _get_micro_kernel(
-            weight_E, m, k, n, num_topk,
-            topk_ids_dtype=topk_ids_dtype,
-            input_scales_are_reciprocal=input_scales_are_reciprocal,
-            fast_math=fast_math,
-            share_input_across_experts=share_input_across_experts,
-            share_expert_scales=share_expert_scales,
-            single_token=(m == 1),
-            activation=activation,
-            device=a.device,
+        # NVTX range for dispatch confirmation in nsys traces (campaign doc
+        # gate 5: prove the new kernel actually fires in the server hot path).
+        nvtx_name = (
+            f"b12x_moe_micro_recip_v2 m={m} topk={num_topk} act={activation}"
+            if input_scales_are_reciprocal
+            else f"b12x_moe_micro_v2 m={m} topk={num_topk} act={activation}"
         )
-        MoEMicroKernelBackend.launch(
-            compiled,
-            x=a,
-            w1_fp4=weights.w1_storage,
-            w1_blockscale=weights.w1_scale_storage,
-            w1_alphas=weights.w1_alpha,
-            a1_gscale=input_gs,
-            a2_gscale=down_input_scale,
-            inter_fp32=workspace.micro_intermediate,
-            w2_fp4=weights.w2_storage,
-            w2_blockscale=weights.w2_scale_storage,
-            w2_alphas=weights.w2_alpha,
-            topk_ids=launch_ids.view(m, num_topk),
-            topk_weights=flat_weights.view(m, num_topk),
-            out=scatter_output,
-            barrier_count=workspace.barrier_count,
-            barrier_epoch=workspace.barrier_epoch,
-            m=m,
-            grid_x=grid_x,
-        )
+        torch.cuda.nvtx.range_push(nvtx_name)
+        try:
+            if flat_ids.dtype in (torch.int32, torch.int64) and flat_ids.is_contiguous():
+                launch_ids = flat_ids
+            else:
+                launch_ids = workspace.compact_topk_ids[: flat_ids.numel()]
+                launch_ids.copy_(flat_ids.to(torch.int32))
+            _prepare_workspace_for_launch(workspace)
+            compiled, grid_x = _get_micro_kernel(
+                weight_E, m, k, n, num_topk,
+                topk_ids_dtype=topk_ids_dtype,
+                input_scales_are_reciprocal=input_scales_are_reciprocal,
+                fast_math=fast_math,
+                share_input_across_experts=share_input_across_experts,
+                share_expert_scales=share_expert_scales,
+                single_token=(m == 1),
+                activation=activation,
+                device=a.device,
+            )
+            MoEMicroKernelBackend.launch(
+                compiled,
+                x=a,
+                w1_fp4=weights.w1_storage,
+                w1_blockscale=weights.w1_scale_storage,
+                w1_alphas=weights.w1_alpha,
+                a1_gscale=input_gs,
+                a2_gscale=down_input_scale,
+                inter_fp32=workspace.micro_intermediate,
+                w2_fp4=weights.w2_storage,
+                w2_blockscale=weights.w2_scale_storage,
+                w2_alphas=weights.w2_alpha,
+                topk_ids=launch_ids.view(m, num_topk),
+                topk_weights=flat_weights.view(m, num_topk),
+                out=scatter_output,
+                barrier_count=workspace.barrier_count,
+                barrier_epoch=workspace.barrier_epoch,
+                m=m,
+                grid_x=grid_x,
+            )
+        finally:
+            torch.cuda.nvtx.range_pop()
         return
 
     static_mac = _get_impl_mac("static", routed_rows=routed_rows)
@@ -2733,31 +2744,40 @@ def _launch_compact_static(
         # resident clusters avoids idle CTA participation in the barrier phases.
         static_mac = min(static_mac, 64)
 
-    compiled, mac = _get_static_kernel(
-        workspace.state_E, weight_E, m, k, n, num_topk, workspace.max_rows,
-        topk_ids_dtype=topk_ids_dtype,
-        input_scales_are_reciprocal=input_scales_are_reciprocal,
-        fast_math=fast_math,
-        mac_override=static_mac,
-        activation=activation,
-        single_token=(m == 1),
-        share_input_across_experts=share_input_across_experts,
-        share_expert_scales=share_expert_scales,
+    # NVTX tag for the fallback path so nsys traces distinguish micro-recip
+    # decode hits from static-fallback hits at the same call site.
+    torch.cuda.nvtx.range_push(
+        f"b12x_moe_static_v2 m={m} topk={num_topk} act={activation} "
+        f"recip={int(input_scales_are_reciprocal)}"
     )
-    launch_ids = flat_ids
-    _prepare_workspace_for_launch(workspace)
-    compiled(
-        a, launch_ids, flat_weights,
-        workspace.packed_a_view, workspace.sfa_ptr,
-        workspace.packed_a_flat, workspace.scale_flat,
-        workspace.barrier_count, workspace.barrier_epoch,
-        weights.w13_fp4, weights.sfb_w13_ptr,
-        weights.down_fp4, weights.sfb_down_ptr,
-        workspace.row_counts, workspace.active_expert_count, workspace.weight_expert_ids, workspace.global_to_local_expert,
-        input_gs, weights.w1_alpha, weights.w2_alpha, down_input_scale,
-        scatter_output, workspace.token_map, workspace.token_weights,
-        mac, stream,
-    )
+    try:
+        compiled, mac = _get_static_kernel(
+            workspace.state_E, weight_E, m, k, n, num_topk, workspace.max_rows,
+            topk_ids_dtype=topk_ids_dtype,
+            input_scales_are_reciprocal=input_scales_are_reciprocal,
+            fast_math=fast_math,
+            mac_override=static_mac,
+            activation=activation,
+            single_token=(m == 1),
+            share_input_across_experts=share_input_across_experts,
+            share_expert_scales=share_expert_scales,
+        )
+        launch_ids = flat_ids
+        _prepare_workspace_for_launch(workspace)
+        compiled(
+            a, launch_ids, flat_weights,
+            workspace.packed_a_view, workspace.sfa_ptr,
+            workspace.packed_a_flat, workspace.scale_flat,
+            workspace.barrier_count, workspace.barrier_epoch,
+            weights.w13_fp4, weights.sfb_w13_ptr,
+            weights.down_fp4, weights.sfb_down_ptr,
+            workspace.row_counts, workspace.active_expert_count, workspace.weight_expert_ids, workspace.global_to_local_expert,
+            input_gs, weights.w1_alpha, weights.w2_alpha, down_input_scale,
+            scatter_output, workspace.token_map, workspace.token_weights,
+            mac, stream,
+        )
+    finally:
+        torch.cuda.nvtx.range_pop()
 
 
 @torch._dynamo.disable
