@@ -36,7 +36,7 @@ _NVFP4_BLOCK_SIZE = 16
 _RUNTIME_MEMREF_LIMIT = (1 << 31) - 1
 _LEVEL_TILE_M = 128
 _LEVEL_TILE_N = 128
-_DYNAMIC_SLICE_CHUNK = 2
+_DYNAMIC_SLICE_CHUNK = 1
 
 
 @dataclass(kw_only=True)
@@ -98,6 +98,7 @@ class TPDynamicWorkspace(TPMoEWorkspace):
     task_slice_count: torch.Tensor
     task_valid_rows: torch.Tensor
     tile_write_count: torch.Tensor
+    scatter_flags: torch.Tensor
     input_gs_src_ptr: int = 0
     down_input_scale_src_ptr: int = 0
 
@@ -242,6 +243,7 @@ class TPMoEPlan:
     max_tokens_per_launch: int
     dynamic_physical_tiles: int | None = None
     dynamic_task_capacity: int | None = None
+    dynamic_row_counts: torch.Tensor | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -404,6 +406,17 @@ def _first_env(*names: str) -> str | None:
         if value is not None:
             return value
     return None
+
+
+def _env_int_clamped(name: str, default: int, *, min_value: int, max_value: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(min_value, min(max_value, value))
 
 
 def _get_static_compact_cutover_pairs() -> int:
@@ -594,11 +607,13 @@ def _eager_dynamic_token_chunk_limit(
     k: int,
     n: int,
     num_topk: int,
+    exact_tiles: int | None = None,
 ) -> int:
     """Largest eager token chunk whose exact routed tile pool fits in one launch."""
     rows_padded_limit = _dynamic_rows_padded_limit(k)
     total_tokens = topk_ids.shape[0]
-    exact_tiles, _, _ = _dynamic_task_geometry_from_routing(topk_ids, weight_E=weight_E, n=n)
+    if exact_tiles is None:
+        exact_tiles, _, _ = _dynamic_task_geometry_from_routing(topk_ids, weight_E=weight_E, n=n)
     if exact_tiles * _LEVEL_TILE_M <= rows_padded_limit:
         exact_limit = total_tokens
     else:
@@ -655,9 +670,67 @@ def _dynamic_task_geometry(E: int, n: int, routed_rows: int) -> tuple[int, int, 
     active_expert_upper_bound = min(E, routed_rows)
     max_m_tiles = max(1, base_m_tiles + active_expert_upper_bound - 1)
     gate_tile_cnt = max(1, (n + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N)
-    slice_groups = max(1, (gate_tile_cnt + _DYNAMIC_SLICE_CHUNK - 1) // _DYNAMIC_SLICE_CHUNK)
+    slice_chunk = _env_int_clamped(
+        "B12X_DYNAMIC_MOE_TASK_SLICE_CHUNK",
+        _DYNAMIC_SLICE_CHUNK,
+        min_value=1,
+        max_value=8,
+    )
+    slice_groups = max(1, (gate_tile_cnt + slice_chunk - 1) // slice_chunk)
     max_tasks = max_m_tiles * slice_groups
     return max_m_tiles, gate_tile_cnt, max_tasks
+
+
+def _dynamic_row_counts_from_routing(
+    topk_ids: torch.Tensor,
+    *,
+    weight_E: int,
+) -> torch.Tensor:
+    flat_ids = topk_ids.reshape(-1)
+    if flat_ids.dtype != torch.int64:
+        flat_ids = flat_ids.to(torch.int64)
+    counts = torch.bincount(flat_ids, minlength=weight_E)
+    if counts.dtype != torch.int32:
+        counts = counts.to(torch.int32)
+    return counts
+
+
+def _preseed_dynamic_tile_base(
+    workspace: TPDynamicWorkspace,
+    counts: torch.Tensor,
+) -> None:
+    """Precompute dynamic MoE expert tile-prefix state before kernel launch."""
+    tiles_per_expert = torch.div(
+        counts + (_LEVEL_TILE_M - 1),
+        _LEVEL_TILE_M,
+        rounding_mode="floor",
+    )
+    workspace.expert_tile_base[0].zero_()
+    torch.cumsum(
+        tiles_per_expert,
+        dim=0,
+        dtype=torch.int32,
+        out=workspace.expert_tile_base[1 : counts.numel() + 1],
+    )
+
+
+def _dynamic_task_geometry_from_counts(
+    counts: torch.Tensor,
+    *,
+    n: int,
+) -> tuple[int, int, int]:
+    tiles_per_expert = (counts + (_LEVEL_TILE_M - 1)) // _LEVEL_TILE_M
+    exact_tiles = max(1, int(tiles_per_expert.sum().item()))
+    gate_tile_cnt = max(1, (n + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N)
+    slice_chunk = _env_int_clamped(
+        "B12X_DYNAMIC_MOE_TASK_SLICE_CHUNK",
+        _DYNAMIC_SLICE_CHUNK,
+        min_value=1,
+        max_value=8,
+    )
+    slice_groups = max(1, (gate_tile_cnt + slice_chunk - 1) // slice_chunk)
+    max_tasks = exact_tiles * slice_groups
+    return exact_tiles, gate_tile_cnt, max_tasks
 
 
 def _dynamic_task_geometry_from_routing(
@@ -666,16 +739,8 @@ def _dynamic_task_geometry_from_routing(
     weight_E: int,
     n: int,
 ) -> tuple[int, int, int]:
-    flat_ids = topk_ids.reshape(-1)
-    if flat_ids.dtype != torch.int64:
-        flat_ids = flat_ids.to(torch.int64)
-    counts = torch.bincount(flat_ids, minlength=weight_E)
-    tiles_per_expert = (counts + (_LEVEL_TILE_M - 1)) // _LEVEL_TILE_M
-    exact_tiles = max(1, int(tiles_per_expert.sum().item()))
-    gate_tile_cnt = max(1, (n + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N)
-    slice_groups = max(1, (gate_tile_cnt + _DYNAMIC_SLICE_CHUNK - 1) // _DYNAMIC_SLICE_CHUNK)
-    max_tasks = exact_tiles * slice_groups
-    return exact_tiles, gate_tile_cnt, max_tasks
+    counts = _dynamic_row_counts_from_routing(topk_ids, weight_E=weight_E)
+    return _dynamic_task_geometry_from_counts(counts, n=n)
 
 
 def _refresh_dynamic_workspace_scales(
@@ -821,6 +886,9 @@ def _plan_core_workspace(
         dynamic_tiles = dynamic_physical_tiles
         dynamic_max_tasks = dynamic_task_capacity
     dynamic_rows_padded = dynamic_tiles * _LEVEL_TILE_M
+    output_tile_count = max(1, (k + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N)
+    dynamic_token_capacity = max(1, (routed_rows + num_topk - 1) // num_topk)
+    scatter_flag_quadrants = 2
     return _TPCoreWorkspacePlan(
         implementation=implementation,
         state_E=state_E,
@@ -856,6 +924,12 @@ def _plan_core_workspace(
             _TensorAllocSpec("task_slice_count", (dynamic_max_tasks,), torch.int32, init="zeros"),
             _TensorAllocSpec("task_valid_rows", (dynamic_max_tasks,), torch.int32, init="zeros"),
             _TensorAllocSpec("tile_write_count", (dynamic_tiles,), torch.int32, init="zeros"),
+            _TensorAllocSpec(
+                "scatter_flags",
+                (dynamic_token_capacity * output_tile_count * scatter_flag_quadrants,),
+                torch.int32,
+                init="zeros",
+            ),
         ),
     )
 
@@ -1015,6 +1089,7 @@ def _materialize_workspace_from_core_arena(
         task_slice_count=tensors["task_slice_count"],
         task_valid_rows=tensors["task_valid_rows"],
         tile_write_count=tensors["tile_write_count"],
+        scatter_flags=tensors["scatter_flags"],
     )
     _refresh_dynamic_workspace_scales(
         workspace,
@@ -1180,7 +1255,7 @@ def _resolve_workspace_layout(
     )
     if implementation == "static":
         return implementation, max(1, routed_rows), max(1, routed_rows)
-    return implementation, weight_E, ((routed_rows + 127) // 128) * 128
+    return implementation, weight_E, align_up(routed_rows, _LEVEL_TILE_M)
 
 
 def _make_workspace_plan(
@@ -1203,14 +1278,15 @@ def _make_workspace_plan(
     )
     dynamic_physical_tiles = None
     dynamic_task_capacity = None
+    dynamic_row_counts = None
     max_tokens_per_launch = num_tokens
     if implementation == "dynamic":
         if eager_exact_dynamic:
             if topk_ids is None:
                 raise ValueError("routing-aware dynamic planning requires topk_ids")
-            dynamic_physical_tiles, _, dynamic_task_capacity = _dynamic_task_geometry_from_routing(
-                topk_ids,
-                weight_E=weight_E,
+            dynamic_row_counts = _dynamic_row_counts_from_routing(topk_ids, weight_E=weight_E)
+            dynamic_physical_tiles, _, dynamic_task_capacity = _dynamic_task_geometry_from_counts(
+                dynamic_row_counts,
                 n=n,
             )
             max_tokens_per_launch = _eager_dynamic_token_chunk_limit(
@@ -1219,6 +1295,7 @@ def _make_workspace_plan(
                 k=k,
                 n=n,
                 num_topk=num_topk,
+                exact_tiles=dynamic_physical_tiles,
             )
         else:
             dynamic_physical_tiles, _, dynamic_task_capacity = _dynamic_task_geometry(
@@ -1241,6 +1318,7 @@ def _make_workspace_plan(
         max_tokens_per_launch=max_tokens_per_launch,
         dynamic_physical_tiles=dynamic_physical_tiles,
         dynamic_task_capacity=dynamic_task_capacity,
+        dynamic_row_counts=dynamic_row_counts,
     )
 
 
@@ -1689,6 +1767,23 @@ def _get_impl_mac(impl: str, *, routed_rows: int | None = None) -> int:
     mac = _MAC_CACHE.get(key)
     sm_count = get_num_sm(torch.device("cuda"))
     mac_limit = min(get_max_active_clusters(1), sm_count)
+    if impl == "dynamic":
+        resident_multiplier = _env_int_clamped(
+            "B12X_DYNAMIC_MOE_RESIDENT_MULTIPLIER",
+            1,
+            min_value=1,
+            max_value=4,
+        )
+        allow_resident_multiplier = os.environ.get(
+            "B12X_DYNAMIC_MOE_ALLOW_RESIDENT_MULTIPLIER",
+            "0",
+        ) == "1"
+        if resident_multiplier > 1 and allow_resident_multiplier:
+            # Candidate-only path for the low-register/low-smem MoE campaign.
+            # The dynamic kernel uses a resident-grid barrier, so this is only
+            # safe after the paired harness proves the compiled kernel can keep
+            # the requested number of CTAs resident per SM.
+            mac_limit = sm_count * resident_multiplier
     override_name = f"B12X_{impl.upper()}_MAX_ACTIVE_CLUSTERS"
     if impl == "dynamic":
         mac_override = _first_env(override_name, "B12X_LEVEL10_MAX_ACTIVE_CLUSTERS")
@@ -2019,6 +2114,7 @@ class _DynamicMoELaunch:
         task_slice_count_ptr: cute.Pointer,
         task_valid_rows_ptr: cute.Pointer,
         tile_write_count_ptr: cute.Pointer,
+        scatter_flags_ptr: cute.Pointer,
         b_w13: cute.Tensor,
         sfb_w13_ptr: cute.Pointer,
         b_down: cute.Tensor,
@@ -2038,6 +2134,9 @@ class _DynamicMoELaunch:
         rows_padded: cutlass.Int32,
         max_tasks: cutlass.Int32,
         max_phys_tiles: cutlass.Int32,
+        max_scatter_flags: cutlass.Int32,
+        preseed_row_counts: cutlass.Int32,
+        preseed_tile_base: cutlass.Int32,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
     ):
@@ -2073,6 +2172,8 @@ class _DynamicMoELaunch:
             (max_tasks,), stride=(1,)))
         tile_write_count = cute.make_tensor(tile_write_count_ptr, layout=cute.make_layout(
             (max_phys_tiles,), stride=(1,)))
+        scatter_flags = cute.make_tensor(scatter_flags_ptr, layout=cute.make_layout(
+            (max_scatter_flags,), stride=(1,)))
         self._kernel(
             a_input, topk_ids, topk_weights_t,
             packed_a, sfa_ptr, packed_a_storage, scale_storage,
@@ -2081,12 +2182,14 @@ class _DynamicMoELaunch:
             task_head, task_tail, task_ready,
             task_expert, task_m_tile,
             task_slice_begin, task_slice_count, task_valid_rows,
-            tile_write_count,
+            tile_write_count, scatter_flags,
             b_w13, sfb_w13_ptr,
             b_down, sfb_down_ptr,
             row_counts, expert_write_rows, expert_tile_base,
             input_global_scale, alpha, down_alpha, global_scale,
             scatter_output, token_map, token_weights_t,
+            preseed_row_counts=preseed_row_counts,
+            preseed_tile_base=preseed_tile_base,
             max_active_clusters=max_active_clusters,
             stream=stream,
         )
@@ -2109,11 +2212,25 @@ def _get_dynamic_kernel(
     activation_spec = _get_activation_kernel_spec(activation)
     sf_vec_size = 16
     mac = mac_override if mac_override is not None else _get_impl_mac("dynamic")
-
+    dynamic_tuning_key = (
+        os.environ.get("B12X_DYNAMIC_MOE_OCCUPANCY", "1"),
+        os.environ.get("B12X_DYNAMIC_MOE_LOAD_REGS", "32"),
+        os.environ.get("B12X_DYNAMIC_MOE_MMA_REGS", "232"),
+        os.environ.get("B12X_DYNAMIC_MOE_AB_STAGE", ""),
+        os.environ.get("B12X_DYNAMIC_MOE_RESIDENT_MULTIPLIER", "1"),
+        os.environ.get("B12X_DYNAMIC_MOE_ALLOW_RESIDENT_MULTIPLIER", "0"),
+        os.environ.get("B12X_DYNAMIC_MOE_ROUTE_ROW_CACHE", "0"),
+        os.environ.get("B12X_DYNAMIC_MOE_VEC_SCATTER", "0"),
+        os.environ.get("B12X_DYNAMIC_MOE_EXTERNAL_OUTPUT_CLEAR", "0"),
+        os.environ.get("B12X_DYNAMIC_MOE_FIRST_WRITER_SCATTER", "0"),
+        os.environ.get("B12X_DYNAMIC_MOE_SCATTER_META_CACHE", "0"),
+        os.environ.get("B12X_DYNAMIC_MOE_DISABLE_EARLY_PUBLISH", "0"),
+        os.environ.get("B12X_DYNAMIC_MOE_TASK_SLICE_CHUNK", str(_DYNAMIC_SLICE_CHUNK)),
+    )
     global _LAST_KERNEL
     cache_key = (
         "dynamic", E, k, n, num_topk, mac, topk_ids_dtype,
-        input_scales_are_reciprocal, fast_math, activation,
+        input_scales_are_reciprocal, fast_math, activation, dynamic_tuning_key,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -2185,6 +2302,7 @@ def _get_dynamic_kernel(
     task_slice_count_fake = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
     task_valid_rows_fake = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
     tile_write_count_fake = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
+    scatter_flags_fake = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
     w1_n = activation_spec.w1_rows(n)
     b_w13_fake = cute.runtime.make_fake_compact_tensor(
         ab_dtype, (w1_n, k, E), stride_order=(1, 0, 2), assumed_align=16,
@@ -2229,13 +2347,13 @@ def _get_dynamic_kernel(
         task_head_fake, task_tail_fake, task_ready_fake,
         task_expert_fake, task_m_tile_fake,
         task_slice_begin_fake, task_slice_count_fake, task_valid_rows_fake,
-        tile_write_count_fake,
+        tile_write_count_fake, scatter_flags_fake,
         b_w13_fake, sfb_w13_fake,
         b_down_fake, sfb_down_fake,
         row_counts_fake, expert_write_rows_fake, expert_tile_base_fake,
         input_gs_fake, alpha_fake, down_alpha_fake, global_scale_fake,
         scatter_fake, token_map_fake, token_weights_fake,
-        1, 1, 1, 1, 1, mac, current_cuda_stream(),
+        1, 1, 1, 1, 1, 1, 0, 0, mac, current_cuda_stream(),
     )
 
     result = (compiled, mac)
@@ -2475,6 +2593,8 @@ def _launch_dynamic(
     fast_math: bool,
     stream,
     activation: str = "silu",
+    preseed_row_counts: torch.Tensor | None = None,
+    preseed_tile_base: bool = False,
 ) -> None:
     effective_mac = _get_impl_mac("dynamic", routed_rows=routed_rows)
     if not _dynamic_multicta_enabled():
@@ -2488,6 +2608,14 @@ def _launch_dynamic(
         activation=activation,
     )
     _prepare_workspace_for_launch(workspace)
+    use_preseeded_counts = preseed_row_counts is not None
+    if use_preseeded_counts:
+        workspace.row_counts[: preseed_row_counts.numel()].copy_(
+            preseed_row_counts,
+            non_blocking=True,
+        )
+        if preseed_tile_base:
+            _preseed_dynamic_tile_base(workspace, preseed_row_counts)
     _gptr = lambda dtype, t, align=16: make_ptr(dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
     ids_cutlass_dtype = cutlass.Int32 if flat_ids.dtype == torch.int32 else cutlass.Int64
     ids_align = 4 if flat_ids.dtype == torch.int32 else 8
@@ -2509,6 +2637,7 @@ def _launch_dynamic(
         _gptr(cutlass.Int32, workspace.task_slice_count, 4),
         _gptr(cutlass.Int32, workspace.task_valid_rows, 4),
         _gptr(cutlass.Int32, workspace.tile_write_count, 4),
+        _gptr(cutlass.Int32, workspace.scatter_flags, 4),
         weights.w13_fp4, weights.sfb_w13_ptr,
         weights.down_fp4, weights.sfb_down_ptr,
         workspace.row_counts, workspace.expert_write_rows, workspace.expert_tile_base,
@@ -2520,6 +2649,9 @@ def _launch_dynamic(
         workspace.physical_tiles_capacity * _LEVEL_TILE_M,
         workspace.task_capacity,
         workspace.physical_tiles_capacity,
+        workspace.scatter_flags.numel(),
+        1 if use_preseeded_counts else 0,
+        1 if (use_preseeded_counts and preseed_tile_base) else 0,
         mac, stream,
     )
 
@@ -2827,6 +2959,22 @@ def b12x_moe_fp4(
         raise ValueError("output must be contiguous")
 
     if impl == "dynamic":
+        if (
+            os.environ.get("B12X_DYNAMIC_MOE_EXTERNAL_OUTPUT_CLEAR", "0") == "1"
+            and os.environ.get("B12X_DYNAMIC_MOE_FIRST_WRITER_SCATTER", "0") != "1"
+        ):
+            scatter_output.zero_()
+        preseed_row_counts = None
+        preseed_tile_base = False
+        if (
+            os.environ.get("B12X_DYNAMIC_MOE_PRESEEDED_COUNTS", "0") == "1"
+            and plan.dynamic_row_counts is not None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            preseed_row_counts = plan.dynamic_row_counts
+            preseed_tile_base = (
+                os.environ.get("B12X_DYNAMIC_MOE_PRESEEDED_TILE_BASE", "0") == "1"
+            )
         _launch_dynamic(
             workspace=s,
             weights=wv,
@@ -2846,6 +2994,8 @@ def b12x_moe_fp4(
             fast_math=fast_math,
             stream=stream,
             activation=activation,
+            preseed_row_counts=preseed_row_counts,
+            preseed_tile_base=preseed_tile_base,
         )
     else:
         _launch_compact_static(

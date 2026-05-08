@@ -30,6 +30,7 @@ AUTOTUNE_CEILING = 1 * 1024 * 1024
 AUTOTUNE_FINE_STEP = 8 * 1024
 DEFAULT_THREADS = 512
 DEFAULT_BLOCK_LIMIT = 36
+MAX_BLOCK_LIMIT = DEFAULT_BLOCK_LIMIT
 
 
 def parse_pcie_oneshot_max_size(value: str | int | None) -> Optional[int]:
@@ -90,6 +91,13 @@ def _env_int(name: str, default: int, *, min_value: int = 1, max_value: Optional
     return parsed
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
 def _normalize_device(device: torch.device | int | str) -> torch.device:
     if isinstance(device, torch.device):
         return device
@@ -124,6 +132,25 @@ def _group_ranks(group: ProcessGroup) -> list[int]:
     return list(range(world_size))
 
 
+def _torch_is_compiling() -> bool:
+    compiler = getattr(torch, "compiler", None)
+    is_compiling = getattr(compiler, "is_compiling", None)
+    if is_compiling is not None:
+        try:
+            if bool(is_compiling()):
+                return True
+        except Exception:
+            pass
+    dynamo = getattr(torch, "_dynamo", None)
+    is_compiling = getattr(dynamo, "is_compiling", None)
+    if is_compiling is not None:
+        try:
+            return bool(is_compiling())
+        except Exception:
+            return False
+    return False
+
+
 def _object_collective_device(group: ProcessGroup) -> torch.device:
     try:
         backend = str(dist.get_backend(group)).lower()
@@ -135,7 +162,16 @@ def _object_collective_device(group: ProcessGroup) -> torch.device:
 
 
 def _is_current_stream_capturing(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if device.type != "cuda":
+        return False
+    # `torch.cuda.is_current_stream_capturing()` returns a Python bool from a
+    # torch API. Dynamo cannot place that in an FX output while compiling
+    # SGLang piecewise CUDA graphs, so treat compile-time probes as eager
+    # warmup probes. Real CUDA graph capture still runs this branch outside
+    # Dynamo.
+    if _torch_is_compiling():
+        return False
+    return torch.cuda.is_current_stream_capturing()
 
 
 def _broadcast_gather_object(local_object: object, group: ProcessGroup) -> list[object]:
@@ -184,9 +220,13 @@ class _PcieAllReduceStats:
         self.threads = int(threads)
         self.block_limit = int(block_limit)
         self._stats_dir = os.getenv("B12X_PCIE_AR_STATS_DIR")
+        self._flush_every = int(os.getenv("B12X_PCIE_AR_STATS_FLUSH_EVERY", "0") or "0")
         self._checks: Counter[tuple[str, str, str, int, str]] = Counter()
         self._calls: Counter[tuple[str, str, int, str]] = Counter()
+        self._registrations: Counter[tuple[str, str, int, str]] = Counter()
+        self._registration_ms: Counter[tuple[str, str, int, str]] = Counter()
         self._flush_count = 0
+        self._record_count = 0
 
     @property
     def enabled(self) -> bool:
@@ -205,14 +245,27 @@ class _PcieAllReduceStats:
         return int(inp.numel() * inp.element_size())
 
     def record_check(self, inp: torch.Tensor, *, reason: str) -> None:
-        if not self.enabled:
+        if not self.enabled or _torch_is_compiling():
             return
         self._checks[(reason, self._dtype(inp), self._shape(inp), self._bytes(inp), str(inp.device))] += 1
 
     def record_call(self, inp: torch.Tensor, *, mode: str) -> None:
-        if not self.enabled:
+        if not self.enabled or _torch_is_compiling():
             return
         self._calls[(mode, self._dtype(inp), self._bytes(inp), self._shape(inp))] += 1
+        self._record_count += 1
+        if self._flush_every > 0 and self._record_count % self._flush_every == 0:
+            self.flush()
+
+    def record_registration(self, inp: torch.Tensor, *, mode: str, elapsed_s: float = 0.0) -> None:
+        if not self.enabled or _torch_is_compiling():
+            return
+        key = (mode, self._dtype(inp), self._bytes(inp), self._shape(inp))
+        self._registrations[key] += 1
+        self._registration_ms[key] += float(elapsed_s) * 1000.0
+        self._record_count += 1
+        if self._flush_every > 0 and self._record_count % self._flush_every == 0:
+            self.flush()
 
     def flush(self) -> None:
         if not self.enabled:
@@ -226,8 +279,11 @@ class _PcieAllReduceStats:
             "world_size": self.world_size,
             "device": self.device,
             "max_size": self.max_size,
+            "rsag_max_size": getattr(self, "rsag_max_size", None),
+            "inplace_rsag_max_size": getattr(self, "inplace_rsag_max_size", None),
             "threads": self.threads,
             "block_limit": self.block_limit,
+            "oneshot_route_max_size": getattr(self, "oneshot_route_max_size", self.max_size),
             "flush_count": self._flush_count,
             "checks": [
                 {
@@ -250,6 +306,17 @@ class _PcieAllReduceStats:
                 }
                 for (mode, dtype, size_bytes, shape), count in sorted(self._calls.items())
             ],
+            "registrations": [
+                {
+                    "mode": mode,
+                    "dtype": dtype,
+                    "bytes": size_bytes,
+                    "shape": shape,
+                    "count": count,
+                    "total_ms": self._registration_ms[(mode, dtype, size_bytes, shape)],
+                }
+                for (mode, dtype, size_bytes, shape), count in sorted(self._registrations.items())
+            ],
         }
 
         import json
@@ -265,14 +332,19 @@ class _PcieAllReduceStats:
                 f.write(
                     "call\t{mode}\t{dtype}\t{bytes}\t{shape}\t\t{count}\n".format(**item)
                 )
+            for item in payload["registrations"]:
+                f.write(
+                    "registration\t{mode}\t{dtype}\t{bytes}\t{shape}\t{total_ms:.6f}\t{count}\n".format(**item)
+                )
 
 
 @lru_cache(maxsize=1)
 def _load_extension():
     source = Path(__file__).with_name("pcie_oneshot.cu")
     verbose = os.getenv("B12X_PCIE_ONESHOT_VERBOSE_BUILD", "0") == "1"
+    ext_name = os.getenv("B12X_PCIE_ONESHOT_EXT_NAME", "b12x_pcie_oneshot_ext_v3")
     return load(
-        name="b12x_pcie_oneshot_ext",
+        name=ext_name,
         sources=[str(source)],
         extra_cuda_cflags=["-O2", "--expt-relaxed-constexpr"],
         extra_ldflags=["-lcuda"],
@@ -346,6 +418,7 @@ class PCIeOneshotAllReduce:
         ipc: Optional[CudaRTLibrary] = None,
         owned_buffers: Optional[Sequence[_OwnedSharedBuffer]] = None,
         max_size: int = DEFAULT_MAX_SIZE,
+        eager_buffer_bytes: Optional[int] = None,
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
     ):
@@ -370,14 +443,38 @@ class PCIeOneshotAllReduce:
         # `process_group`.
         self.process_group = self.exchange_group
         self.max_size = int(max_size)
+        self.eager_buffer_bytes = int(eager_buffer_bytes if eager_buffer_bytes is not None else max_size)
         self.threads = _env_int("B12X_PCIE_ONESHOT_THREADS", DEFAULT_THREADS, min_value=1, max_value=512)
         self.block_limit = _env_int(
             "B12X_PCIE_ONESHOT_BLOCK_LIMIT",
             DEFAULT_BLOCK_LIMIT,
             min_value=1,
-            max_value=DEFAULT_BLOCK_LIMIT,
+            max_value=MAX_BLOCK_LIMIT,
         )
         self.rsag_min_size = _env_optional_size("B12X_PCIE_RSAG_MIN_SIZE")
+        self.rsag_max_size = _env_optional_size("B12X_PCIE_RSAG_MAX_SIZE")
+        self.rsag_registered_enabled = os.getenv("B12X_PCIE_RSAG_REGISTERED", "0") == "1"
+        self.rsag_graph_enabled = _env_bool("B12X_PCIE_RSAG_GRAPH", False)
+        self.rsag_graph_only = _env_bool("B12X_PCIE_RSAG_GRAPH_ONLY", False)
+        self.oneshot_graph_only = _env_bool("B12X_PCIE_ONESHOT_GRAPH_ONLY", False)
+        self.grid_barrier_enabled = _env_bool("B12X_PCIE_GRID_BARRIER", False)
+        self.inplace_rsag_enabled = os.getenv("B12X_PCIE_INPLACE_RSAG", "0") == "1"
+        self.inplace_rsag_registered_enabled = os.getenv("B12X_PCIE_INPLACE_RSAG_REGISTERED", "0") == "1"
+        self.inplace_rsag_min_size = (
+            _env_optional_size("B12X_PCIE_INPLACE_RSAG_MIN_SIZE")
+            or self.rsag_min_size
+        )
+        self.inplace_rsag_max_size = (
+            _env_optional_size("B12X_PCIE_INPLACE_RSAG_MAX_SIZE")
+            or self.rsag_max_size
+        )
+        self.oneshot_route_max_size = self.max_size
+        if self.rsag_min_size is not None:
+            self.oneshot_route_max_size = min(
+                self.max_size,
+                max(0, self.rsag_min_size - 1),
+                _env_size("B12X_PCIE_ONESHOT_ROUTE_MAX_SIZE", DEFAULT_MAX_SIZE),
+            )
         self._ipc = ipc
         if self._ipc is None and (ext_module is None or owned_buffers):
             self._ipc = CudaRTLibrary()
@@ -385,6 +482,10 @@ class PCIeOneshotAllReduce:
         self._owned_buffers = list(owned_buffers or [])
         self._registered_input_ptrs: dict[int, tuple[int, ...]] = {}
         self._registered_remote_input_bases: dict[int, tuple[int, ...]] = {}
+        self._registered_peer_bases_by_handle: dict[bytes, tuple[int, ...]] = {}
+        self._symmetric_offset_handles: set[bytes] = set()
+        self._nonsymmetric_offset_handles: set[bytes] = set()
+        self._opened_remote_bases: dict[bytes, int] = {}
         self._closed = False
         self._ext = ext_module or _load_extension()
         self._stats = _PcieAllReduceStats(
@@ -395,6 +496,9 @@ class PCIeOneshotAllReduce:
             threads=self.threads,
             block_limit=self.block_limit,
         )
+        self._stats.oneshot_route_max_size = self.oneshot_route_max_size
+        self._stats.rsag_max_size = self.rsag_max_size
+        self._stats.inplace_rsag_max_size = self.inplace_rsag_max_size
 
         if ext_module is None and self.device.type != "cuda":
             raise ValueError("PCIe oneshot allreduce requires a CUDA device")
@@ -427,6 +531,7 @@ class PCIeOneshotAllReduce:
         exchange_group: Optional[ProcessGroup] = None,
         process_group: Optional[ProcessGroup] = None,
         max_size: int = DEFAULT_MAX_SIZE,
+        eager_buffer_bytes: Optional[int] = None,
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
     ) -> "PCIeOneshotAllReduce":
@@ -440,6 +545,7 @@ class PCIeOneshotAllReduce:
             exchange_group=exchange_group,
             process_group=process_group,
             max_size=max_size,
+            eager_buffer_bytes=eager_buffer_bytes,
             rank_data_bytes=rank_data_bytes,
             ext_module=ext_module,
         )
@@ -501,6 +607,7 @@ class PCIeOneshotAllReduce:
             ipc=ipc,
             owned_buffers=owned_buffers,
             max_size=max_size,
+            eager_buffer_bytes=eager_buffer_bytes,
             rank_data_bytes=rank_data_bytes,
             ext_module=ext,
         )
@@ -563,7 +670,7 @@ class PCIeOneshotAllReduce:
     def signal_ptrs(self) -> tuple[int, ...]:
         return self._signal_ptrs
 
-    def should_allreduce(self, inp: torch.Tensor) -> bool:
+    def should_allreduce(self, inp: torch.Tensor, *, graph_warmup: bool = False) -> bool:
         if self._closed:
             self._stats.record_check(inp, reason="closed")
             return False
@@ -574,8 +681,52 @@ class PCIeOneshotAllReduce:
             self._stats.record_check(inp, reason="dtype")
             return False
         inp_bytes = inp.numel() * inp.element_size()
-        if inp_bytes > self.max_size:
+        is_capturing = graph_warmup or _is_current_stream_capturing(self.device)
+        if self.oneshot_graph_only and not is_capturing:
+            self._stats.record_check(inp, reason="oneshot_graph_only")
+            return False
+        wants_registered_rsag = (
+            self.rsag_min_size is not None
+            and self.rsag_registered_enabled
+            and inp_bytes >= self.rsag_min_size
+            and inp_bytes > self.oneshot_route_max_size
+            and (self.rsag_max_size is None or inp_bytes <= self.rsag_max_size)
+            and (not self.rsag_graph_only or is_capturing)
+            and (not is_capturing or self.rsag_graph_enabled)
+        )
+        if inp_bytes > self.max_size and not wants_registered_rsag:
             self._stats.record_check(inp, reason="size")
+            return False
+        if self.rsag_min_size is not None and inp_bytes > self.oneshot_route_max_size:
+            if inp_bytes < self.rsag_min_size:
+                self._stats.record_check(inp, reason="rsag_gap_size")
+                return False
+            if self.rsag_max_size is not None and inp_bytes > self.rsag_max_size:
+                self._stats.record_check(inp, reason="rsag_max_size")
+                return False
+            if is_capturing and not self.rsag_graph_enabled:
+                self._stats.record_check(inp, reason="rsag_capture")
+                return False
+            if self.rsag_graph_only and not is_capturing:
+                self._stats.record_check(inp, reason="rsag_graph_only")
+                return False
+            if self._eager_ptrs is None and not self.rsag_registered_enabled:
+                self._stats.record_check(inp, reason="rsag_no_route")
+                return False
+            if (
+                self._eager_ptrs is not None
+                and inp_bytes > self.eager_buffer_bytes
+                and not self.rsag_registered_enabled
+            ):
+                self._stats.record_check(inp, reason="rsag_eager_buffer_size")
+                return False
+        elif (
+            self._eager_ptrs is not None
+            and not is_capturing
+            and inp_bytes > self.eager_buffer_bytes
+            and int(inp.data_ptr()) not in self._registered_input_ptrs
+        ):
+            self._stats.record_check(inp, reason="eager_buffer_size")
             return False
         if inp_bytes % 16 != 0:
             self._stats.record_check(inp, reason="alignment")
@@ -585,6 +736,50 @@ class PCIeOneshotAllReduce:
             return False
         self._stats.record_check(inp, reason="ok")
         return True
+
+    def should_allreduce_inplace(self, inp: torch.Tensor) -> bool:
+        if not self.inplace_rsag_enabled:
+            return False
+        if self.inplace_rsag_min_size is None:
+            return False
+        if _is_current_stream_capturing(self.device):
+            return False
+        registered_mode = self.inplace_rsag_registered_enabled
+        if self._eager_ptrs is None and not registered_mode:
+            return False
+        if self._closed:
+            self._stats.record_check(inp, reason="closed")
+            return False
+        if inp.device != self.device:
+            self._stats.record_check(inp, reason="device")
+            return False
+        if inp.dtype not in SUPPORTED_DTYPES:
+            self._stats.record_check(inp, reason="dtype")
+            return False
+        inp_bytes = int(inp.numel() * inp.element_size())
+        if registered_mode:
+            if self.inplace_rsag_max_size is not None and inp_bytes > self.inplace_rsag_max_size:
+                self._stats.record_check(inp, reason="inplace_rsag_max_size")
+                return False
+        elif inp_bytes > self.max_size:
+            self._stats.record_check(inp, reason="size")
+            return False
+        if inp_bytes < self.inplace_rsag_min_size:
+            return False
+        if inp_bytes <= self.oneshot_route_max_size:
+            return False
+        if inp_bytes > self.eager_buffer_bytes and not registered_mode:
+            return False
+        if inp_bytes % 16 != 0:
+            self._stats.record_check(inp, reason="alignment")
+            return False
+        if not _is_weak_contiguous(inp):
+            self._stats.record_check(inp, reason="contiguity")
+            return False
+        if registered_mode:
+            self._stats.record_check(inp, reason="ok")
+            return True
+        return self.should_allreduce(inp)
 
     def register_buffer(self, peer_input_ptrs: Sequence[int]) -> None:
         if self._closed:
@@ -616,23 +811,73 @@ class PCIeOneshotAllReduce:
         local_ptr = int(inp.data_ptr())
         existing = self._registered_input_ptrs.get(local_ptr)
         if existing is not None:
+            self._stats.record_registration(inp, mode="ptr_cache_hit")
             return existing
 
+        started = time.perf_counter()
         handle, offset = self._ext.get_tensor_ipc_meta(inp)
+        handle_bytes = bytes(handle)
+        local_offset = int(offset)
+        local_base = local_ptr - local_offset
+        symmetric_mode = os.getenv("B12X_PCIE_REGISTER_SYMMETRIC_OFFSETS", "0").strip().lower()
+        symmetric_enabled = symmetric_mode not in {"", "0", "false", "no", "off"}
+        trust_symmetric = symmetric_mode in {"trust", "trusted", "unsafe"}
+        peer_bases = self._registered_peer_bases_by_handle.get(handle_bytes)
+        if (
+            symmetric_enabled
+            and peer_bases is not None
+            and handle_bytes not in self._nonsymmetric_offset_handles
+            and (trust_symmetric or handle_bytes in self._symmetric_offset_handles)
+        ):
+            peer_ptrs = list(peer_bases)
+            peer_ptrs[self.rank] = local_base
+            ptrs = tuple(int(base) + local_offset for base in peer_ptrs)
+            self.register_buffer(ptrs)
+            self._stats.record_registration(
+                inp,
+                mode="base_offset_fast",
+                elapsed_s=time.perf_counter() - started,
+            )
+            return ptrs
+
         all_meta = _broadcast_gather_object((list(handle), int(offset)), self.exchange_group)
         peer_ptrs: list[int] = []
+        peer_bases_for_handle: list[int] = []
         remote_bases: list[int] = []
+        peer_offsets: list[int] = []
         for index, (peer_handle, peer_offset) in enumerate(all_meta):
+            peer_offsets.append(int(peer_offset))
             if index == self.rank:
                 peer_ptrs.append(local_ptr)
+                peer_bases_for_handle.append(local_base)
             else:
-                remote_base = self._ipc.cudaIpcOpenMemHandleBytes(bytes(peer_handle))
-                remote_bases.append(remote_base)
+                peer_handle_bytes = bytes(peer_handle)
+                remote_base = self._opened_remote_bases.get(peer_handle_bytes)
+                if remote_base is None:
+                    remote_base = self._ipc.cudaIpcOpenMemHandleBytes(peer_handle_bytes)
+                    self._opened_remote_bases[peer_handle_bytes] = remote_base
+                    remote_bases.append(remote_base)
+                peer_bases_for_handle.append(remote_base)
                 peer_ptrs.append(remote_base + int(peer_offset))
 
         ptrs = tuple(peer_ptrs)
+        self._registered_peer_bases_by_handle[handle_bytes] = tuple(peer_bases_for_handle)
+        if symmetric_enabled:
+            if trust_symmetric or all(peer_offset == local_offset for peer_offset in peer_offsets):
+                self._symmetric_offset_handles.add(handle_bytes)
+                mode = "broadcast_base_seed_symmetric"
+            else:
+                self._nonsymmetric_offset_handles.add(handle_bytes)
+                mode = "broadcast_base_seed_nonsymmetric"
+        else:
+            mode = "broadcast"
         self.register_buffer(ptrs)
         self._registered_remote_input_bases[local_ptr] = tuple(remote_bases)
+        self._stats.record_registration(
+            inp,
+            mode=mode,
+            elapsed_s=time.perf_counter() - started,
+        )
         return ptrs
 
     def get_graph_buffer_ipc_meta(self) -> tuple[list[int], list[int]]:
@@ -693,27 +938,47 @@ class PCIeOneshotAllReduce:
                 raise ValueError("peer_input_ptrs[self.rank] must match inp.data_ptr()")
             self.register_buffer(ptrs)
             mode = "explicit_registered"
+        elif local_ptr in self._registered_input_ptrs:
+            mode = "registered"
         elif self._eager_ptrs is None and local_ptr not in self._registered_input_ptrs:
             raise ValueError(
                 "peer_input_ptrs are required unless eager IPC buffers are configured "
                 "or this input was already registered"
             )
-        elif self._eager_ptrs is None:
-            mode = "registered"
         else:
             mode = "graph_registered" if _is_current_stream_capturing(self.device) else "eager_dbuf"
 
         inp_bytes = int(inp.numel() * inp.element_size())
+        is_capturing = _is_current_stream_capturing(self.device)
+        use_registered_rsag = (
+            self.rsag_min_size is not None
+            and self.rsag_registered_enabled
+            and inp_bytes >= self.rsag_min_size
+            and inp_bytes > self.oneshot_route_max_size
+            and peer_input_ptrs is None
+            and (not self.rsag_graph_only or is_capturing)
+            and (not is_capturing or self.rsag_graph_enabled)
+        )
         use_buffered_rsag = (
             self.rsag_min_size is not None
             and inp_bytes >= self.rsag_min_size
+            and inp_bytes > self.oneshot_route_max_size
             and self._eager_ptrs is not None
             and peer_input_ptrs is None
             and not _is_current_stream_capturing(self.device)
+            and not use_registered_rsag
         )
+        if use_registered_rsag:
+            mode = (
+                "rsag_registered_graph"
+                if is_capturing
+                else "rsag_registered_dynamic"
+            )
         if use_buffered_rsag:
             mode = "rsag_buffered"
         self._stats.record_call(inp, mode=mode)
+        if use_registered_rsag:
+            return self.all_reduce_rsag(inp, out=out)
         if use_buffered_rsag:
             self._ext.all_reduce_rsag_buffered(
                 self._ptr,
@@ -721,6 +986,7 @@ class PCIeOneshotAllReduce:
                 out,
                 self.threads,
                 self.block_limit,
+                self.grid_barrier_enabled,
             )
             return out
 
@@ -732,9 +998,63 @@ class PCIeOneshotAllReduce:
             0,
             self.threads,
             self.block_limit,
-            peer_input_ptrs is not None,
+            peer_input_ptrs is not None or mode == "registered",
+            self.grid_barrier_enabled,
         )
         return out
+
+    def all_reduce_inplace(self, inp: torch.Tensor) -> torch.Tensor:
+        if not self.should_allreduce_inplace(inp):
+            raise ValueError(
+                "input does not satisfy in-place RSAG requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+            )
+        if self.inplace_rsag_registered_enabled:
+            return self.all_reduce_rsag_inplace(inp)
+        self._stats.record_call(inp, mode="rsag_buffered_inplace")
+        self._ext.all_reduce_rsag_buffered(
+            self._ptr,
+            inp,
+            inp,
+            self.threads,
+            self.block_limit,
+            self.grid_barrier_enabled,
+        )
+        return inp
+
+    def all_reduce_rsag_inplace(self, inp: torch.Tensor) -> torch.Tensor:
+        """Run zero-copy registered RSAG directly into ``inp``.
+
+        The RSAG kernel is safe for this specific aliasing pattern: phase 1
+        reduces each element only on its owning rank before writing that same
+        element, and phase 2 starts after all ranks have completed phase 1.
+        """
+
+        if not self.should_allreduce_inplace(inp):
+            raise ValueError(
+                "input does not satisfy in-place registered RSAG requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+            )
+        if not self.inplace_rsag_registered_enabled:
+            raise ValueError("in-place registered RSAG is not enabled")
+        if self.exchange_group is None:
+            raise ValueError("exchange_group is required for in-place registered RSAG")
+        if _is_current_stream_capturing(self.device):
+            raise ValueError("in-place registered RSAG is not CUDA graph capturable")
+
+        local_ptr = int(inp.data_ptr())
+        if local_ptr not in self._registered_input_ptrs:
+            self.register_tensor(inp)
+
+        self._stats.record_call(inp, mode="rsag_registered_inplace")
+        self._ext.all_reduce_rsag(
+            self._ptr,
+            inp,
+            inp,
+            self.threads,
+            self.block_limit,
+        )
+        return inp
 
     def all_reduce_rsag(
         self,
@@ -772,13 +1092,19 @@ class PCIeOneshotAllReduce:
             raise ValueError("output tensor must be weak-contiguous")
         if int(out.data_ptr()) == int(inp.data_ptr()):
             raise ValueError("all_reduce_rsag requires distinct input and output tensors")
-        if _is_current_stream_capturing(self.device):
-            raise ValueError("all_reduce_rsag currently requires explicit registered eager buffers")
+        is_capturing = _is_current_stream_capturing(self.device)
+        if is_capturing and not self.rsag_graph_enabled:
+            raise ValueError("all_reduce_rsag requires B12X_PCIE_RSAG_GRAPH=1 during CUDA graph capture")
 
         local_input_ptr = int(inp.data_ptr())
         local_output_ptr = int(out.data_ptr())
 
-        if peer_input_ptrs is not None:
+        if is_capturing:
+            # The C++ extension records input/output graph pointers during
+            # capture and register_graph_buffers() fills their cross-rank
+            # RankData after capture. Avoid host-side IPC registration here.
+            pass
+        elif peer_input_ptrs is not None:
             if len(peer_input_ptrs) != self.world_size:
                 raise ValueError("peer_input_ptrs must match world size")
             input_ptrs = tuple(int(ptr) for ptr in peer_input_ptrs)
@@ -788,7 +1114,9 @@ class PCIeOneshotAllReduce:
         elif local_input_ptr not in self._registered_input_ptrs:
             self.register_tensor(inp)
 
-        if peer_output_ptrs is not None:
+        if is_capturing:
+            pass
+        elif peer_output_ptrs is not None:
             if len(peer_output_ptrs) != self.world_size:
                 raise ValueError("peer_output_ptrs must match world size")
             output_ptrs = tuple(int(ptr) for ptr in peer_output_ptrs)
@@ -805,6 +1133,7 @@ class PCIeOneshotAllReduce:
             out,
             self.threads,
             self.block_limit,
+            self.grid_barrier_enabled,
         )
         return out
 
@@ -846,6 +1175,7 @@ class PCIeOneshotAllReduce:
             out,
             self.threads,
             self.block_limit,
+            self.grid_barrier_enabled,
         )
         return out
 
@@ -897,6 +1227,7 @@ class PCIeOneshotAllReduce:
                     self.threads,
                     self.block_limit,
                     False,
+                    self.grid_barrier_enabled,
                 )
             self.register_graph_buffers()
             dist.barrier(group=nccl_group)
@@ -999,6 +1330,10 @@ class PCIeOneshotAllReduce:
         self._owned_buffers.clear()
         self._registered_input_ptrs.clear()
         self._registered_remote_input_bases.clear()
+        self._registered_peer_bases_by_handle.clear()
+        self._symmetric_offset_handles.clear()
+        self._nonsymmetric_offset_handles.clear()
+        self._opened_remote_bases.clear()
 
     def __del__(self) -> None:
         try:

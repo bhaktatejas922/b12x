@@ -390,6 +390,215 @@ def _prefill_usage_fits_budget(
     return True
 
 
+def estimate_cuda_graph_plan_capacity(
+    *,
+    device: torch.device,
+    mode: _PagedMode,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    batch: int,
+    total_q: int,
+    page_size: int,
+    head_dim_qk: int,
+    head_dim_vo: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    max_effective_kv_pages: int,
+    window_left: int = -1,
+    fixed_split_size: int = -1,
+    disable_split_kv: bool = False,
+    force_split_kv: bool | None = None,
+) -> tuple[int, int, int]:
+    """Return worst graph worklist/temp capacity over possible KV page counts.
+
+    Graph warmup usually primes capacity at the maximum sequence length.  The
+    tuned split-KV chunk ladders are not monotonic in "number of chunks",
+    though: a shorter request can legitimately need more work-items than the
+    max-length request because it uses a smaller chunk size.  CUDA graph
+    buckets therefore need capacity for the worst page count in the bucket,
+    not just the longest page count.
+    """
+
+    if batch <= 0:
+        raise ValueError("batch must be positive")
+    if total_q <= 0:
+        raise ValueError("total_q must be positive")
+    if max_effective_kv_pages <= 0:
+        raise ValueError("max_effective_kv_pages must be positive")
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
+    if num_q_heads <= 0 or num_kv_heads <= 0:
+        raise ValueError("head counts must be positive")
+    if num_q_heads % num_kv_heads != 0:
+        raise ValueError("num_q_heads must be divisible by num_kv_heads")
+    if window_left < -1:
+        raise ValueError("window_left must be -1 or non-negative")
+
+    if mode == "decode":
+        q_lengths = [1 for _ in range(batch)]
+        total_q = batch
+    else:
+        if total_q < batch:
+            raise ValueError(
+                f"graph bucket requires total_q >= batch, got {total_q} < {batch}"
+            )
+        q_lengths = [1 for _ in range(batch)]
+        q_lengths[-1] = int(total_q - (batch - 1))
+
+    gqa_group_size = int(num_q_heads) // int(num_kv_heads)
+    packed_qo_len_arr = [q_len * gqa_group_size for q_len in q_lengths]
+    policy_batch = _graph_policy_batch(mode=mode, batch=batch, total_q=total_q)
+
+    resolved_graph_ctas_per_sm = _resolve_graph_ctas_per_sm(
+        mode=mode,
+        kv_dtype=kv_dtype,
+        policy_batch=policy_batch,
+        page_size=page_size,
+        head_dim_qk=head_dim_qk,
+        head_dim_vo=head_dim_vo,
+        gqa_group_size=gqa_group_size,
+        graph_ctas_per_sm=None,
+    )
+    max_batch_size_if_split = _graph_max_batch_size_if_split(
+        device=device,
+        num_kv_heads=num_kv_heads,
+        graph_ctas_per_sm=resolved_graph_ctas_per_sm,
+    )
+
+    if force_split_kv is None:
+        force_split_kv = mode in ("decode", "verify")
+    if not _merge_backend_supports_split_kv(
+        output_dtype=q_dtype,
+        head_dim_vo=head_dim_vo,
+    ):
+        disable_split_kv = True
+
+    max_work_items = 0
+    max_padded_batch_size = 0
+    max_partial_rows = 0
+    max_graph_window_pages = (
+        max(1, _ceil_div(window_left + page_size, page_size))
+        if window_left >= 0
+        else None
+    )
+
+    for page_count in range(1, int(max_effective_kv_pages) + 1):
+        effective_pages = int(page_count)
+        if max_graph_window_pages is not None:
+            effective_pages = max(effective_pages, min(page_count, max_graph_window_pages))
+        effective_kv_len_arr = [effective_pages for _ in range(batch)]
+
+        max_seq_len = int(total_q) - int(batch) + 1
+        max_qo_len = max_seq_len * gqa_group_size
+        cta_tile_q = _paged_determine_cta_tile_q(
+            mode=mode,
+            kv_dtype=kv_dtype,
+            packed_qo_len=max_qo_len,
+            head_dim=head_dim_qk,
+            max_effective_kv_pages=effective_pages,
+        )
+        total_num_qo_tiles = (
+            _ceil_div(int(total_q) * gqa_group_size, cta_tile_q) + int(batch) - 1
+        )
+        padded_batch_size = max(max_batch_size_if_split, total_num_qo_tiles)
+
+        if mode == "extend":
+            split_kv = False
+            disable_split_kv = True
+            required_kv_chunk_size_pages = effective_pages
+            if fixed_split_size > 0:
+                if fixed_split_size < required_kv_chunk_size_pages:
+                    continue
+                kv_chunk_size_pages = fixed_split_size
+            else:
+                kv_chunk_size_pages = required_kv_chunk_size_pages
+        elif disable_split_kv and not force_split_kv:
+            split_kv = False
+            kv_chunk_size_pages = 1 << 30
+        elif fixed_split_size > 0:
+            split_kv = False
+            kv_chunk_size_pages = fixed_split_size
+        else:
+            heuristic_kv_chunk_size_pages = chunk_pages_for_family(
+                mode=mode,
+                q_dtype=q_dtype,
+                kv_dtype=kv_dtype,
+                policy_batch=policy_batch,
+                graph_chunk_policy=True,
+                page_size=page_size,
+                head_dim_qk=head_dim_qk,
+                head_dim_vo=head_dim_vo,
+                gqa_group_size=gqa_group_size,
+                max_effective_kv_pages=effective_pages,
+            )
+            heuristic_fits_graph_budget = True
+            heuristic_fits_plan_budget = True
+            if heuristic_kv_chunk_size_pages is not None:
+                heuristic_new_batch_size = _estimate_new_batch_size(
+                    packed_qo_len_arr=packed_qo_len_arr,
+                    kv_len_arr=effective_kv_len_arr,
+                    qo_chunk_size=cta_tile_q,
+                    kv_chunk_size_pages=heuristic_kv_chunk_size_pages,
+                )
+                heuristic_fits_graph_budget = (
+                    heuristic_new_batch_size <= padded_batch_size
+                )
+                (
+                    heuristic_new_batch_size,
+                    heuristic_total_num_partial_rows,
+                ) = _estimate_prefill_plan_usage(
+                    packed_qo_len_arr=packed_qo_len_arr,
+                    q_lengths=q_lengths,
+                    kv_len_arr=effective_kv_len_arr,
+                    qo_chunk_size=cta_tile_q,
+                    kv_chunk_size_pages=heuristic_kv_chunk_size_pages,
+                    force_split_kv=bool(force_split_kv),
+                )
+                heuristic_fits_plan_budget = _prefill_usage_fits_budget(
+                    budget=None,
+                    new_batch_size=heuristic_new_batch_size,
+                    total_num_partial_rows=heuristic_total_num_partial_rows,
+                )
+            if (
+                heuristic_kv_chunk_size_pages is not None
+                and heuristic_fits_graph_budget
+                and heuristic_fits_plan_budget
+            ):
+                split_kv = False
+                kv_chunk_size_pages = heuristic_kv_chunk_size_pages
+            else:
+                split_kv, kv_chunk_size_pages = _prefill_binary_search_kv_chunk_size(
+                    enable_cuda_graph=True,
+                    max_batch_size_if_split=max_batch_size_if_split,
+                    packed_qo_len_arr=packed_qo_len_arr,
+                    q_lengths=q_lengths,
+                    kv_len_arr=effective_kv_len_arr,
+                    qo_chunk_size=cta_tile_q,
+                    force_split_kv=bool(force_split_kv),
+                    plan_budget=None,
+                    min_kv_chunk_size=max(128 // page_size, 1),
+                )
+
+        new_batch_size, total_num_partial_rows = _estimate_prefill_plan_usage(
+            packed_qo_len_arr=packed_qo_len_arr,
+            q_lengths=q_lengths,
+            kv_len_arr=effective_kv_len_arr,
+            qo_chunk_size=cta_tile_q,
+            kv_chunk_size_pages=kv_chunk_size_pages,
+            force_split_kv=bool(force_split_kv),
+        )
+        if force_split_kv:
+            split_kv = True
+        max_work_items = max(max_work_items, int(new_batch_size))
+        max_padded_batch_size = max(max_padded_batch_size, int(padded_batch_size))
+        max_partial_rows = max(
+            max_partial_rows,
+            int(total_num_partial_rows if split_kv else 0),
+        )
+
+    return max_work_items, max_padded_batch_size, max_partial_rows
+
+
 def _prefill_binary_search_kv_chunk_size(
     *,
     enable_cuda_graph: bool,

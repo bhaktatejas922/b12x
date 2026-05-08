@@ -37,7 +37,7 @@ It is meant as a concrete CuTeDSL starting point for the next iteration.
 """
 
 from __future__ import annotations
-
+import os
 from typing import Optional, Tuple
 
 import cuda.bindings.driver as cuda
@@ -62,28 +62,54 @@ from b12x.cute.utils import (
 )
 from b12x.cute.fp4 import (
     atomic_add_global_i32,
+    bfloat2_to_float2_scaled,
     fabs_f32,
     fmax_f32,
     rcp_approx_ftz,
     quantize_block_fp4,
     quantize_block_fp4_fast,
     get_ptr_as_int64,
+    ld_shared_f32,
+    ld_shared_i32_relaxed,
+    ld_global_nc_v4_u32,
+    ld_shared_v4_u32,
     st_global_f32,
     st_global_i32,
+    st_shared_v4_u32,
+    st_shared_f32,
     shared_ptr_to_u32,
     st_shared_u8,
     st_global_u64,
+    st_global_bf16x2,
 )
 from b12x.gemm.dense import (
     DenseGemmKernel,
     sm120_make_smem_layout_sfa,
     sm120_make_smem_layout_sfb,
 )
-from b12x.cute.fp4 import scatter_add_bf16x2
+from b12x.cute.fp4 import scatter_add_bf16x2, scatter_add_v4_bf16x2
 
 
 _SF_VEC_SIZE = 16
-_TASK_SLICE_CHUNK = 2
+_TASK_SLICE_CHUNK = 1
+
+
+def _env_int(name: str, default: int, *, min_value: int, max_value: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(min_value, min(max_value, value))
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"", "0", "false", "no", "off"}
 
 
 class DynamicLaunchParams:
@@ -257,13 +283,17 @@ class MoEDynamicKernelBackend:
         self.input_scales_are_reciprocal = input_scales_are_reciprocal
         self.fast_math = fast_math
         self.activation = activation
-        self.is_gated = activation == "silu"
+        is_gated = activation == "silu"
+        self.is_gated = is_gated
         tile_k = sf_vec_size * 8
         self.tile_shape_mnk = (mma_tiler_mn[0], mma_tiler_mn[1], tile_k)
         self.cluster_shape_mnk = (1, 1, 1)
         self.cluster_shape_mn = (1, 1)
         self.epi_tile = (mma_tiler_mn[0], mma_tiler_mn[1])
-        self.occupancy = 1
+        # Campaign tuning knobs for the dynamic MoE low-register/low-smem path.
+        # Defaults preserve the current production kernel. Any non-default value
+        # must pass the paired harness before it can be promoted.
+        self.occupancy = _env_int("B12X_DYNAMIC_MOE_OCCUPANCY", 1, min_value=1, max_value=4)
         self.num_mma_warps = 4
         self.tma_load_warp_id = self.num_mma_warps
         self.num_threads_per_warp = 32
@@ -277,8 +307,33 @@ class MoEDynamicKernelBackend:
         self.pass_sync_barrier = pipeline.NamedBarrier(
             barrier_id=2, num_threads=self.threads_per_cta,
         )
-        self.load_register_requirement = 32
-        self.mma_register_requirement = 232
+        self.load_register_requirement = _env_int(
+            "B12X_DYNAMIC_MOE_LOAD_REGS", 32, min_value=24, max_value=96
+        )
+        self.mma_register_requirement = _env_int(
+            "B12X_DYNAMIC_MOE_MMA_REGS", 232, min_value=128, max_value=232
+        )
+        # Candidate-only route/pack optimization. For Qwen3.5 top-k=10, one
+        # producer CTA handles five routes from the same token at a time. This
+        # switch caches that BF16 row in existing epilogue shared storage so
+        # each warp can quantize with its own expert scale without rereading
+        # the same hidden row from global memory.
+        self.route_row_cache = _env_bool("B12X_DYNAMIC_MOE_ROUTE_ROW_CACHE", False)
+        self.vec_scatter = _env_bool("B12X_DYNAMIC_MOE_VEC_SCATTER", False)
+        self.external_output_clear = _env_bool("B12X_DYNAMIC_MOE_EXTERNAL_OUTPUT_CLEAR", False)
+        self.first_writer_scatter = _env_bool("B12X_DYNAMIC_MOE_FIRST_WRITER_SCATTER", False)
+        self.scatter_meta_cache = _env_bool("B12X_DYNAMIC_MOE_SCATTER_META_CACHE", False)
+        self.disable_early_publish = _env_bool("B12X_DYNAMIC_MOE_DISABLE_EARLY_PUBLISH", False)
+        self.task_slice_chunk = _env_int(
+            "B12X_DYNAMIC_MOE_TASK_SLICE_CHUNK",
+            _TASK_SLICE_CHUNK,
+            min_value=1,
+            max_value=8,
+        )
+        # The FC1 dual-pipeline mutation was tested and discarded: it failed
+        # the numerical gate and was much slower. Keep the guarded branch
+        # disabled so old JIT cache entries cannot be selected by env.
+        self.fc1_dual_path = False
 
     def _thrfrg_SFA(self, sfa_tensor, tiled_mma):
         return self._dense_cls._thrfrg_SFA(self, sfa_tensor, tiled_mma)
@@ -325,6 +380,12 @@ class MoEDynamicKernelBackend:
         # 32%3!=0 causes pipeline phase mismatch. Round down to nearest divisor.
         while self.ab_stage > 1 and 32 % self.ab_stage != 0:
             self.ab_stage -= 1
+        self.ab_stage = _env_int(
+            "B12X_DYNAMIC_MOE_AB_STAGE",
+            self.ab_stage,
+            min_value=1,
+            max_value=self.ab_stage,
+        )
         self.epi_stage = 1
         (
             self.a_smem_layout_staged,
@@ -430,6 +491,7 @@ class MoEDynamicKernelBackend:
         task_slice_count: cute.Tensor,  # [max_tasks] int32
         task_valid_rows: cute.Tensor,   # [max_tasks] int32
         tile_write_count: cute.Tensor,  # [E * max_m_tiles] int32
+        scatter_flags: cute.Tensor,     # [num_tokens * output_tiles * 2] int32
         b_w13: cute.Tensor,            # [w1_n, K, E] — gated packs [up, gate], relu2 is single FC1
         sfb_w13_ptr: cute.Pointer,     # scale factors for FC1 weights
         b_down: cute.Tensor,           # [K, I_tp, E]
@@ -444,6 +506,8 @@ class MoEDynamicKernelBackend:
         scatter_output: cute.Tensor,   # [num_tokens, K]
         token_map: cute.Tensor,
         token_weights: cute.Tensor,
+        preseed_row_counts: cutlass.Int32,
+        preseed_tile_base: cutlass.Int32,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
     ):
@@ -512,7 +576,7 @@ class MoEDynamicKernelBackend:
             pair_head, producers_done_count, all_work_published,
             task_head, task_tail, task_ready,
             task_expert, task_m_tile, task_slice_begin, task_slice_count,
-            task_valid_rows, tile_write_count,
+            task_valid_rows, tile_write_count, scatter_flags,
             tma_a, gA, tma_sfa, gSFA,
             tma_b_w13, gB_w13, tma_sfb_w13, gSFB_w13,
             tma_b_down, gB_down, tma_sfb_down, gSFB_down,
@@ -523,6 +587,7 @@ class MoEDynamicKernelBackend:
             launch_params, expert_write_rows, expert_tile_base,
             input_global_scale, alpha, down_alpha, global_scale,
             scatter_output, token_map, token_weights,
+            preseed_row_counts, preseed_tile_base,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -552,6 +617,7 @@ class MoEDynamicKernelBackend:
         task_slice_count: cute.Tensor,
         task_valid_rows: cute.Tensor,
         tile_write_count: cute.Tensor,
+        scatter_flags: cute.Tensor,
         tma_a: cute.CopyAtom, mA: cute.Tensor,
         tma_sfa: cute.CopyAtom, mSFA: cute.Tensor,
         tma_b_w13: cute.CopyAtom, mB_w13: cute.Tensor,
@@ -573,6 +639,8 @@ class MoEDynamicKernelBackend:
         scatter_output: cute.Tensor,
         token_map: cute.Tensor,
         token_weights: cute.Tensor,
+        preseed_row_counts: cutlass.Int32,
+        preseed_tile_base: cutlass.Int32,
     ):
         """Kernel entry point."""
         from cutlass.cute.nvgpu.warp.mma import Field as WarpField
@@ -605,6 +673,12 @@ class MoEDynamicKernelBackend:
             + cute.size_in_bytes(self.sf_dtype, sfa_smem_one)
             + cute.size_in_bytes(self.sf_dtype, sfb_smem_one)
         )
+        if cutlass.const_expr(self.fc1_dual_path):
+            tma_copy_bytes = (
+                tma_copy_bytes
+                + cute.size_in_bytes(self.b_dtype, b_smem_one)
+                + cute.size_in_bytes(self.sf_dtype, sfb_smem_one)
+            )
         phase2_tma_copy_bytes = (
             cute.size_in_bytes(self.b_dtype, b_smem_one)
             + cute.size_in_bytes(self.sf_dtype, sfb_smem_one)
@@ -618,6 +692,8 @@ class MoEDynamicKernelBackend:
             pipeline_array: cute.struct.MemRange[cutlass.Int64, self.ab_stage * 2]
             up_pipeline_array: cute.struct.MemRange[cutlass.Int64, self.ab_stage * 2]
             phase2_pipeline_array: cute.struct.MemRange[cutlass.Int64, self.ab_stage * 2]
+            scatter_tok_cache: cute.struct.MemRange[cutlass.Int32, 128]
+            scatter_weight_cache: cute.struct.MemRange[cutlass.Float32, 128]
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_dtype, cute.cosize(a_smem_staged)],
                 self.buffer_align_bytes,
@@ -695,7 +771,10 @@ class MoEDynamicKernelBackend:
             epi_smem_staged.outer, swizzle=epi_smem_staged.inner,
         )
         sfa_base_addr = shared_ptr_to_u32(storage.sSFA.data_ptr())
+        row_cache_base_addr = shared_ptr_to_u32(storage.sC.data_ptr())
         ctrl_base_addr = shared_ptr_to_u32(storage.ctrl.data_ptr())
+        scatter_tok_base_addr = shared_ptr_to_u32(storage.scatter_tok_cache.data_ptr())
+        scatter_weight_base_addr = shared_ptr_to_u32(storage.scatter_weight_cache.data_ptr())
 
         num_tokens = Int32(a_input.shape[0])
         cols = Int32(a_input.shape[1])
@@ -706,29 +785,46 @@ class MoEDynamicKernelBackend:
         max_rows = Int32(token_map.shape[0])
         total_pairs = Int32(topk_ids.shape[0])
         num_topk = total_pairs // num_tokens
+        output_tile_count_early = (
+            cols + Int32(self.tile_shape_mnk[1]) - Int32(1)
+        ) // Int32(self.tile_shape_mnk[1])
+        scatter_flag_quadrants = Int32(2)
+        scatter_flag_total = num_tokens * output_tile_count_early * scatter_flag_quadrants
+        scatter_flag_capacity = Int32(scatter_flags.shape[0])
         flat_tid = Int32(bidz) * Int32(self.threads_per_cta) + Int32(tidx)
         flat_stride = Int32(gdim_z) * Int32(self.threads_per_cta)
         num_k_tiles = (cols + Int32(63)) // Int32(64)
         route_gate_tile_cnt = launch_params.gate_tile_cnt
-        task_slice_chunk = Int32(_TASK_SLICE_CHUNK)
+        task_slice_chunk = Int32(self.task_slice_chunk)
         full_tile_publish_enabled = total_pairs >= Int32(self.tile_shape_mnk[0])
+        if cutlass.const_expr(self.disable_early_publish):
+            full_tile_publish_enabled = Int32(0)
 
         # Phase 0: cooperative init — zero routing state, queue state, and output
         task_capacity = Int32(task_ready.shape[0])
         tile_write_slots = Int32(tile_write_count.shape[0])
         i = flat_tid
         while i < num_experts:
-            row_counts[i] = Int32(0)
+            if preseed_row_counts == Int32(0):
+                row_counts[i] = Int32(0)
             expert_write_rows[i] = Int32(0)
             i += flat_stride
-        if flat_tid < num_experts + Int32(1):
+        if preseed_tile_base == Int32(0) and flat_tid < num_experts + Int32(1):
             expert_tile_base[flat_tid] = Int32(0)
 
-        scatter_total = num_tokens * cols
-        j = flat_tid
-        while j < scatter_total:
-            scatter_output[j // cols, j % cols] = cutlass.BFloat16(0.0)
-            j += flat_stride
+        if cutlass.const_expr(self.first_writer_scatter):
+            flag_idx = flat_tid
+            while flag_idx < scatter_flag_total:
+                if flag_idx < scatter_flag_capacity:
+                    scatter_flags[flag_idx] = Int32(0)
+                flag_idx += flat_stride
+
+        if not cutlass.const_expr(self.external_output_clear or self.first_writer_scatter):
+            scatter_total = num_tokens * cols
+            j = flat_tid
+            while j < scatter_total:
+                scatter_output[j // cols, j % cols] = cutlass.BFloat16(0.0)
+                j += flat_stride
 
         k = flat_tid
         while k < task_capacity:
@@ -758,32 +854,35 @@ class MoEDynamicKernelBackend:
             barrier_count, barrier_epoch, Int32(gdim_z), is_cta_leader,
         )
 
-        # Phase 1: histogram routed rows per expert.
-        hist_idx = flat_tid
-        while hist_idx < total_pairs:
-            expert_id = topk_ids[hist_idx].to(Int32)
-            atomic_add_global_i32(get_ptr_as_int64(row_counts, expert_id), Int32(1))
-            hist_idx += flat_stride
+        # Phase 1: histogram routed rows per expert unless the eager planner
+        # has already copied exact counts into row_counts for this launch.
+        if preseed_row_counts == Int32(0):
+            hist_idx = flat_tid
+            while hist_idx < total_pairs:
+                expert_id = topk_ids[hist_idx].to(Int32)
+                atomic_add_global_i32(get_ptr_as_int64(row_counts, expert_id), Int32(1))
+                hist_idx += flat_stride
 
-        self._resident_grid_barrier(
-            barrier_count, barrier_epoch, Int32(gdim_z), is_cta_leader,
-        )
+            self._resident_grid_barrier(
+                barrier_count, barrier_epoch, Int32(gdim_z), is_cta_leader,
+            )
 
-        if flat_tid == Int32(0):
-            tile_acc = Int32(0)
-            expert_idx = Int32(0)
-            while expert_idx < num_experts:
-                expert_tile_base[expert_idx] = tile_acc
-                rows = row_counts[expert_idx]
-                tile_acc += (
-                    rows + Int32(self.tile_shape_mnk[0]) - Int32(1)
-                ) // Int32(self.tile_shape_mnk[0])
-                expert_idx += Int32(1)
-            expert_tile_base[num_experts] = tile_acc
+        if preseed_tile_base == Int32(0):
+            if flat_tid == Int32(0):
+                tile_acc = Int32(0)
+                expert_idx = Int32(0)
+                while expert_idx < num_experts:
+                    expert_tile_base[expert_idx] = tile_acc
+                    rows = row_counts[expert_idx]
+                    tile_acc += (
+                        rows + Int32(self.tile_shape_mnk[0]) - Int32(1)
+                    ) // Int32(self.tile_shape_mnk[0])
+                    expert_idx += Int32(1)
+                expert_tile_base[num_experts] = tile_acc
 
-        self._resident_grid_barrier(
-            barrier_count, barrier_epoch, Int32(gdim_z), is_cta_leader,
-        )
+            self._resident_grid_barrier(
+                barrier_count, barrier_epoch, Int32(gdim_z), is_cta_leader,
+            )
 
         # Phase 2: warp-private route/pack producers into compact physical tiles.
         lane_id = Int32(tidx) & Int32(31)
@@ -803,6 +902,33 @@ class MoEDynamicKernelBackend:
                 produce_active = Int32(0)
             else:
                 pair_idx = batch_base + warp_idx
+                cache_this_batch = Int32(0)
+                cache_token_idx = batch_base // num_topk
+                if self.route_row_cache:
+                    # The Qwen3.5 hot path has top-k=10 and five producer
+                    # warps, so pair batches [0..4] and [5..9] each cover one
+                    # token. Cache that one BF16 row once per CTA batch, then
+                    # apply each routed expert's own quant scale in its warp.
+                    batch_slot = batch_base - cache_token_idx * num_topk
+                    if num_topk == num_cta_warps * Int32(2):
+                        if batch_slot == Int32(0) or batch_slot == num_cta_warps:
+                            cache_this_batch = Int32(1)
+
+                    if cache_this_batch > Int32(0):
+                        row_vec = Int32(tidx)
+                        while row_vec < cols // Int32(8):
+                            src_addr = get_ptr_as_int64(
+                                a_input,
+                                cache_token_idx * cols + row_vec * Int32(8),
+                            )
+                            v0, v1, v2, v3 = ld_global_nc_v4_u32(src_addr)
+                            st_shared_v4_u32(
+                                row_cache_base_addr + row_vec * Int32(16),
+                                v0, v1, v2, v3,
+                            )
+                            row_vec += Int32(self.threads_per_cta)
+                        cute.arch.sync_threads()
+
                 if pair_idx < total_pairs:
                     expert_id = topk_ids[pair_idx].to(Int32)
                     token_idx = pair_idx // num_topk
@@ -836,10 +962,64 @@ class MoEDynamicKernelBackend:
                         block_start = sf_idx * Int32(16)
                         values = cute.make_rmem_tensor((16,), cutlass.Float32)
                         block_max = cutlass.Float32(0.0)
-                        for elem_idx in cutlass.range_constexpr(16):
-                            value = cutlass.Float32(a_input[token_idx, block_start + Int32(elem_idx)])
-                            values[elem_idx] = value
-                            block_max = fmax_f32(block_max, fabs_f32(value))
+                        if self.route_row_cache:
+                            if cache_this_batch > Int32(0):
+                                u0, u1, u2, u3 = ld_shared_v4_u32(
+                                    row_cache_base_addr + block_start * Int32(2)
+                                )
+                                u4, u5, u6, u7 = ld_shared_v4_u32(
+                                    row_cache_base_addr + block_start * Int32(2) + Int32(16)
+                                )
+                                f0, f1 = bfloat2_to_float2_scaled(u0, cutlass.Float32(1.0))
+                                values[0] = f0
+                                values[1] = f1
+                                block_max = fmax_f32(block_max, fabs_f32(f0))
+                                block_max = fmax_f32(block_max, fabs_f32(f1))
+                                f0, f1 = bfloat2_to_float2_scaled(u1, cutlass.Float32(1.0))
+                                values[2] = f0
+                                values[3] = f1
+                                block_max = fmax_f32(block_max, fabs_f32(f0))
+                                block_max = fmax_f32(block_max, fabs_f32(f1))
+                                f0, f1 = bfloat2_to_float2_scaled(u2, cutlass.Float32(1.0))
+                                values[4] = f0
+                                values[5] = f1
+                                block_max = fmax_f32(block_max, fabs_f32(f0))
+                                block_max = fmax_f32(block_max, fabs_f32(f1))
+                                f0, f1 = bfloat2_to_float2_scaled(u3, cutlass.Float32(1.0))
+                                values[6] = f0
+                                values[7] = f1
+                                block_max = fmax_f32(block_max, fabs_f32(f0))
+                                block_max = fmax_f32(block_max, fabs_f32(f1))
+                                f0, f1 = bfloat2_to_float2_scaled(u4, cutlass.Float32(1.0))
+                                values[8] = f0
+                                values[9] = f1
+                                block_max = fmax_f32(block_max, fabs_f32(f0))
+                                block_max = fmax_f32(block_max, fabs_f32(f1))
+                                f0, f1 = bfloat2_to_float2_scaled(u5, cutlass.Float32(1.0))
+                                values[10] = f0
+                                values[11] = f1
+                                block_max = fmax_f32(block_max, fabs_f32(f0))
+                                block_max = fmax_f32(block_max, fabs_f32(f1))
+                                f0, f1 = bfloat2_to_float2_scaled(u6, cutlass.Float32(1.0))
+                                values[12] = f0
+                                values[13] = f1
+                                block_max = fmax_f32(block_max, fabs_f32(f0))
+                                block_max = fmax_f32(block_max, fabs_f32(f1))
+                                f0, f1 = bfloat2_to_float2_scaled(u7, cutlass.Float32(1.0))
+                                values[14] = f0
+                                values[15] = f1
+                                block_max = fmax_f32(block_max, fabs_f32(f0))
+                                block_max = fmax_f32(block_max, fabs_f32(f1))
+                            else:
+                                for elem_idx in cutlass.range_constexpr(16):
+                                    value = cutlass.Float32(a_input[token_idx, block_start + Int32(elem_idx)])
+                                    values[elem_idx] = value
+                                    block_max = fmax_f32(block_max, fabs_f32(value))
+                        else:
+                            for elem_idx in cutlass.range_constexpr(16):
+                                value = cutlass.Float32(a_input[token_idx, block_start + Int32(elem_idx)])
+                                values[elem_idx] = value
+                                block_max = fmax_f32(block_max, fabs_f32(value))
                         packed64 = Uint64(0)
                         scale_byte = Uint8(0)
                         if self.is_gated and self.fast_math:
@@ -889,6 +1069,10 @@ class MoEDynamicKernelBackend:
                                     expert_id, phys_tile, Int32(self.tile_shape_mnk[0]),
                                 )
 
+                if self.route_row_cache:
+                    if cache_this_batch > Int32(0):
+                        cute.arch.sync_threads()
+
         cute.arch.sync_threads()
         # Conservative publish fence before the last-producer CTA flushes any
         # partial tiles. All producer threads in the CTA must have ordered
@@ -907,14 +1091,22 @@ class MoEDynamicKernelBackend:
                 expert_flush = Int32(bidz)
                 while expert_flush < num_experts:
                     rows = row_counts[expert_flush]
-                    if rows > Int32(0):
+                    tile_idx = Int32(0)
+                    while tile_idx * Int32(self.tile_shape_mnk[0]) < rows:
+                        rows_left = rows - tile_idx * Int32(self.tile_shape_mnk[0])
+                        valid_rows = rows_left
+                        if valid_rows > Int32(self.tile_shape_mnk[0]):
+                            valid_rows = Int32(self.tile_shape_mnk[0])
                         self._publish_ready_tasks(
                             task_tail, task_ready,
                             task_expert, task_m_tile,
                             task_slice_begin, task_slice_count, task_valid_rows,
                             route_gate_tile_cnt, task_slice_chunk,
-                            expert_flush, expert_tile_base[expert_flush], rows,
+                            expert_flush,
+                            expert_tile_base[expert_flush] + tile_idx,
+                            valid_rows,
                         )
+                        tile_idx += Int32(1)
                     expert_flush += Int32(gdim_z)
 
             self._resident_grid_barrier(
@@ -1149,6 +1341,19 @@ class MoEDynamicKernelBackend:
                 alpha_value = alpha[task_expert_idx].to(cutlass.Float32)
                 valid_rows = task_valid_rows_val
                 tile_m_base = task_m_tile_idx * Int32(self.tile_shape_mnk[0])
+                if cutlass.const_expr(self.scatter_meta_cache):
+                    cache_row = Int32(tidx)
+                    while cache_row < Int32(self.tile_shape_mnk[0]):
+                        tok = Int32(0)
+                        wv = cutlass.Float32(0.0)
+                        if cache_row < valid_rows:
+                            global_row = tile_m_base + cache_row
+                            tok = token_map[global_row].to(Int32)
+                            wv = token_weights[global_row].to(cutlass.Float32)
+                        _st_shared_i32(scatter_tok_base_addr + cache_row * Int32(4), tok)
+                        st_shared_f32(scatter_weight_base_addr + cache_row * Int32(4), wv)
+                        cache_row += Int32(self.num_mma_warps * self.num_threads_per_warp)
+                    self.epilog_sync_barrier.arrive_and_wait()
 
                 _is_m_major = self.c_layout.is_m_major_c()
                 copy_atom_r2s = cute.make_copy_atom(
@@ -1191,109 +1396,42 @@ class MoEDynamicKernelBackend:
                     # PHASE A: FC1 for this slice (gate/only pass, plus up for silu)
                     # ============================================================
 
-                    # Gate GEMM (inlined to avoid @cute.jit pass-by-value for acc)
                     fz_crSFA = cute.filter_zeros(crSFA)
                     fz_crSFB = cute.filter_zeros(crSFB)
-                    gate_acc.fill(0.0)
-                    cons_state.reset_count()
-                    peek = ml_pipeline.consumer_try_wait(cons_state)
-                    ml_pipeline.consumer_wait(cons_state, peek)
-                    csA_p = csA[None, None, None, cons_state.index]
-                    csB_p = csB[None, None, None, cons_state.index]
-                    csSFA_p = csSFA[None, None, None, cons_state.index]
-                    csSFB_p = csSFB[None, None, None, cons_state.index]
-                    cute.copy(smem_copy_A, csA_p[None, None, 0], crA[None, None, 0])
-                    cute.copy(smem_copy_B, csB_p[None, None, 0], crB[None, None, 0])
-                    fz_csSFA_p = cute.filter_zeros(csSFA_p)
-                    fz_csSFB_p = cute.filter_zeros(csSFB_p)
-                    cute.copy(smem_copy_SFA, fz_csSFA_p[None, None, 0], fz_crSFA[None, None, 0])
-                    cute.copy(smem_copy_SFB, fz_csSFB_p[None, None, 0], fz_crSFB[None, None, 0])
-                    for _k_tile in range(0, fc1_k_tile_cnt - 1, 1, unroll=4):
-                        for k_block_idx in cutlass.range_constexpr(num_k_blocks):
-                            k_next = 0 if k_block_idx + 1 == num_k_blocks else k_block_idx + 1
-                            if k_block_idx == num_k_blocks - 1:
-                                ml_pipeline.consumer_release(cons_state)
-                                cons_state.advance()
-                                peek = ml_pipeline.consumer_try_wait(cons_state)
-                                csA_p = csA[None, None, None, cons_state.index]
-                                csB_p = csB[None, None, None, cons_state.index]
-                                csSFA_p = csSFA[None, None, None, cons_state.index]
-                                csSFB_p = csSFB[None, None, None, cons_state.index]
-                                fz_csSFA_p = cute.filter_zeros(csSFA_p)
-                                fz_csSFB_p = cute.filter_zeros(csSFB_p)
-                                ml_pipeline.consumer_wait(cons_state, peek)
-                            for _mt in cutlass.range_constexpr(fc1_m_tiles):
-                                for _nt in cutlass.range_constexpr(fc1_n_tiles):
-                                    mma_atom.set(WarpField.SFA, tCrSFA[None, _mt, k_block_idx].iterator)
-                                    mma_atom.set(WarpField.SFB, tCrSFB[None, _nt, k_block_idx].iterator)
-                                    cute.gemm(
-                                        mma_atom,
-                                        gate_acc[None, _mt, _nt],
-                                        tCrA[None, _mt, k_block_idx],
-                                        tCrB[None, _nt, k_block_idx],
-                                        gate_acc[None, _mt, _nt],
-                                    )
-                            cute.copy(smem_copy_A, csA_p[None, None, k_next], crA[None, None, k_next])
-                            cute.copy(smem_copy_B, csB_p[None, None, k_next], crB[None, None, k_next])
-                            fz_csSFA_cur = cute.filter_zeros(csSFA[None, None, None, cons_state.index])
-                            fz_csSFB_cur = cute.filter_zeros(csSFB[None, None, None, cons_state.index])
-                            cute.copy(smem_copy_SFA, fz_csSFA_cur[None, None, k_next], fz_crSFA[None, None, k_next])
-                            cute.copy(smem_copy_SFB, fz_csSFB_cur[None, None, k_next], fz_crSFB[None, None, k_next])
-                    for k_block_idx in cutlass.range_constexpr(num_k_blocks):
-                        k_next = 0 if k_block_idx + 1 == num_k_blocks else k_block_idx + 1
-                        if k_block_idx == num_k_blocks - 1:
-                            ml_pipeline.consumer_release(cons_state)
-                            cons_state.advance()
-                        if k_next > 0 and fc1_k_tile_cnt > Int32(0):
-                            cute.copy(smem_copy_A, csA_p[None, None, k_next], crA[None, None, k_next])
-                            cute.copy(smem_copy_B, csB_p[None, None, k_next], crB[None, None, k_next])
-                            cute.copy(smem_copy_SFA, fz_csSFA_p[None, None, k_next], fz_crSFA[None, None, k_next])
-                            cute.copy(smem_copy_SFB, fz_csSFB_p[None, None, k_next], fz_crSFB[None, None, k_next])
-                        for _mt in cutlass.range_constexpr(fc1_m_tiles):
-                            for _nt in cutlass.range_constexpr(fc1_n_tiles):
-                                mma_atom.set(WarpField.SFA, tCrSFA[None, _mt, k_block_idx].iterator)
-                                mma_atom.set(WarpField.SFB, tCrSFB[None, _nt, k_block_idx].iterator)
-                                cute.gemm(
-                                    mma_atom,
-                                    gate_acc[None, _mt, _nt],
-                                    tCrA[None, _mt, k_block_idx],
-                                    tCrB[None, _nt, k_block_idx],
-                                    gate_acc[None, _mt, _nt],
-                                )
-                    # Drain the FC1 gate/only pass before the DMA warp reuses
-                    # those staging buffers, either for the up pass or FC2 loads.
-                    self.pass_sync_barrier.arrive_and_wait()
-
-                    if self.is_gated:
-                        # Up GEMM (inlined, same pattern)
+                    if cutlass.const_expr(self.fc1_dual_path):
+                        gate_acc.fill(0.0)
                         up_acc.fill(0.0)
-                        up_cons_state.reset_count()
-                        peek = up_pipeline.consumer_try_wait(up_cons_state)
-                        up_pipeline.consumer_wait(up_cons_state, peek)
-                        csA_p = csA[None, None, None, up_cons_state.index]
-                        csB_p = csB_up[None, None, None, up_cons_state.index]
-                        csSFA_p = csSFA[None, None, None, up_cons_state.index]
-                        csSFB_p = csSFB_up[None, None, None, up_cons_state.index]
-                        cute.copy(smem_copy_A, csA_p[None, None, 0], crA[None, None, 0])
-                        cute.copy(smem_copy_B, csB_p[None, None, 0], crB[None, None, 0])
-                        fz_csSFA_p = cute.filter_zeros(csSFA_p)
-                        fz_csSFB_p = cute.filter_zeros(csSFB_p)
-                        cute.copy(smem_copy_SFA, fz_csSFA_p[None, None, 0], fz_crSFA[None, None, 0])
-                        cute.copy(smem_copy_SFB, fz_csSFB_p[None, None, 0], fz_crSFB[None, None, 0])
-                        for _k_tile in range(0, fc1_k_tile_cnt - 1, 1, unroll=4):
+                        cons_state.reset_count()
+                        for _k_tile in range(0, fc1_k_tile_cnt, 1, unroll=4):
+                            peek = ml_pipeline.consumer_try_wait(cons_state)
+                            ml_pipeline.consumer_wait(cons_state, peek)
+                            csA_p = csA[None, None, None, cons_state.index]
+                            csB_gate_p = csB[None, None, None, cons_state.index]
+                            csB_up_p = csB_up[None, None, None, cons_state.index]
+                            csSFA_p = csSFA[None, None, None, cons_state.index]
+                            csSFB_gate_p = csSFB[None, None, None, cons_state.index]
+                            csSFB_up_p = csSFB_up[None, None, None, cons_state.index]
+                            fz_csSFA_p = cute.filter_zeros(csSFA_p)
+                            fz_csSFB_gate_p = cute.filter_zeros(csSFB_gate_p)
+                            fz_csSFB_up_p = cute.filter_zeros(csSFB_up_p)
                             for k_block_idx in cutlass.range_constexpr(num_k_blocks):
-                                k_next = 0 if k_block_idx + 1 == num_k_blocks else k_block_idx + 1
-                                if k_block_idx == num_k_blocks - 1:
-                                    up_pipeline.consumer_release(up_cons_state)
-                                    up_cons_state.advance()
-                                    peek = up_pipeline.consumer_try_wait(up_cons_state)
-                                    csA_p = csA[None, None, None, up_cons_state.index]
-                                    csB_p = csB_up[None, None, None, up_cons_state.index]
-                                    csSFA_p = csSFA[None, None, None, up_cons_state.index]
-                                    csSFB_p = csSFB_up[None, None, None, up_cons_state.index]
-                                    fz_csSFA_p = cute.filter_zeros(csSFA_p)
-                                    fz_csSFB_p = cute.filter_zeros(csSFB_p)
-                                    up_pipeline.consumer_wait(up_cons_state, peek)
+                                cute.copy(smem_copy_A, csA_p[None, None, k_block_idx], crA[None, None, k_block_idx])
+                                cute.copy(smem_copy_SFA, fz_csSFA_p[None, None, k_block_idx], fz_crSFA[None, None, k_block_idx])
+                                cute.copy(smem_copy_B, csB_gate_p[None, None, k_block_idx], crB[None, None, k_block_idx])
+                                cute.copy(smem_copy_SFB, fz_csSFB_gate_p[None, None, k_block_idx], fz_crSFB[None, None, k_block_idx])
+                                for _mt in cutlass.range_constexpr(fc1_m_tiles):
+                                    for _nt in cutlass.range_constexpr(fc1_n_tiles):
+                                        mma_atom.set(WarpField.SFA, tCrSFA[None, _mt, k_block_idx].iterator)
+                                        mma_atom.set(WarpField.SFB, tCrSFB[None, _nt, k_block_idx].iterator)
+                                        cute.gemm(
+                                            mma_atom,
+                                            gate_acc[None, _mt, _nt],
+                                            tCrA[None, _mt, k_block_idx],
+                                            tCrB[None, _nt, k_block_idx],
+                                            gate_acc[None, _mt, _nt],
+                                        )
+                                cute.copy(smem_copy_B, csB_up_p[None, None, k_block_idx], crB[None, None, k_block_idx])
+                                cute.copy(smem_copy_SFB, fz_csSFB_up_p[None, None, k_block_idx], fz_crSFB[None, None, k_block_idx])
                                 for _mt in cutlass.range_constexpr(fc1_m_tiles):
                                     for _nt in cutlass.range_constexpr(fc1_n_tiles):
                                         mma_atom.set(WarpField.SFA, tCrSFA[None, _mt, k_block_idx].iterator)
@@ -1305,15 +1443,63 @@ class MoEDynamicKernelBackend:
                                             tCrB[None, _nt, k_block_idx],
                                             up_acc[None, _mt, _nt],
                                         )
+                            ml_pipeline.consumer_release(cons_state)
+                            cons_state.advance()
+                        # Drain the unified FC1 pass before the DMA warp reuses
+                        # gate staging buffers for FC2 B_down.
+                        self.pass_sync_barrier.arrive_and_wait()
+                    else:
+                        # Gate GEMM (inlined to avoid @cute.jit pass-by-value for acc)
+                        gate_acc.fill(0.0)
+                        cons_state.reset_count()
+                        peek = ml_pipeline.consumer_try_wait(cons_state)
+                        ml_pipeline.consumer_wait(cons_state, peek)
+                        csA_p = csA[None, None, None, cons_state.index]
+                        csB_p = csB[None, None, None, cons_state.index]
+                        csSFA_p = csSFA[None, None, None, cons_state.index]
+                        csSFB_p = csSFB[None, None, None, cons_state.index]
+                        cute.copy(smem_copy_A, csA_p[None, None, 0], crA[None, None, 0])
+                        cute.copy(smem_copy_B, csB_p[None, None, 0], crB[None, None, 0])
+                        fz_csSFA_p = cute.filter_zeros(csSFA_p)
+                        fz_csSFB_p = cute.filter_zeros(csSFB_p)
+                        cute.copy(smem_copy_SFA, fz_csSFA_p[None, None, 0], fz_crSFA[None, None, 0])
+                        cute.copy(smem_copy_SFB, fz_csSFB_p[None, None, 0], fz_crSFB[None, None, 0])
+                        for _k_tile in range(0, fc1_k_tile_cnt - 1, 1, unroll=4):
+                            for k_block_idx in cutlass.range_constexpr(num_k_blocks):
+                                k_next = 0 if k_block_idx + 1 == num_k_blocks else k_block_idx + 1
+                                if k_block_idx == num_k_blocks - 1:
+                                    ml_pipeline.consumer_release(cons_state)
+                                    cons_state.advance()
+                                    peek = ml_pipeline.consumer_try_wait(cons_state)
+                                    csA_p = csA[None, None, None, cons_state.index]
+                                    csB_p = csB[None, None, None, cons_state.index]
+                                    csSFA_p = csSFA[None, None, None, cons_state.index]
+                                    csSFB_p = csSFB[None, None, None, cons_state.index]
+                                    fz_csSFA_p = cute.filter_zeros(csSFA_p)
+                                    fz_csSFB_p = cute.filter_zeros(csSFB_p)
+                                    ml_pipeline.consumer_wait(cons_state, peek)
+                                for _mt in cutlass.range_constexpr(fc1_m_tiles):
+                                    for _nt in cutlass.range_constexpr(fc1_n_tiles):
+                                        mma_atom.set(WarpField.SFA, tCrSFA[None, _mt, k_block_idx].iterator)
+                                        mma_atom.set(WarpField.SFB, tCrSFB[None, _nt, k_block_idx].iterator)
+                                        cute.gemm(
+                                            mma_atom,
+                                            gate_acc[None, _mt, _nt],
+                                            tCrA[None, _mt, k_block_idx],
+                                            tCrB[None, _nt, k_block_idx],
+                                            gate_acc[None, _mt, _nt],
+                                        )
                                 cute.copy(smem_copy_A, csA_p[None, None, k_next], crA[None, None, k_next])
                                 cute.copy(smem_copy_B, csB_p[None, None, k_next], crB[None, None, k_next])
-                                cute.copy(smem_copy_SFA, fz_csSFA_p[None, None, k_next], fz_crSFA[None, None, k_next])
-                                cute.copy(smem_copy_SFB, fz_csSFB_p[None, None, k_next], fz_crSFB[None, None, k_next])
+                                fz_csSFA_cur = cute.filter_zeros(csSFA[None, None, None, cons_state.index])
+                                fz_csSFB_cur = cute.filter_zeros(csSFB[None, None, None, cons_state.index])
+                                cute.copy(smem_copy_SFA, fz_csSFA_cur[None, None, k_next], fz_crSFA[None, None, k_next])
+                                cute.copy(smem_copy_SFB, fz_csSFB_cur[None, None, k_next], fz_crSFB[None, None, k_next])
                         for k_block_idx in cutlass.range_constexpr(num_k_blocks):
                             k_next = 0 if k_block_idx + 1 == num_k_blocks else k_block_idx + 1
                             if k_block_idx == num_k_blocks - 1:
-                                up_pipeline.consumer_release(up_cons_state)
-                                up_cons_state.advance()
+                                ml_pipeline.consumer_release(cons_state)
+                                cons_state.advance()
                             if k_next > 0 and fc1_k_tile_cnt > Int32(0):
                                 cute.copy(smem_copy_A, csA_p[None, None, k_next], crA[None, None, k_next])
                                 cute.copy(smem_copy_B, csB_p[None, None, k_next], crB[None, None, k_next])
@@ -1325,11 +1511,81 @@ class MoEDynamicKernelBackend:
                                     mma_atom.set(WarpField.SFB, tCrSFB[None, _nt, k_block_idx].iterator)
                                     cute.gemm(
                                         mma_atom,
-                                        up_acc[None, _mt, _nt],
+                                        gate_acc[None, _mt, _nt],
                                         tCrA[None, _mt, k_block_idx],
                                         tCrB[None, _nt, k_block_idx],
-                                        up_acc[None, _mt, _nt],
+                                        gate_acc[None, _mt, _nt],
                                     )
+                        # Drain the FC1 gate/only pass before the DMA warp reuses
+                        # those staging buffers, either for the up pass or FC2 loads.
+                        self.pass_sync_barrier.arrive_and_wait()
+
+                        if self.is_gated:
+                            # Up GEMM (inlined, same pattern)
+                            up_acc.fill(0.0)
+                            up_cons_state.reset_count()
+                            peek = up_pipeline.consumer_try_wait(up_cons_state)
+                            up_pipeline.consumer_wait(up_cons_state, peek)
+                            csA_p = csA[None, None, None, up_cons_state.index]
+                            csB_p = csB_up[None, None, None, up_cons_state.index]
+                            csSFA_p = csSFA[None, None, None, up_cons_state.index]
+                            csSFB_p = csSFB_up[None, None, None, up_cons_state.index]
+                            cute.copy(smem_copy_A, csA_p[None, None, 0], crA[None, None, 0])
+                            cute.copy(smem_copy_B, csB_p[None, None, 0], crB[None, None, 0])
+                            fz_csSFA_p = cute.filter_zeros(csSFA_p)
+                            fz_csSFB_p = cute.filter_zeros(csSFB_p)
+                            cute.copy(smem_copy_SFA, fz_csSFA_p[None, None, 0], fz_crSFA[None, None, 0])
+                            cute.copy(smem_copy_SFB, fz_csSFB_p[None, None, 0], fz_crSFB[None, None, 0])
+                            for _k_tile in range(0, fc1_k_tile_cnt - 1, 1, unroll=4):
+                                for k_block_idx in cutlass.range_constexpr(num_k_blocks):
+                                    k_next = 0 if k_block_idx + 1 == num_k_blocks else k_block_idx + 1
+                                    if k_block_idx == num_k_blocks - 1:
+                                        up_pipeline.consumer_release(up_cons_state)
+                                        up_cons_state.advance()
+                                        peek = up_pipeline.consumer_try_wait(up_cons_state)
+                                        csA_p = csA[None, None, None, up_cons_state.index]
+                                        csB_p = csB_up[None, None, None, up_cons_state.index]
+                                        csSFA_p = csSFA[None, None, None, up_cons_state.index]
+                                        csSFB_p = csSFB_up[None, None, None, up_cons_state.index]
+                                        fz_csSFA_p = cute.filter_zeros(csSFA_p)
+                                        fz_csSFB_p = cute.filter_zeros(csSFB_p)
+                                        up_pipeline.consumer_wait(up_cons_state, peek)
+                                    for _mt in cutlass.range_constexpr(fc1_m_tiles):
+                                        for _nt in cutlass.range_constexpr(fc1_n_tiles):
+                                            mma_atom.set(WarpField.SFA, tCrSFA[None, _mt, k_block_idx].iterator)
+                                            mma_atom.set(WarpField.SFB, tCrSFB[None, _nt, k_block_idx].iterator)
+                                            cute.gemm(
+                                                mma_atom,
+                                                up_acc[None, _mt, _nt],
+                                                tCrA[None, _mt, k_block_idx],
+                                                tCrB[None, _nt, k_block_idx],
+                                                up_acc[None, _mt, _nt],
+                                            )
+                                    cute.copy(smem_copy_A, csA_p[None, None, k_next], crA[None, None, k_next])
+                                    cute.copy(smem_copy_B, csB_p[None, None, k_next], crB[None, None, k_next])
+                                    cute.copy(smem_copy_SFA, fz_csSFA_p[None, None, k_next], fz_crSFA[None, None, k_next])
+                                    cute.copy(smem_copy_SFB, fz_csSFB_p[None, None, k_next], fz_crSFB[None, None, k_next])
+                            for k_block_idx in cutlass.range_constexpr(num_k_blocks):
+                                k_next = 0 if k_block_idx + 1 == num_k_blocks else k_block_idx + 1
+                                if k_block_idx == num_k_blocks - 1:
+                                    up_pipeline.consumer_release(up_cons_state)
+                                    up_cons_state.advance()
+                                if k_next > 0 and fc1_k_tile_cnt > Int32(0):
+                                    cute.copy(smem_copy_A, csA_p[None, None, k_next], crA[None, None, k_next])
+                                    cute.copy(smem_copy_B, csB_p[None, None, k_next], crB[None, None, k_next])
+                                    cute.copy(smem_copy_SFA, fz_csSFA_p[None, None, k_next], fz_crSFA[None, None, k_next])
+                                    cute.copy(smem_copy_SFB, fz_csSFB_p[None, None, k_next], fz_crSFB[None, None, k_next])
+                                for _mt in cutlass.range_constexpr(fc1_m_tiles):
+                                    for _nt in cutlass.range_constexpr(fc1_n_tiles):
+                                        mma_atom.set(WarpField.SFA, tCrSFA[None, _mt, k_block_idx].iterator)
+                                        mma_atom.set(WarpField.SFB, tCrSFB[None, _nt, k_block_idx].iterator)
+                                        cute.gemm(
+                                            mma_atom,
+                                            up_acc[None, _mt, _nt],
+                                            tCrA[None, _mt, k_block_idx],
+                                            tCrB[None, _nt, k_block_idx],
+                                            up_acc[None, _mt, _nt],
+                                        )
                     # Activation + quant into sA
                     sA_u8 = cute.recast_tensor(sA[None, None, 0], cutlass.Uint8)
                     packed_cols = Int32(self.tile_shape_mnk[2] // 2)
@@ -1471,6 +1727,7 @@ class MoEDynamicKernelBackend:
                         cute.copy(smem_copy_SFA, fz_csSFA_p2[None, None, k_pre], fz_crSFA_p2[None, None, k_pre])
 
                     phase2_cons_state.reset_count()
+                    k_next = Int32(0)
                     for output_tile_idx in range(0, output_tile_cnt, 1, unroll=4):
                         phase2_peek = phase2_pipeline.consumer_try_wait(phase2_cons_state)
                         phase2_pipeline.consumer_wait(phase2_cons_state, phase2_peek)
@@ -1537,32 +1794,108 @@ class MoEDynamicKernelBackend:
                             if warp_epi_rows < Int32(0):
                                 warp_epi_rows = Int32(0)
 
-                            pair_idx = lane_id
-                            while pair_idx < warp_epi_rows * Int32(32):
-                                local_row = pair_idx >> Int32(5)  # / 32
-                                local_pair_col = pair_idx & Int32(31)  # % 32
-                                global_row = tile_m_base + rows_offset + warp_m_base + local_row
-                                global_col = tile_n_base_cur + warp_n_base + local_pair_col * Int32(2)
-                                # Only lane 0 loads tok/wv from gmem; broadcast via shuffle.
-                                tok = Int32(0)
-                                wv = cutlass.Float32(0.0)
-                                if lane_id == Int32(0):
+                            if cutlass.const_expr(self.vec_scatter and not self.first_writer_scatter):
+                                vec_idx = lane_id
+                                while vec_idx < warp_epi_rows * Int32(8):
+                                    local_row = vec_idx >> Int32(3)  # / 8
+                                    local_vec_col = vec_idx & Int32(7)  # % 8
+                                    global_row = tile_m_base + rows_offset + warp_m_base + local_row
+                                    local_col = warp_n_base + local_vec_col * Int32(8)
+                                    global_col = tile_n_base_cur + local_col
                                     tok = token_map[global_row].to(Int32)
                                     wv = token_weights[global_row].to(cutlass.Float32)
-                                tok = cute.arch.shuffle_sync(tok, Int32(0))
-                                wv = cute.arch.shuffle_sync(wv, Int32(0))
-                                sc_v0 = cutlass.Float32(
-                                    sC[warp_m_base + local_row, warp_n_base + local_pair_col * Int32(2), epi_buffer]
-                                )
-                                sc_v1 = cutlass.Float32(
-                                    sC[warp_m_base + local_row, warp_n_base + local_pair_col * Int32(2) + Int32(1), epi_buffer]
-                                )
-                                scatter_add_bf16x2(
-                                    get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
-                                    wv * sc_v0,
-                                    wv * sc_v1,
-                                )
-                                pair_idx += Int32(self.num_threads_per_warp)
+                                    sc_v0 = cutlass.Float32(sC[warp_m_base + local_row, local_col, epi_buffer])
+                                    sc_v1 = cutlass.Float32(sC[warp_m_base + local_row, local_col + Int32(1), epi_buffer])
+                                    sc_v2 = cutlass.Float32(sC[warp_m_base + local_row, local_col + Int32(2), epi_buffer])
+                                    sc_v3 = cutlass.Float32(sC[warp_m_base + local_row, local_col + Int32(3), epi_buffer])
+                                    sc_v4 = cutlass.Float32(sC[warp_m_base + local_row, local_col + Int32(4), epi_buffer])
+                                    sc_v5 = cutlass.Float32(sC[warp_m_base + local_row, local_col + Int32(5), epi_buffer])
+                                    sc_v6 = cutlass.Float32(sC[warp_m_base + local_row, local_col + Int32(6), epi_buffer])
+                                    sc_v7 = cutlass.Float32(sC[warp_m_base + local_row, local_col + Int32(7), epi_buffer])
+                                    scatter_add_v4_bf16x2(
+                                        get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
+                                        wv * sc_v0,
+                                        wv * sc_v1,
+                                        wv * sc_v2,
+                                        wv * sc_v3,
+                                        wv * sc_v4,
+                                        wv * sc_v5,
+                                        wv * sc_v6,
+                                        wv * sc_v7,
+                                    )
+                                    vec_idx += Int32(self.num_threads_per_warp)
+                            else:
+                                pair_idx = lane_id
+                                while pair_idx < warp_epi_rows * Int32(32):
+                                    local_row = pair_idx >> Int32(5)  # / 32
+                                    local_pair_col = pair_idx & Int32(31)  # % 32
+                                    global_row = tile_m_base + rows_offset + warp_m_base + local_row
+                                    global_col = tile_n_base_cur + warp_n_base + local_pair_col * Int32(2)
+                                    # Only lane 0 loads tok/wv from gmem; broadcast via shuffle.
+                                    tok = Int32(0)
+                                    wv = cutlass.Float32(0.0)
+                                    first_writer_claimed = Int32(0)
+                                    flag_addr = Int64(0)
+                                    if lane_id == Int32(0):
+                                        if cutlass.const_expr(self.scatter_meta_cache):
+                                            cached_row = rows_offset + warp_m_base + local_row
+                                            tok = ld_shared_i32_relaxed(
+                                                scatter_tok_base_addr + cached_row * Int32(4)
+                                            )
+                                            wv = ld_shared_f32(
+                                                scatter_weight_base_addr + cached_row * Int32(4)
+                                            )
+                                        else:
+                                            tok = token_map[global_row].to(Int32)
+                                            wv = token_weights[global_row].to(cutlass.Float32)
+                                        if cutlass.const_expr(self.first_writer_scatter):
+                                            flag_idx = (
+                                                tok * output_tile_count_early * scatter_flag_quadrants
+                                                + output_tile_idx * scatter_flag_quadrants
+                                                + (warp_n_base >> Int32(6))
+                                            )
+                                            flag_addr = get_ptr_as_int64(scatter_flags, flag_idx)
+                                            old_flag = _atomic_cas_global_i32(
+                                                flag_addr, Int32(0), Int32(-1),
+                                            )
+                                            if old_flag == Int32(0):
+                                                first_writer_claimed = Int32(1)
+                                            else:
+                                                _spin_wait_global_eq_i32(flag_addr, Int32(-1))
+                                    tok = cute.arch.shuffle_sync(tok, Int32(0))
+                                    wv = cute.arch.shuffle_sync(wv, Int32(0))
+                                    first_writer_claimed = cute.arch.shuffle_sync(first_writer_claimed, Int32(0))
+                                    sc_v0 = cutlass.Float32(
+                                        sC[warp_m_base + local_row, warp_n_base + local_pair_col * Int32(2), epi_buffer]
+                                    )
+                                    sc_v1 = cutlass.Float32(
+                                        sC[warp_m_base + local_row, warp_n_base + local_pair_col * Int32(2) + Int32(1), epi_buffer]
+                                    )
+                                    if cutlass.const_expr(self.first_writer_scatter):
+                                        if first_writer_claimed > Int32(0):
+                                            st_global_bf16x2(
+                                                get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
+                                                wv * sc_v0,
+                                                wv * sc_v1,
+                                            )
+                                        else:
+                                            scatter_add_bf16x2(
+                                                get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
+                                                wv * sc_v0,
+                                                wv * sc_v1,
+                                            )
+                                        cute.arch.sync_warp()
+                                        if lane_id == Int32(0):
+                                            if first_writer_claimed > Int32(0):
+                                                _threadfence()
+                                                _st_global_release_i32(flag_addr, Int32(1))
+                                    else:
+                                        scatter_add_bf16x2(
+                                            get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
+                                            wv * sc_v0,
+                                            wv * sc_v1,
+                                        )
+                                    pair_idx += Int32(self.num_threads_per_warp)
 
                             # Post-scatter barrier: needed to ensure all warps
                             # finish scatter before next output tile's pipeline ops
@@ -1596,22 +1929,43 @@ class MoEDynamicKernelBackend:
                     tBgB_w13_gate_nk = tBgB_w13[(None, gate_slice_idx, None, task_expert_idx)]
                     tBgSFB_w13_gate_nk = tBgSFB_w13[(None, gate_slice_idx, None, task_expert_idx)]
 
-                    # ---- FC1 gate pass ----
-                    prod_state.reset_count()
-                    for k_tile in range(0, fc1_k_tile_cnt, 1, unroll=4):
-                        ml_pipeline.producer_acquire(prod_state)
-                        cute.copy(tma_a, tAgA_mk[(None, k_tile)], tAsA[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
-                        cute.copy(tma_b_w13, tBgB_w13_gate_nk[(None, k_tile)], tBsB_w13[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
-                        cute.copy(tma_sfa, tAgSFA_mk[(None, k_tile)], tAsSFA[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
-                        cute.copy(tma_sfb_w13, tBgSFB_w13_gate_nk[(None, k_tile)], tBsSFB_w13[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
-                        ml_pipeline.producer_commit(prod_state)
-                        prod_state.advance()
+                    if cutlass.const_expr(self.fc1_dual_path):
+                        # ---- Unified FC1 gate+up pass ----
+                        # One TMA pipeline stage carries A/SFA once plus both
+                        # gate and up B/SFB tiles. MMA warps consume gate, then
+                        # overwrite only the B-side register fragment for up.
+                        prod_state.reset_count()
+                        for k_tile in range(0, fc1_k_tile_cnt, 1, unroll=4):
+                            ml_pipeline.producer_acquire(prod_state)
+                            cute.copy(tma_a, tAgA_mk[(None, k_tile)], tAsA[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
+                            cute.copy(tma_b_w13, tBgB_w13_gate_nk[(None, k_tile)], tBsB_w13[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
+                            cute.copy(tma_b_w13, tBgB_w13_up_nk[(None, k_tile)], tBsB_w13_up[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
+                            cute.copy(tma_sfa, tAgSFA_mk[(None, k_tile)], tAsSFA[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
+                            cute.copy(tma_sfb_w13, tBgSFB_w13_gate_nk[(None, k_tile)], tBsSFB_w13[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
+                            cute.copy(tma_sfb_w13, tBgSFB_w13_up_nk[(None, k_tile)], tBsSFB_w13_up[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
+                            ml_pipeline.producer_commit(prod_state)
+                            prod_state.advance()
 
-                    # Wait for the MMA warps to finish the FC1 gate/only pass
-                    # before reusing the gate staging buffers.
-                    self.pass_sync_barrier.arrive_and_wait()
+                        # Wait for MMA warps to finish the unified FC1 pass
+                        # before reusing gate staging buffers for FC2 B_down.
+                        self.pass_sync_barrier.arrive_and_wait()
+                    else:
+                        # ---- FC1 gate pass ----
+                        prod_state.reset_count()
+                        for k_tile in range(0, fc1_k_tile_cnt, 1, unroll=4):
+                            ml_pipeline.producer_acquire(prod_state)
+                            cute.copy(tma_a, tAgA_mk[(None, k_tile)], tAsA[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
+                            cute.copy(tma_b_w13, tBgB_w13_gate_nk[(None, k_tile)], tBsB_w13[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
+                            cute.copy(tma_sfa, tAgSFA_mk[(None, k_tile)], tAsSFA[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
+                            cute.copy(tma_sfb_w13, tBgSFB_w13_gate_nk[(None, k_tile)], tBsSFB_w13[(None, prod_state.index)], tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state))
+                            ml_pipeline.producer_commit(prod_state)
+                            prod_state.advance()
 
-                    if self.is_gated:
+                        # Wait for the MMA warps to finish the FC1 gate/only pass
+                        # before reusing the gate staging buffers.
+                        self.pass_sync_barrier.arrive_and_wait()
+
+                    if cutlass.const_expr((not self.fc1_dual_path) and self.is_gated):
                         # ---- FC1 up pass ----
                         up_prod_state.reset_count()
                         for k_tile in range(0, fc1_k_tile_cnt, 1, unroll=4):
@@ -1647,7 +2001,7 @@ class MoEDynamicKernelBackend:
 
         if warp_idx == self.tma_load_warp_id:
             ml_pipeline.producer_tail(prod_state)
-            if self.is_gated:
+            if cutlass.const_expr((not self.fc1_dual_path) and self.is_gated):
                 up_pipeline.producer_tail(up_prod_state)
             phase2_pipeline.producer_tail(phase2_prod_state)
         return

@@ -1,0 +1,50 @@
+[
+  {
+    "avg_ms": 15.5286181640625,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 100,
+    "mode": "nccl-eager",
+    "numel": 134217728,
+    "payload_gbps": 17.286499878091767,
+    "qwen_tokens": null,
+    "size_bytes": 268435456,
+    "warmup": 25
+  },
+  {
+    "avg_ms": 13.060064697265625,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 100,
+    "mode": "b12x-rsag-inplace-registered",
+    "numel": 134217728,
+    "payload_gbps": 20.55391471806431,
+    "qwen_tokens": null,
+    "size_bytes": 268435456,
+    "warmup": 25
+  },
+  {
+    "avg_ms": 30.2456640625,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 100,
+    "mode": "nccl-eager",
+    "numel": 268435456,
+    "payload_gbps": 17.7503430207584,
+    "qwen_tokens": null,
+    "size_bytes": 536870912,
+    "warmup": 25
+  },
+  {
+    "avg_ms": 26.4637255859375,
+    "correct": true,
+    "dtype": "bf16",
+    "iters": 100,
+    "mode": "b12x-rsag-inplace-registered",
+    "numel": 268435456,
+    "payload_gbps": 20.28704954094924,
+    "qwen_tokens": null,
+    "size_bytes": 536870912,
+    "warmup": 25
+  }
+]

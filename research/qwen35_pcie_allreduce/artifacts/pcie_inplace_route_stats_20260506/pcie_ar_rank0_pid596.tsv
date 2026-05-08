@@ -1,0 +1,5 @@
+kind	reason_or_mode	dtype	bytes	shape	device	count
+check	ok	bfloat16	67108864	33554432	cuda:0	5
+check	ok	bfloat16	8388608	4194304	cuda:0	5
+call	rsag_registered_inplace	bfloat16	8388608	4194304		2
+call	rsag_registered_inplace	bfloat16	67108864	33554432		2

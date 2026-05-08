@@ -970,7 +970,7 @@ def scatter_add_bf16x2(addr: Int64, val0_f32, val1_f32, *, loc=None, ip=None):
 def scatter_add_v4_bf16x2(addr: Int64, v0, v1, v2, v3, v4, v5, v6, v7, *, loc=None, ip=None):
     """Vectorized BF16x2 atomic reduction: 8 bf16 values (16 bytes) in one go.
 
-    red.global.add.noftz.v4.bf16x2 [addr], {packed0, packed1, packed2, packed3}
+    red.global.v4.bf16x2.add.noftz [addr], {packed0, packed1, packed2, packed3}
     Each packed reg contains 2 bf16 values converted from f32 pairs.
     """
     llvm.inline_asm(
@@ -987,8 +987,26 @@ def scatter_add_v4_bf16x2(addr: Int64, v0, v1, v2, v3, v4, v5, v6, v7, *, loc=No
         " cvt.rn.satfinite.bf16x2.f32 p1, $4, $3;"
         " cvt.rn.satfinite.bf16x2.f32 p2, $6, $5;"
         " cvt.rn.satfinite.bf16x2.f32 p3, $8, $7;"
-        " red.global.add.noftz.v4.bf16x2 [$0], {p0, p1, p2, p3}; }",
+        " red.global.v4.bf16x2.add.noftz [$0], {p0, p1, p2, p3}; }",
         "l,f,f,f,f,f,f,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def st_global_bf16x2(addr: Int64, val0_f32, val1_f32, *, loc=None, ip=None):
+    """Store two f32 values to global memory as one packed bf16x2 word."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            val0_f32.ir_value(loc=loc, ip=ip),
+            val1_f32.ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .b32 packed; cvt.rn.satfinite.bf16x2.f32 packed, $2, $1; st.global.u32 [$0], packed; }",
+        "l,f,f",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

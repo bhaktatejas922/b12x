@@ -224,6 +224,93 @@ def _bench_b12x_rsag_buffered(
     return _time_cuda(op, warmup=warmup, iters=iters), correct
 
 
+def _bench_b12x_rsag_inplace_registered(
+    runtime: PCIeOneshotAllReduce,
+    inp: torch.Tensor,
+    expected: torch.Tensor,
+    warmup: int,
+    iters: int,
+) -> tuple[float, bool]:
+    old_state = (
+        runtime.inplace_rsag_enabled,
+        runtime.inplace_rsag_registered_enabled,
+        runtime.inplace_rsag_min_size,
+        runtime.oneshot_route_max_size,
+    )
+    runtime.inplace_rsag_enabled = True
+    runtime.inplace_rsag_registered_enabled = True
+    runtime.inplace_rsag_min_size = 0
+    runtime.oneshot_route_max_size = -1
+    try:
+        runtime.register_tensor(inp)
+        runtime.all_reduce_rsag_inplace(inp)
+        torch.cuda.synchronize()
+        correct = _allclose(inp, expected, inp.dtype)
+
+        def op() -> None:
+            runtime.all_reduce_rsag_inplace(inp)
+
+        return _time_cuda(op, warmup=warmup, iters=iters), correct
+    finally:
+        (
+            runtime.inplace_rsag_enabled,
+            runtime.inplace_rsag_registered_enabled,
+            runtime.inplace_rsag_min_size,
+            runtime.oneshot_route_max_size,
+        ) = old_state
+
+
+def _bench_b12x_rsag_inplace_registered_cold_pool(
+    runtime: PCIeOneshotAllReduce,
+    numel: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    expected: torch.Tensor,
+    *,
+    pool_size: int,
+) -> tuple[float, bool]:
+    """Time first-use registered in-place RSAG over a tensor pool.
+
+    The normal benchmark registers one stable pointer and then measures the
+    kernel hot loop. Serving prefill creates many transient hidden-state
+    tensors, so this mode includes the first-use IPC registration path. It is
+    the fast gate for `B12X_PCIE_REGISTER_SYMMETRIC_OFFSETS`.
+    """
+
+    old_state = (
+        runtime.inplace_rsag_enabled,
+        runtime.inplace_rsag_registered_enabled,
+        runtime.inplace_rsag_min_size,
+        runtime.oneshot_route_max_size,
+    )
+    runtime.inplace_rsag_enabled = True
+    runtime.inplace_rsag_registered_enabled = True
+    runtime.inplace_rsag_min_size = 0
+    runtime.oneshot_route_max_size = -1
+    try:
+        warm = _input(numel, dtype, device)
+        runtime.all_reduce_inplace(warm)
+        torch.cuda.synchronize()
+
+        pool = [_input(numel, dtype, device) for _ in range(max(1, pool_size))]
+        dist.barrier()
+        started = time.perf_counter()
+        for tensor in pool:
+            runtime.all_reduce_inplace(tensor)
+        torch.cuda.synchronize()
+        dist.barrier()
+        elapsed_ms = (time.perf_counter() - started) * 1000.0 / len(pool)
+        correct = all(_allclose(tensor, expected, dtype) for tensor in pool)
+        return elapsed_ms, correct
+    finally:
+        (
+            runtime.inplace_rsag_enabled,
+            runtime.inplace_rsag_registered_enabled,
+            runtime.inplace_rsag_min_size,
+            runtime.oneshot_route_max_size,
+        ) = old_state
+
+
 def _bench_b12x_graph(
     runtime: PCIeOneshotAllReduce,
     inp: torch.Tensor,
@@ -303,12 +390,18 @@ def main() -> int:
         "--modes",
         default=(
             "nccl-eager,nccl-graph,b12x-eager,b12x-graph,b12x-registered,"
-            "b12x-rsag-registered,b12x-rsag-buffered"
+            "b12x-rsag-registered,b12x-rsag-buffered,b12x-rsag-inplace-registered"
         ),
         help="Comma-separated benchmark modes.",
     )
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iters", type=int, default=100)
+    parser.add_argument(
+        "--churn-pool-size",
+        type=int,
+        default=32,
+        help="Tensor count for first-use registration churn modes.",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
@@ -362,6 +455,20 @@ def main() -> int:
                 benches.append(("b12x-rsag-registered", lambda inp=inp, expected=expected: _bench_b12x_rsag_registered(runtime, inp, expected, args.warmup, args.iters)))
             if "b12x-rsag-buffered" in modes and runtime.should_allreduce(inp):
                 benches.append(("b12x-rsag-buffered", lambda inp=inp, expected=expected: _bench_b12x_rsag_buffered(runtime, inp, expected, args.warmup, args.iters)))
+            if "b12x-rsag-inplace-registered" in modes and runtime.should_allreduce(inp):
+                benches.append(("b12x-rsag-inplace-registered", lambda inp=inp, expected=expected: _bench_b12x_rsag_inplace_registered(runtime, inp, expected, args.warmup, args.iters)))
+            if "b12x-rsag-inplace-registered-cold-pool" in modes and runtime.should_allreduce(inp):
+                benches.append((
+                    "b12x-rsag-inplace-registered-cold-pool",
+                    lambda numel=numel, expected=expected: _bench_b12x_rsag_inplace_registered_cold_pool(
+                        runtime,
+                        numel,
+                        dtype,
+                        device,
+                        expected,
+                        pool_size=args.churn_pool_size,
+                    ),
+                ))
 
             for mode, bench in benches:
                 dist.barrier()

@@ -13,6 +13,7 @@ from .planner import (
     PagedPlanBudget,
     build_decode_chunk_pages_lut,
     create_paged_plan,
+    estimate_cuda_graph_plan_capacity,
     infer_paged_mode,
 )
 
@@ -1116,12 +1117,29 @@ class PagedAttentionWorkspace:
             batch=batch,
             total_q_capacity=total_q_capacity,
         )
-        return self.prepare(
+        self.prepare(
             max_page_table,
             max_cache_seqlens,
             max_cu_seqlens_q,
             window_left=window_left,
         )
+        if self.use_cuda_graph:
+            reserved = self._reserve_worst_case_graph_capacity(
+                batch=batch,
+                total_q_capacity=total_q_capacity,
+                max_page_table_width=max_page_table_width,
+                max_cache_seqlen=max_cache_seqlen,
+                window_left=window_left,
+            )
+            if reserved:
+                self._copy_runtime_metadata(
+                    max_page_table,
+                    max_cache_seqlens,
+                    max_cu_seqlens_q,
+                )
+                assert self._plan is not None
+                self._copy_plan_metadata(self._plan)
+        return self
 
     def _build_capacity_cu_seqlens_q(
         self,
@@ -1163,6 +1181,83 @@ class PagedAttentionWorkspace:
             dtype=self.dtype,
             device=self.device,
         )
+
+    def _reserve_worst_case_graph_capacity(
+        self,
+        *,
+        batch: int,
+        total_q_capacity: int,
+        max_page_table_width: int,
+        max_cache_seqlen: int,
+        window_left: int,
+    ) -> bool:
+        if not self.use_cuda_graph:
+            return False
+        if self._plan is None:
+            raise RuntimeError("paged workspace must be prepared before reserving graph capacity")
+        max_effective_kv_pages = max(
+            (int(max_cache_seqlen) + self.page_size - 1) // self.page_size,
+            1,
+        )
+        max_work_items, max_block_valid, max_partial_rows = estimate_cuda_graph_plan_capacity(
+            device=self.device,
+            mode=self.mode,
+            q_dtype=self.dtype,
+            kv_dtype=self.kv_dtype,
+            batch=batch,
+            total_q=total_q_capacity,
+            page_size=self.page_size,
+            head_dim_qk=self.head_dim_qk,
+            head_dim_vo=self.head_dim_vo,
+            num_q_heads=self.num_q_heads,
+            num_kv_heads=self.num_kv_heads,
+            max_effective_kv_pages=max_effective_kv_pages,
+            window_left=window_left,
+        )
+        work_items_capacity = (
+            0 if self.request_indices is None else int(self.request_indices.shape[0])
+        )
+        block_valid_capacity = (
+            0 if self.block_valid_mask is None else int(self.block_valid_mask.shape[0])
+        )
+        total_q_existing_capacity = 0 if self.lse is None else int(self.lse.shape[1])
+        batch_capacity = 0 if self.o_indptr is None else int(self.o_indptr.shape[0] - 1)
+        page_table_width_capacity = (
+            0 if self.page_table is None else int(self.page_table.shape[1])
+        )
+        partial_rows_capacity = (
+            0 if self.tmp_output is None else int(self.tmp_output.shape[0])
+        )
+
+        target_work_items = max(work_items_capacity, int(max_work_items))
+        target_block_valid = max(block_valid_capacity, int(max_block_valid))
+        target_total_q = max(total_q_existing_capacity, int(total_q_capacity))
+        target_batch = max(batch_capacity, int(batch))
+        target_page_table_width = max(
+            page_table_width_capacity,
+            int(max_page_table_width),
+        )
+        target_partial_rows = max(partial_rows_capacity, int(max_partial_rows))
+
+        if (
+            target_work_items == work_items_capacity
+            and target_block_valid == block_valid_capacity
+            and target_total_q == total_q_existing_capacity
+            and target_batch == batch_capacity
+            and target_page_table_width == page_table_width_capacity
+            and target_partial_rows == partial_rows_capacity
+        ):
+            return False
+
+        self._allocate_runtime_buffers(
+            work_items_capacity=target_work_items,
+            block_valid_capacity=target_block_valid,
+            total_q_capacity=target_total_q,
+            batch_capacity=target_batch,
+            page_table_width_capacity=target_page_table_width,
+            partial_rows_capacity=target_partial_rows,
+        )
+        return True
 
     def update_decode_graph_replay_metadata(
         self,

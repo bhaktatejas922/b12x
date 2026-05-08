@@ -1177,6 +1177,63 @@ def test_prepare_for_capacity_primes_extend_graph_bucket() -> None:
     assert int(workspace.cache_seqlens[0].item()) == 4096
 
 
+def test_verify_graph_capacity_covers_shorter_split_kv_bucket() -> None:
+    require_sm120()
+    clear_attention_caches()
+
+    page_size = 64
+    max_pages = 128
+    total_q = 3
+    q = torch.empty((
+        total_q,
+        16,
+        256,
+    ), dtype=torch.bfloat16, device="cuda")
+    k_cache = torch.empty(
+        (max_pages + 8, page_size, 2, 256),
+        dtype=torch.float8_e4m3fn,
+        device="cuda",
+    )
+    v_cache = torch.empty_like(k_cache)
+    workspace = PagedAttentionWorkspace.for_contract(
+        mode="verify",
+        device=q.device,
+        dtype=q.dtype,
+        kv_dtype=k_cache.dtype,
+        num_q_heads=q.shape[1],
+        num_kv_heads=k_cache.shape[2],
+        head_dim_qk=q.shape[2],
+        head_dim_vo=v_cache.shape[3],
+        page_size=page_size,
+        max_total_q=total_q,
+        num_cache_pages=k_cache.shape[0],
+        use_cuda_graph=True,
+    )
+
+    workspace.prepare_for_capacity(
+        batch=1,
+        total_q_capacity=total_q,
+        max_page_table_width=max_pages,
+        max_cache_seqlen=max_pages * page_size,
+    )
+
+    assert workspace.request_indices is not None
+    assert workspace.tmp_output is not None
+    # The max-length plan is not the worst worklist: the fp8 bs=4 policy snaps
+    # this verify bucket to 47 one-page chunks, which needs 94 work-items and
+    # 141 partial rows for q_len=3/gqa=8.  This used to prime only the
+    # max-length plan and then fail during SGLang graph replay.
+    assert int(workspace.request_indices.shape[0]) >= 94
+    assert int(workspace.tmp_output.shape[0]) >= 141
+
+    page_table = torch.arange(max_pages, dtype=torch.int32, device="cuda").view(1, max_pages)
+    cache_seqlens = torch.tensor([42 * page_size], dtype=torch.int32, device="cuda")
+    cu_seqlens_q = torch.tensor([0, total_q], dtype=torch.int32, device="cuda")
+    workspace.prepare(page_table, cache_seqlens, cu_seqlens_q)
+    assert workspace.plan.new_batch_size == 84
+    assert workspace.plan.total_num_partial_rows == 126
+
+
 def test_prepare_decode_graph_replay_state_is_batch_specific() -> None:
     require_sm120()
     clear_attention_caches()

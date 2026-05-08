@@ -1,0 +1,44 @@
+{
+  "block_limit": 36,
+  "calls": [
+    {
+      "bytes": 8388608,
+      "count": 2,
+      "dtype": "bfloat16",
+      "mode": "rsag_registered_inplace",
+      "shape": "4194304"
+    },
+    {
+      "bytes": 67108864,
+      "count": 2,
+      "dtype": "bfloat16",
+      "mode": "rsag_registered_inplace",
+      "shape": "33554432"
+    }
+  ],
+  "checks": [
+    {
+      "bytes": 67108864,
+      "count": 5,
+      "device": "cuda:0",
+      "dtype": "bfloat16",
+      "reason": "ok",
+      "shape": "33554432"
+    },
+    {
+      "bytes": 8388608,
+      "count": 5,
+      "device": "cuda:0",
+      "dtype": "bfloat16",
+      "reason": "ok",
+      "shape": "4194304"
+    }
+  ],
+  "device": "cuda:0",
+  "flush_count": 5,
+  "max_size": 1152921504606846976,
+  "oneshot_route_max_size": 1048575,
+  "rank": 0,
+  "threads": 512,
+  "world_size": 4
+}

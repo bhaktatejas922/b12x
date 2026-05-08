@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -44,6 +45,10 @@ constexpr int kFlagStride = 32;
 struct Signal {
   alignas(128) FlagType self_counter[kMaxBlocks][8];
   alignas(128) FlagType peer_counter[2][kMaxBlocks][16 * kFlagStride];
+  alignas(128) FlagType grid_count;
+  alignas(128) FlagType grid_epoch;
+  alignas(128) FlagType grid_counter;
+  alignas(128) FlagType grid_peer_counter[2][16 * kFlagStride];
 };
 
 struct __align__(16) RankData {
@@ -158,6 +163,40 @@ DINLINE void multi_gpu_barrier(const RankSignals& sg, Signal* self_sg, int rank)
   __syncthreads();
 }
 
+template <int ngpus, bool is_start>
+DINLINE void multi_gpu_grid_barrier(const RankSignals& sg, Signal* self_sg, int rank) {
+  if constexpr (!is_start) {
+    __threadfence_system();
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    auto old_epoch = ld_flag_relaxed(&self_sg->grid_epoch);
+    auto arrived = atomicAdd(&self_sg->grid_count, static_cast<FlagType>(1));
+    if (arrived == static_cast<FlagType>(gridDim.x - 1)) {
+      __threadfence_system();
+      auto val = self_sg->grid_counter += 1;
+#pragma unroll
+      for (int peer = 0; peer < ngpus; peer++) {
+        auto peer_counter_ptr = &sg.signals[peer]->grid_peer_counter[val % 2][rank * kFlagStride];
+        st_flag_relaxed(peer_counter_ptr, val);
+      }
+#pragma unroll
+      for (int peer = 0; peer < ngpus; peer++) {
+        auto self_counter_ptr = &self_sg->grid_peer_counter[val % 2][peer * kFlagStride];
+        while (ld_flag_relaxed(self_counter_ptr) != val)
+          ;
+      }
+      st_flag_relaxed(&self_sg->grid_count, static_cast<FlagType>(0));
+      __threadfence_system();
+      st_flag_relaxed(&self_sg->grid_epoch, old_epoch + 1);
+    } else {
+      while (ld_flag_relaxed(&self_sg->grid_epoch) == old_epoch)
+        ;
+    }
+  }
+  __syncthreads();
+}
+
 template <typename P, int ngpus, typename A>
 DINLINE P packed_reduce(const P* ptrs[], int idx) {
   A tmp = upcast(ptrs[0][idx]);
@@ -166,9 +205,17 @@ DINLINE P packed_reduce(const P* ptrs[], int idx) {
   return downcast<P>(tmp);
 }
 
+template <typename P, int ngpus>
+DINLINE P packed_reduce_native(const P* ptrs[], int idx) {
+  P tmp = ptrs[0][idx];
+#pragma unroll
+  for (int i = 1; i < ngpus; i++) packed_assign_add(tmp, ptrs[i][idx]);
+  return tmp;
+}
+
 // 1-stage allreduce with staggered peer reads and start-barrier-only.
 // The end barrier is avoided by alternating between two eager IPC buffers.
-template <typename T, int ngpus>
+template <typename T, int ngpus, bool use_grid_barrier = false, bool native_bf16_reduce = false>
 __global__ void __launch_bounds__(512, 1) pcie_allreduce_kernel(
     RankData* _dp, RankSignals sg, Signal* self_sg, T* __restrict__ result, int rank, int size) {
   using P = typename packed_t<T>::P;
@@ -179,9 +226,17 @@ __global__ void __launch_bounds__(512, 1) pcie_allreduce_kernel(
   for (int i = 0; i < ngpus; i++) {
     rotated[i] = (const P*)dp.ptrs[(rank + i) % ngpus];
   }
-  multi_gpu_barrier<ngpus, true>(sg, self_sg, rank);
+  if constexpr (use_grid_barrier) {
+    multi_gpu_grid_barrier<ngpus, true>(sg, self_sg, rank);
+  } else {
+    multi_gpu_barrier<ngpus, true>(sg, self_sg, rank);
+  }
   for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size; idx += gridDim.x * blockDim.x) {
-    ((P*)result)[idx] = packed_reduce<P, ngpus, A>(rotated, idx);
+    if constexpr (native_bf16_reduce && std::is_same<T, nv_bfloat16>::value) {
+      ((P*)result)[idx] = packed_reduce_native<P, ngpus>(rotated, idx);
+    } else {
+      ((P*)result)[idx] = packed_reduce<P, ngpus, A>(rotated, idx);
+    }
   }
 }
 
@@ -193,13 +248,14 @@ __global__ void __launch_bounds__(512, 1) pcie_allreduce_kernel(
 // an element in phase 2 has the same block id as the CTA that produced that
 // element on the owner rank in phase 1. The per-block cross-GPU barrier is
 // therefore sufficient and avoids a global inter-CTA barrier requirement.
-template <typename T, int ngpus>
+template <typename T, int ngpus, bool use_grid_barrier = false, bool native_bf16_reduce = false>
 __global__ void __launch_bounds__(512, 1) pcie_rsag_allreduce_kernel(
     RankData* _in_dp,
     RankData* _out_dp,
     RankSignals sg,
     Signal* self_sg,
     T* __restrict__ result,
+    T* __restrict__ final_result,
     int rank,
     int size) {
   using P = typename packed_t<T>::P;
@@ -214,34 +270,52 @@ __global__ void __launch_bounds__(512, 1) pcie_rsag_allreduce_kernel(
     out_ptrs[i] = (const P*)out_dp.ptrs[i];
   }
 
-  multi_gpu_barrier<ngpus, true>(sg, self_sg, rank);
+  if constexpr (use_grid_barrier) {
+    multi_gpu_grid_barrier<ngpus, true>(sg, self_sg, rank);
+  } else {
+    multi_gpu_barrier<ngpus, true>(sg, self_sg, rank);
+  }
 
   const int chunk = (size + ngpus - 1) / ngpus;
   const int shard_begin = rank * chunk;
   const int shard_end = min(shard_begin + chunk, size);
   const int stride = gridDim.x * blockDim.x;
+  P* reduce_result = reinterpret_cast<P*>(result);
+  P* gather_result = reinterpret_cast<P*>(final_result);
 
   for (int idx = shard_begin + blockIdx.x * blockDim.x + threadIdx.x; idx < shard_end; idx += stride) {
-    ((P*)result)[idx] = packed_reduce<P, ngpus, A>(in_ptrs, idx);
+    if constexpr (native_bf16_reduce && std::is_same<T, nv_bfloat16>::value) {
+      reduce_result[idx] = packed_reduce_native<P, ngpus>(in_ptrs, idx);
+    } else {
+      reduce_result[idx] = packed_reduce<P, ngpus, A>(in_ptrs, idx);
+    }
   }
 
-  multi_gpu_barrier<ngpus, false>(sg, self_sg, rank);
+  if constexpr (use_grid_barrier) {
+    multi_gpu_grid_barrier<ngpus, false>(sg, self_sg, rank);
+  } else {
+    multi_gpu_barrier<ngpus, false>(sg, self_sg, rank);
+  }
 
 #pragma unroll
   for (int owner = 0; owner < ngpus; owner++) {
-    if (owner == rank) continue;
+    if (owner == rank && reduce_result == gather_result) continue;
     const int begin = owner * chunk;
     const int end = min(begin + chunk, size);
-    const P* src = out_ptrs[owner];
+    const P* src = owner == rank ? reduce_result : out_ptrs[owner];
     for (int idx = begin + blockIdx.x * blockDim.x + threadIdx.x; idx < end; idx += stride) {
-      ((P*)result)[idx] = src[idx];
+      gather_result[idx] = src[idx];
     }
   }
 
   // The reduced output is a peer source for other ranks. Complete the
   // all-gather phase before any rank can reuse the same registered output
   // buffer in the next collective.
-  multi_gpu_barrier<ngpus, false>(sg, self_sg, rank);
+  if constexpr (use_grid_barrier) {
+    multi_gpu_grid_barrier<ngpus, false>(sg, self_sg, rank);
+  } else {
+    multi_gpu_barrier<ngpus, false>(sg, self_sg, rank);
+  }
 }
 
 using IPC_KEY = std::array<uint8_t, sizeof(cudaIpcMemHandle_t)>;
@@ -371,7 +445,9 @@ class PCIeAllreduce {
       int size,
       bool force_registered = false,
       int threads = 512,
-      int block_limit = 36) {
+      int block_limit = 36,
+      bool use_grid_barrier = false,
+      bool native_bf16_reduce = false) {
     auto d = packed_t<T>::P::size;
     if (size % d != 0)
       throw std::runtime_error("allreduce requires input length to be multiple of " + std::to_string(d));
@@ -405,7 +481,26 @@ class PCIeAllreduce {
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
     blocks = std::max(blocks, 1);
 
-#define KL(ngpus) pcie_allreduce_kernel<T, ngpus><<<blocks, threads, 0, stream>>>(ptrs, sg_, self_sg_, output, rank_, size);
+#define KL(ngpus)                                                                                  \
+  do {                                                                                              \
+    if (use_grid_barrier) {                                                                         \
+      if (native_bf16_reduce) {                                                                     \
+        pcie_allreduce_kernel<T, ngpus, true, true><<<blocks, threads, 0, stream>>>(                 \
+            ptrs, sg_, self_sg_, output, rank_, size);                                              \
+      } else {                                                                                      \
+        pcie_allreduce_kernel<T, ngpus, true, false><<<blocks, threads, 0, stream>>>(                \
+            ptrs, sg_, self_sg_, output, rank_, size);                                              \
+      }                                                                                             \
+    } else {                                                                                        \
+      if (native_bf16_reduce) {                                                                     \
+        pcie_allreduce_kernel<T, ngpus, false, true><<<blocks, threads, 0, stream>>>(                \
+            ptrs, sg_, self_sg_, output, rank_, size);                                              \
+      } else {                                                                                      \
+        pcie_allreduce_kernel<T, ngpus, false, false><<<blocks, threads, 0, stream>>>(               \
+            ptrs, sg_, self_sg_, output, rank_, size);                                              \
+      }                                                                                             \
+    }                                                                                               \
+  } while (0)
     switch (world_size_) {
       case 2:
         KL(2);
@@ -426,7 +521,15 @@ class PCIeAllreduce {
   }
 
   template <typename T>
-  void allreduce_rsag(cudaStream_t stream, T* input, T* output, int size, int threads = 512, int block_limit = 36) {
+  void allreduce_rsag(
+      cudaStream_t stream,
+      T* input,
+      T* output,
+      int size,
+      int threads = 512,
+      int block_limit = 36,
+      bool use_grid_barrier = false,
+      bool native_bf16_reduce = false) {
     auto d = packed_t<T>::P::size;
     if (size % d != 0)
       throw std::runtime_error("allreduce_rsag requires input length to be multiple of " + std::to_string(d));
@@ -434,30 +537,56 @@ class PCIeAllreduce {
       throw std::runtime_error("max supported block limit is " + std::to_string(kMaxBlocks));
     if (threads <= 0 || threads > 512)
       throw std::runtime_error("threads must be in [1, 512]");
-    if (input == output)
-      throw std::runtime_error("allreduce_rsag does not support in-place input/output aliasing");
-
     cudaStreamCaptureStatus status;
     CHECK_CUDA_SUCCESS(cudaStreamIsCapturing(stream, &status));
-    if (status == cudaStreamCaptureStatusActive)
-      throw std::runtime_error("allreduce_rsag currently requires explicit registered input/output buffers");
-
-    auto in_it = buffers_.find(input);
-    if (in_it == buffers_.end())
-      throw std::runtime_error(
-          "input buffer address " + std::to_string(reinterpret_cast<uint64_t>(input)) + " is not registered!");
-    auto out_it = buffers_.find(output);
-    if (out_it == buffers_.end())
-      throw std::runtime_error(
-          "output buffer address " + std::to_string(reinterpret_cast<uint64_t>(output)) + " is not registered!");
+    RankData* input_rank_data;
+    RankData* output_rank_data;
+    if (status == cudaStreamCaptureStatusActive) {
+      input_rank_data = d_rank_data_base_ + graph_unreg_buffers_.size();
+      graph_unreg_buffers_.push_back(input);
+      if (input == output) {
+        output_rank_data = input_rank_data;
+      } else {
+        output_rank_data = d_rank_data_base_ + graph_unreg_buffers_.size();
+        graph_unreg_buffers_.push_back(output);
+      }
+    } else {
+      auto in_it = buffers_.find(input);
+      if (in_it == buffers_.end())
+        throw std::runtime_error(
+            "input buffer address " + std::to_string(reinterpret_cast<uint64_t>(input)) + " is not registered!");
+      auto out_it = buffers_.find(output);
+      if (out_it == buffers_.end())
+        throw std::runtime_error(
+            "output buffer address " + std::to_string(reinterpret_cast<uint64_t>(output)) + " is not registered!");
+      input_rank_data = in_it->second;
+      output_rank_data = out_it->second;
+    }
 
     size /= d;
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
     blocks = std::max(blocks, 1);
 
-#define KL(ngpus) \
-  pcie_rsag_allreduce_kernel<T, ngpus><<<blocks, threads, 0, stream>>>( \
-      in_it->second, out_it->second, sg_, self_sg_, output, rank_, size);
+#define KL(ngpus)                                                                                  \
+  do {                                                                                              \
+    if (use_grid_barrier) {                                                                         \
+      if (native_bf16_reduce) {                                                                     \
+        pcie_rsag_allreduce_kernel<T, ngpus, true, true><<<blocks, threads, 0, stream>>>(            \
+            input_rank_data, output_rank_data, sg_, self_sg_, output, output, rank_, size);          \
+      } else {                                                                                      \
+        pcie_rsag_allreduce_kernel<T, ngpus, true, false><<<blocks, threads, 0, stream>>>(           \
+            input_rank_data, output_rank_data, sg_, self_sg_, output, output, rank_, size);          \
+      }                                                                                             \
+    } else {                                                                                        \
+      if (native_bf16_reduce) {                                                                     \
+        pcie_rsag_allreduce_kernel<T, ngpus, false, true><<<blocks, threads, 0, stream>>>(           \
+            input_rank_data, output_rank_data, sg_, self_sg_, output, output, rank_, size);          \
+      } else {                                                                                      \
+        pcie_rsag_allreduce_kernel<T, ngpus, false, false><<<blocks, threads, 0, stream>>>(          \
+            input_rank_data, output_rank_data, sg_, self_sg_, output, output, rank_, size);          \
+      }                                                                                             \
+    }                                                                                               \
+  } while (0)
     switch (world_size_) {
       case 2:
         KL(2);
@@ -479,7 +608,14 @@ class PCIeAllreduce {
 
   template <typename T>
   void allreduce_rsag_buffered(
-      cudaStream_t stream, T* input, T* output, int size, int threads = 512, int block_limit = 36) {
+      cudaStream_t stream,
+      T* input,
+      T* output,
+      int size,
+      int threads = 512,
+      int block_limit = 36,
+      bool use_grid_barrier = false,
+      bool native_bf16_reduce = false) {
     auto d = packed_t<T>::P::size;
     if (size % d != 0)
       throw std::runtime_error("allreduce_rsag_buffered requires input length to be multiple of " + std::to_string(d));
@@ -505,9 +641,26 @@ class PCIeAllreduce {
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
     blocks = std::max(blocks, 1);
 
-#define KL(ngpus) \
-  pcie_rsag_allreduce_kernel<T, ngpus><<<blocks, threads, 0, stream>>>( \
-      dbuf_rd_[slot], dbuf_rd_[slot], sg_, self_sg_, work, rank_, size);
+#define KL(ngpus)                                                                                  \
+  do {                                                                                              \
+    if (use_grid_barrier) {                                                                         \
+      if (native_bf16_reduce) {                                                                     \
+        pcie_rsag_allreduce_kernel<T, ngpus, true, true><<<blocks, threads, 0, stream>>>(            \
+            dbuf_rd_[slot], dbuf_rd_[slot], sg_, self_sg_, work, output, rank_, size);               \
+      } else {                                                                                      \
+        pcie_rsag_allreduce_kernel<T, ngpus, true, false><<<blocks, threads, 0, stream>>>(           \
+            dbuf_rd_[slot], dbuf_rd_[slot], sg_, self_sg_, work, output, rank_, size);               \
+      }                                                                                             \
+    } else {                                                                                        \
+      if (native_bf16_reduce) {                                                                     \
+        pcie_rsag_allreduce_kernel<T, ngpus, false, true><<<blocks, threads, 0, stream>>>(           \
+            dbuf_rd_[slot], dbuf_rd_[slot], sg_, self_sg_, work, output, rank_, size);               \
+      } else {                                                                                      \
+        pcie_rsag_allreduce_kernel<T, ngpus, false, false><<<blocks, threads, 0, stream>>>(          \
+            dbuf_rd_[slot], dbuf_rd_[slot], sg_, self_sg_, work, output, rank_, size);               \
+      }                                                                                             \
+    }                                                                                               \
+  } while (0)
     switch (world_size_) {
       case 2:
         KL(2);
@@ -525,7 +678,6 @@ class PCIeAllreduce {
         throw std::runtime_error("only supports (2,4,6,8) gpus, got " + std::to_string(world_size_));
     }
 #undef KL
-    AT_CUDA_CHECK(cudaMemcpyAsync(output, work, input_size, cudaMemcpyDeviceToDevice, stream));
   }
 
   ~PCIeAllreduce() {
@@ -554,6 +706,12 @@ static bool _is_weak_contiguous(torch::Tensor& t) {
          (t.storage().nbytes() - t.storage_offset() * t.element_size() == t.numel() * t.element_size());
 }
 
+static bool _env_enabled(const char* name) {
+  const char* value = std::getenv(name);
+  return value != nullptr && std::strcmp(value, "0") != 0 && std::strcmp(value, "") != 0 &&
+         std::strcmp(value, "false") != 0 && std::strcmp(value, "False") != 0;
+}
+
 static void all_reduce(
     fptr_t _fa,
     torch::Tensor& inp,
@@ -562,10 +720,12 @@ static void all_reduce(
     int64_t reg_buffer_sz_bytes,
     int64_t threads,
     int64_t block_limit,
-    bool use_registered_input) {
+    bool use_registered_input,
+    bool use_grid_barrier) {
   auto fa = reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  bool native_bf16_reduce = _env_enabled("B12X_PCIE_BF16_NATIVE_REDUCE");
 
   TORCH_CHECK_EQ(inp.scalar_type(), out.scalar_type());
   TORCH_CHECK_EQ(inp.numel(), out.numel());
@@ -591,11 +751,27 @@ static void all_reduce(
   switch (out.scalar_type()) {
     case at::ScalarType::Float:
       fa->allreduce<float>(
-          stream, (float*)reg_buffer, (float*)out.data_ptr(), out.numel(), use_registered_input, threads, block_limit);
+          stream,
+          (float*)reg_buffer,
+          (float*)out.data_ptr(),
+          out.numel(),
+          use_registered_input,
+          threads,
+          block_limit,
+          use_grid_barrier,
+          native_bf16_reduce);
       break;
     case at::ScalarType::Half:
       fa->allreduce<half>(
-          stream, (half*)reg_buffer, (half*)out.data_ptr(), out.numel(), use_registered_input, threads, block_limit);
+          stream,
+          (half*)reg_buffer,
+          (half*)out.data_ptr(),
+          out.numel(),
+          use_registered_input,
+          threads,
+          block_limit,
+          use_grid_barrier,
+          native_bf16_reduce);
       break;
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case at::ScalarType::BFloat16:
@@ -606,7 +782,9 @@ static void all_reduce(
           out.numel(),
           use_registered_input,
           threads,
-          block_limit);
+          block_limit,
+          use_grid_barrier,
+          native_bf16_reduce);
       break;
 #endif
     default:
@@ -615,28 +793,56 @@ static void all_reduce(
 }
 
 static void all_reduce_rsag(
-    fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, int64_t threads, int64_t block_limit) {
+    fptr_t _fa,
+    torch::Tensor& inp,
+    torch::Tensor& out,
+    int64_t threads,
+    int64_t block_limit,
+    bool use_grid_barrier) {
   auto fa = reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  bool native_bf16_reduce = _env_enabled("B12X_PCIE_BF16_NATIVE_REDUCE");
 
   TORCH_CHECK_EQ(inp.scalar_type(), out.scalar_type());
   TORCH_CHECK_EQ(inp.numel(), out.numel());
   TORCH_CHECK(_is_weak_contiguous(out));
   TORCH_CHECK(_is_weak_contiguous(inp));
-  TORCH_CHECK_NE(inp.data_ptr(), out.data_ptr());
 
   switch (out.scalar_type()) {
     case at::ScalarType::Float:
-      fa->allreduce_rsag<float>(stream, (float*)inp.data_ptr(), (float*)out.data_ptr(), out.numel(), threads, block_limit);
+      fa->allreduce_rsag<float>(
+          stream,
+          (float*)inp.data_ptr(),
+          (float*)out.data_ptr(),
+          out.numel(),
+          threads,
+          block_limit,
+          use_grid_barrier,
+          native_bf16_reduce);
       break;
     case at::ScalarType::Half:
-      fa->allreduce_rsag<half>(stream, (half*)inp.data_ptr(), (half*)out.data_ptr(), out.numel(), threads, block_limit);
+      fa->allreduce_rsag<half>(
+          stream,
+          (half*)inp.data_ptr(),
+          (half*)out.data_ptr(),
+          out.numel(),
+          threads,
+          block_limit,
+          use_grid_barrier,
+          native_bf16_reduce);
       break;
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case at::ScalarType::BFloat16:
       fa->allreduce_rsag<nv_bfloat16>(
-          stream, (nv_bfloat16*)inp.data_ptr(), (nv_bfloat16*)out.data_ptr(), out.numel(), threads, block_limit);
+          stream,
+          (nv_bfloat16*)inp.data_ptr(),
+          (nv_bfloat16*)out.data_ptr(),
+          out.numel(),
+          threads,
+          block_limit,
+          use_grid_barrier,
+          native_bf16_reduce);
       break;
 #endif
     default:
@@ -645,10 +851,16 @@ static void all_reduce_rsag(
 }
 
 static void all_reduce_rsag_buffered(
-    fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, int64_t threads, int64_t block_limit) {
+    fptr_t _fa,
+    torch::Tensor& inp,
+    torch::Tensor& out,
+    int64_t threads,
+    int64_t block_limit,
+    bool use_grid_barrier) {
   auto fa = reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  bool native_bf16_reduce = _env_enabled("B12X_PCIE_BF16_NATIVE_REDUCE");
 
   TORCH_CHECK_EQ(inp.scalar_type(), out.scalar_type());
   TORCH_CHECK_EQ(inp.numel(), out.numel());
@@ -658,16 +870,37 @@ static void all_reduce_rsag_buffered(
   switch (out.scalar_type()) {
     case at::ScalarType::Float:
       fa->allreduce_rsag_buffered<float>(
-          stream, (float*)inp.data_ptr(), (float*)out.data_ptr(), out.numel(), threads, block_limit);
+          stream,
+          (float*)inp.data_ptr(),
+          (float*)out.data_ptr(),
+          out.numel(),
+          threads,
+          block_limit,
+          use_grid_barrier,
+          native_bf16_reduce);
       break;
     case at::ScalarType::Half:
       fa->allreduce_rsag_buffered<half>(
-          stream, (half*)inp.data_ptr(), (half*)out.data_ptr(), out.numel(), threads, block_limit);
+          stream,
+          (half*)inp.data_ptr(),
+          (half*)out.data_ptr(),
+          out.numel(),
+          threads,
+          block_limit,
+          use_grid_barrier,
+          native_bf16_reduce);
       break;
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case at::ScalarType::BFloat16:
       fa->allreduce_rsag_buffered<nv_bfloat16>(
-          stream, (nv_bfloat16*)inp.data_ptr(), (nv_bfloat16*)out.data_ptr(), out.numel(), threads, block_limit);
+          stream,
+          (nv_bfloat16*)inp.data_ptr(),
+          (nv_bfloat16*)out.data_ptr(),
+          out.numel(),
+          threads,
+          block_limit,
+          use_grid_barrier,
+          native_bf16_reduce);
       break;
 #endif
     default:
@@ -747,7 +980,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("reg_buffer_sz_bytes") = 0,
       py::arg("threads") = 512,
       py::arg("block_limit") = 36,
-      py::arg("use_registered_input") = false);
+      py::arg("use_registered_input") = false,
+      py::arg("use_grid_barrier") = false);
   m.def(
       "all_reduce_rsag",
       &all_reduce_rsag,
@@ -756,7 +990,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("inp"),
       py::arg("out"),
       py::arg("threads") = 512,
-      py::arg("block_limit") = 36);
+      py::arg("block_limit") = 36,
+      py::arg("use_grid_barrier") = false);
   m.def(
       "all_reduce_rsag_buffered",
       &all_reduce_rsag_buffered,
@@ -765,7 +1000,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("inp"),
       py::arg("out"),
       py::arg("threads") = 512,
-      py::arg("block_limit") = 36);
+      py::arg("block_limit") = 36,
+      py::arg("use_grid_barrier") = false);
   m.def("dispose", &dispose, "dispose PCIe allreduce");
   m.def("meta_size", &meta_size, "signal metadata size");
   m.def("register_buffer", &register_buffer, "register IPC buffer");

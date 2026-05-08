@@ -297,6 +297,221 @@ def test_all_reduce_uses_buffered_rsag_when_threshold_is_set(monkeypatch):
     ]
 
 
+def test_all_reduce_inplace_uses_buffered_rsag_when_enabled(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    monkeypatch.setenv("B12X_PCIE_INPLACE_RSAG", "1")
+    runtime = _make_runtime(eager=True, max_size=64)
+    ext = runtime._ext
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    assert runtime.should_allreduce_inplace(inp)
+    out = runtime.all_reduce_inplace(inp)
+
+    assert out is inp
+    assert ext.all_reduce_calls == []
+    assert ext.all_reduce_rsag_buffered_calls == [
+        (12345, inp.data_ptr(), inp.data_ptr(), 512, 36)
+    ]
+
+
+def test_all_reduce_inplace_is_opt_in(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    runtime = _make_runtime(eager=True, max_size=64)
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    assert not runtime.should_allreduce_inplace(inp)
+    with pytest.raises(ValueError, match="in-place RSAG requirements"):
+        runtime.all_reduce_inplace(inp)
+
+
+def test_all_reduce_inplace_can_use_registered_rsag(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    monkeypatch.setenv("B12X_PCIE_INPLACE_RSAG", "1")
+    monkeypatch.setenv("B12X_PCIE_INPLACE_RSAG_REGISTERED", "1")
+    runtime = _make_runtime(eager=True, exchange_group=object(), max_size=64)
+    ext = runtime._ext
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    runtime.register_tensor = lambda tensor: runtime.register_buffer((tensor.data_ptr(), 222))
+
+    assert runtime.should_allreduce_inplace(inp)
+    out = runtime.all_reduce_inplace(inp)
+
+    assert out is inp
+    assert ext.all_reduce_calls == []
+    assert ext.all_reduce_rsag_calls == [
+        (12345, inp.data_ptr(), inp.data_ptr(), 512, 36)
+    ]
+    assert ext.all_reduce_rsag_buffered_calls == []
+
+
+def test_all_reduce_rejects_inputs_larger_than_small_eager_buffer():
+    runtime = _make_runtime(eager=True, max_size=64)
+    runtime.eager_buffer_bytes = 16
+    inp = torch.arange(16, dtype=torch.bfloat16)
+
+    assert not runtime.should_allreduce(inp)
+
+
+def test_all_reduce_can_route_large_inputs_to_registered_rsag(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    monkeypatch.setenv("B12X_PCIE_RSAG_REGISTERED", "1")
+    runtime = _make_runtime(eager=True, max_size=64)
+    runtime.eager_buffer_bytes = 16
+    ext = runtime._ext
+    calls = []
+    inp = torch.arange(16, dtype=torch.bfloat16)
+
+    def fake_registered_rsag(tensor, *, out=None):
+        calls.append((int(tensor.data_ptr()), int(out.data_ptr())))
+        out.copy_(tensor)
+        return out
+
+    monkeypatch.setattr(runtime, "all_reduce_rsag", fake_registered_rsag)
+
+    out = runtime.all_reduce(inp)
+
+    assert torch.equal(out, inp)
+    assert calls == [(int(inp.data_ptr()), int(out.data_ptr()))]
+    assert ext.all_reduce_calls == []
+    assert ext.all_reduce_rsag_buffered_calls == []
+
+
+def test_all_reduce_can_route_large_graph_inputs_to_rsag(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    monkeypatch.setenv("B12X_PCIE_RSAG_REGISTERED", "1")
+    monkeypatch.setenv("B12X_PCIE_RSAG_GRAPH", "1")
+    monkeypatch.setattr(
+        "b12x.distributed.pcie_oneshot._is_current_stream_capturing",
+        lambda device: True,
+    )
+    runtime = _make_runtime(eager=True, max_size=64)
+    runtime.eager_buffer_bytes = 16
+    ext = runtime._ext
+    inp = torch.arange(128, dtype=torch.bfloat16)
+
+    assert runtime.should_allreduce(inp)
+    out = runtime.all_reduce(inp)
+
+    assert torch.equal(out, inp)
+    assert ext.register_buffer_calls == []
+    assert ext.all_reduce_calls == []
+    assert ext.all_reduce_rsag_calls == [
+        (12345, inp.data_ptr(), out.data_ptr(), 512, 36)
+    ]
+    assert ext.all_reduce_rsag_buffered_calls == []
+
+
+def test_graph_rsag_requires_explicit_opt_in(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    monkeypatch.setenv("B12X_PCIE_RSAG_REGISTERED", "1")
+    monkeypatch.setattr(
+        "b12x.distributed.pcie_oneshot._is_current_stream_capturing",
+        lambda device: True,
+    )
+    runtime = _make_runtime(eager=True, max_size=64)
+    runtime.eager_buffer_bytes = 16
+    inp = torch.arange(128, dtype=torch.bfloat16)
+
+    assert not runtime.should_allreduce(inp)
+    with pytest.raises(ValueError, match="B12X_PCIE_RSAG_GRAPH"):
+        runtime.all_reduce_rsag(inp)
+
+
+def test_graph_only_rsag_allows_capture_warmup_predicate(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    monkeypatch.setenv("B12X_PCIE_RSAG_REGISTERED", "1")
+    monkeypatch.setenv("B12X_PCIE_RSAG_GRAPH", "1")
+    monkeypatch.setenv("B12X_PCIE_RSAG_GRAPH_ONLY", "1")
+    runtime = _make_runtime(eager=True, max_size=64)
+    runtime.eager_buffer_bytes = 16
+    inp = torch.arange(128, dtype=torch.bfloat16)
+
+    assert not runtime.should_allreduce(inp)
+    assert runtime.should_allreduce(inp, graph_warmup=True)
+
+
+def test_graph_only_oneshot_allows_capture_warmup_predicate(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_ONESHOT_GRAPH_ONLY", "1")
+    runtime = _make_runtime(eager=True, max_size=64)
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    assert not runtime.should_allreduce(inp)
+    assert runtime.should_allreduce(inp, graph_warmup=True)
+
+
+def test_graph_only_oneshot_allows_actual_capture(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_ONESHOT_GRAPH_ONLY", "1")
+    monkeypatch.setattr(
+        "b12x.distributed.pcie_oneshot._is_current_stream_capturing",
+        lambda device: True,
+    )
+    runtime = _make_runtime(eager=True, max_size=64)
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    assert runtime.should_allreduce(inp)
+
+
+def test_all_reduce_registered_rsag_bypasses_oneshot_max_size(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    monkeypatch.setenv("B12X_PCIE_RSAG_REGISTERED", "1")
+    runtime = _make_runtime(eager=True, max_size=64)
+    runtime.eager_buffer_bytes = 16
+    ext = runtime._ext
+    calls = []
+    inp = torch.arange(128, dtype=torch.bfloat16)
+
+    def fake_registered_rsag(tensor, *, out=None):
+        calls.append((int(tensor.data_ptr()), int(out.data_ptr())))
+        out.copy_(tensor)
+        return out
+
+    monkeypatch.setattr(runtime, "all_reduce_rsag", fake_registered_rsag)
+
+    assert runtime.should_allreduce(inp)
+    out = runtime.all_reduce(inp)
+
+    assert torch.equal(out, inp)
+    assert calls == [(int(inp.data_ptr()), int(out.data_ptr()))]
+    assert ext.all_reduce_calls == []
+    assert ext.all_reduce_rsag_buffered_calls == []
+
+
+def test_all_reduce_inplace_registered_rsag_bypasses_oneshot_max_size(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    monkeypatch.setenv("B12X_PCIE_INPLACE_RSAG", "1")
+    monkeypatch.setenv("B12X_PCIE_INPLACE_RSAG_REGISTERED", "1")
+    runtime = _make_runtime(eager=True, exchange_group=object(), max_size=64)
+    runtime.eager_buffer_bytes = 16
+    ext = runtime._ext
+    inp = torch.arange(128, dtype=torch.bfloat16)
+
+    runtime.register_tensor = lambda tensor: runtime.register_buffer((tensor.data_ptr(), 222))
+
+    assert runtime.should_allreduce_inplace(inp)
+    out = runtime.all_reduce_inplace(inp)
+
+    assert out is inp
+    assert ext.all_reduce_calls == []
+    assert ext.all_reduce_rsag_calls == [
+        (12345, inp.data_ptr(), inp.data_ptr(), 512, 36)
+    ]
+    assert ext.all_reduce_rsag_buffered_calls == []
+
+
+def test_all_reduce_inplace_registered_rsag_respects_explicit_max(monkeypatch):
+    monkeypatch.setenv("B12X_PCIE_RSAG_MIN_SIZE", "16")
+    monkeypatch.setenv("B12X_PCIE_INPLACE_RSAG", "1")
+    monkeypatch.setenv("B12X_PCIE_INPLACE_RSAG_REGISTERED", "1")
+    monkeypatch.setenv("B12X_PCIE_INPLACE_RSAG_MAX_SIZE", "128")
+    runtime = _make_runtime(eager=True, exchange_group=object(), max_size=64)
+    inp = torch.arange(128, dtype=torch.bfloat16)
+
+    assert not runtime.should_allreduce_inplace(inp)
+    with pytest.raises(ValueError, match="in-place RSAG requirements"):
+        runtime.all_reduce_inplace(inp)
+
+
 def test_should_allreduce_checks_device_dtype_size_alignment_and_contiguity():
     runtime = _make_runtime(max_size=16)
 
