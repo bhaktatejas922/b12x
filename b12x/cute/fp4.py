@@ -315,6 +315,28 @@ def ld_global_nc_u32(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def ld_global_nc_v2_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Load 64 bits (2 x uint32) from global memory via non-coherent cache (.nc)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def ld_global_nc_v4_u32(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
@@ -725,6 +747,26 @@ def atomic_add_global_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> Int3
 
 
 @dsl_user_op
+def red_add_global_release_i32(addr: Int64, val: Int32, *, loc=None, ip=None):
+    """No-return global int32 add with a GPU-scope release fence."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Int32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "fence.acq_rel.gpu;\n"
+        "red.relaxed.gpu.global.add.s32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def atomic_cas_global_i32(addr: Int64, compare: Int32, value: Int32, *, loc=None, ip=None) -> Int32:
     """Global memory int32 atomic compare-and-swap. Returns old value."""
     return Int32(
@@ -865,6 +907,25 @@ def ld_shared_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
     )
 
 
+
+@dsl_user_op
+def ld_shared_bf16_to_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
+    """Load a BF16 from shared memory at a 32-bit byte address and convert to FP32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int32(addr).ir_value(loc=loc, ip=ip)],
+            "{.reg .b16 tmp; ld.shared.b16 tmp, [$1]; cvt.f32.bf16 $0, tmp;}",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @dsl_user_op
 def st_shared_f32(addr: Int32, val: Float32, *, loc=None, ip=None):
     """Store float32 to shared memory at a 32-bit byte address."""
@@ -959,6 +1020,32 @@ def spin_wait_global_eq_i32(addr: Int64, expected: Int32, *, loc=None, ip=None):
         "  ld.global.acquire.gpu.s32 %val, [$0];\n"
         "  setp.eq.s32 %p0, %val, $1;\n"
         "  @%p0 bra spin_loop;\n"
+        "}",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def spin_wait_global_ge_i32(addr: Int64, target: Int32, *, loc=None, ip=None):
+    """Spin-wait until *addr >= target using acquire loads."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Int32(target).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        ".reg .pred %p0;\n"
+        ".reg .s32 %val;\n"
+        "spin_loop_ge:\n"
+        "  ld.global.acquire.gpu.s32 %val, [$0];\n"
+        "  setp.lt.s32 %p0, %val, $1;\n"
+        "  @%p0 bra spin_loop_ge;\n"
         "}",
         "l,r",
         has_side_effects=True,
@@ -2158,7 +2245,8 @@ def quant_dequant_2(
     v0: Float32, v1: Float32, sf_f32: Float32, eff_scale: Float32
 ) -> Tuple[Float32, Float32]:
     """Quantize-dequantize pair roundtrip through FP4."""
-    fp4_byte = cvt_fp32x2_to_e2m1x2(v0 / eff_scale, v1 / eff_scale)
+    inv_scale = Float32(1.0) / eff_scale
+    fp4_byte = cvt_fp32x2_to_e2m1x2(v0 * inv_scale, v1 * inv_scale)
     h2 = fp4_decode_2(fp4_byte)
     f0, f1 = f16x2_to_f32x2(h2)
     return f0 * sf_f32, f1 * sf_f32

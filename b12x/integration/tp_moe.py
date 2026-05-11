@@ -51,8 +51,9 @@ _NVFP4_BLOCK_SIZE = 16
 _RUNTIME_MEMREF_LIMIT = (1 << 31) - 1
 _LEVEL_TILE_M = 128
 _LEVEL_TILE_N = 128
+_W4A16_LEVEL_TILE_M = 32
 _W4A16_LEVEL_TILE_N = 64
-_DYNAMIC_SLICE_CHUNK = 2
+_DYNAMIC_SLICE_CHUNK = 1
 _LOGGER = logging.getLogger(__name__)
 _DSV4_SILU_DIRECT_HITS = 0
 _DSV4_SILU_DIRECT_LOGGED = False
@@ -408,6 +409,10 @@ def _dynamic_tile_n(quant_mode: str = "nvfp4") -> int:
     return _W4A16_LEVEL_TILE_N if _normalize_quant_mode(quant_mode) == "w4a16" else _LEVEL_TILE_N
 
 
+def _dynamic_tile_m(quant_mode: str = "nvfp4") -> int:
+    return _W4A16_LEVEL_TILE_M if _normalize_quant_mode(quant_mode) == "w4a16" else _LEVEL_TILE_M
+
+
 _WEIGHT_CACHE: Dict[Tuple[int, int, int], _WeightViews] = {}
 _MICRO_KERNEL_CACHE: Dict[Tuple, Tuple] = {}
 _STATIC_KERNEL_CACHE: Dict[Tuple, Tuple] = {}
@@ -418,8 +423,9 @@ _W4A16_ALPHA_CACHE: Dict[Tuple, torch.Tensor] = {}
 _MICRO_COMPACT_CUTOVER_PAIRS_DEFAULT = 20
 _MICRO_COMPACT_CUTOVER_PAIRS_MULTI_TOPK_DEFAULT = 80
 _STATIC_COMPACT_CUTOVER_PAIRS_DEFAULT = 640
+_W4A16_STATIC_COMPACT_CUTOVER_PAIRS_DEFAULT = 128
 _MICRO_COMPACT_CUTOVER_PAIRS_CACHE: int | None = None
-_STATIC_COMPACT_CUTOVER_PAIRS_CACHE: int | None = None
+_STATIC_COMPACT_CUTOVER_PAIRS_CACHE: Dict[str, int] = {}
 _DYNAMIC_MULTICTA_CACHE: bool | None = None
 _DYNAMIC_CHUNK_MULTIPLIER_CACHE: int | None = None
 _DYNAMIC_DOWN_SCALE_CACHE: bool | None = None
@@ -468,7 +474,7 @@ def clear_tp_moe_caches() -> None:
     _PLAIN_PARAM_CACHE.clear()
     _W4A16_ALPHA_CACHE.clear()
     _MICRO_COMPACT_CUTOVER_PAIRS_CACHE = None
-    _STATIC_COMPACT_CUTOVER_PAIRS_CACHE = None
+    _STATIC_COMPACT_CUTOVER_PAIRS_CACHE.clear()
     _DYNAMIC_MULTICTA_CACHE = None
     _DYNAMIC_CHUNK_MULTIPLIER_CACHE = None
     _DSV4_SILU_DIRECT_HITS = 0
@@ -490,19 +496,28 @@ def _first_env(*names: str) -> str | None:
     return None
 
 
-def _get_static_compact_cutover_pairs() -> int:
-    global _STATIC_COMPACT_CUTOVER_PAIRS_CACHE
-    if _STATIC_COMPACT_CUTOVER_PAIRS_CACHE is None:
-        cutover = _first_env(
+def _get_static_compact_cutover_pairs(quant_mode: str = "nvfp4") -> int:
+    quant_mode = _normalize_quant_mode(quant_mode)
+    cached = _STATIC_COMPACT_CUTOVER_PAIRS_CACHE.get(quant_mode)
+    if cached is None:
+        cutover_names = (
             "B12X_STATIC_COMPACT_CUTOVER_PAIRS",
             "B12X_DYNAMIC_STATIC_CUTOVER_PAIRS",
             "B12X_LEVEL10_STATIC_CUTOVER_PAIRS",
         )
+        if quant_mode == "w4a16":
+            cutover_names = ("B12X_W4A16_STATIC_COMPACT_CUTOVER_PAIRS", *cutover_names)
+        cutover = _first_env(*cutover_names)
         if cutover is None:
-            _STATIC_COMPACT_CUTOVER_PAIRS_CACHE = _STATIC_COMPACT_CUTOVER_PAIRS_DEFAULT
+            cached = (
+                _W4A16_STATIC_COMPACT_CUTOVER_PAIRS_DEFAULT
+                if quant_mode == "w4a16"
+                else _STATIC_COMPACT_CUTOVER_PAIRS_DEFAULT
+            )
         else:
-            _STATIC_COMPACT_CUTOVER_PAIRS_CACHE = max(0, int(cutover))
-    return _STATIC_COMPACT_CUTOVER_PAIRS_CACHE
+            cached = max(0, int(cutover))
+        _STATIC_COMPACT_CUTOVER_PAIRS_CACHE[quant_mode] = cached
+    return cached
 
 
 def _get_micro_compact_cutover_pairs() -> int:
@@ -688,22 +703,24 @@ def _safe_dynamic_max_rows_per_launch(
     active-expert envelope, so it reserves `E - 1` extra 128-row tiles in that
     large-row regime.
     """
+    tile_m = _dynamic_tile_m(quant_mode)
     rows_padded_limit = _dynamic_rows_padded_limit(k, quant_mode=quant_mode)
-    extra_rows = max(0, E - 1) * _LEVEL_TILE_M
+    extra_rows = max(0, E - 1) * tile_m
     safe_rows = rows_padded_limit - extra_rows
     if safe_rows <= 0:
-        return _LEVEL_TILE_M
-    return max(_LEVEL_TILE_M, safe_rows - (safe_rows % _LEVEL_TILE_M))
+        return tile_m
+    return max(tile_m, safe_rows - (safe_rows % tile_m))
 
 
 def _dynamic_rows_padded_limit(k: int, *, quant_mode: str = "nvfp4") -> int:
+    tile_m = _dynamic_tile_m(quant_mode)
     cols_pad_k = align_up(k // _NVFP4_BLOCK_SIZE, 4)
     input_cols = k if _normalize_quant_mode(quant_mode) == "w4a16" else k // 2
     rows_padded_limit = min(
         _RUNTIME_MEMREF_LIMIT // max(1, input_cols),
         _RUNTIME_MEMREF_LIMIT // max(1, cols_pad_k),
     )
-    return rows_padded_limit - (rows_padded_limit % _LEVEL_TILE_M)
+    return rows_padded_limit - (rows_padded_limit % tile_m)
 
 
 def _safe_dynamic_token_chunk(
@@ -714,9 +731,10 @@ def _safe_dynamic_token_chunk(
     quant_mode: str = "nvfp4",
 ) -> int:
     """Largest token chunk that fits the compact dynamic launch ABI."""
+    tile_m = _dynamic_tile_m(quant_mode)
     safe_rows = _safe_dynamic_max_rows_per_launch(E, k, n, quant_mode)
     max_tokens = max(1, safe_rows // max(1, num_topk))
-    while max_tokens > 1 and align_up(max_tokens * num_topk, _LEVEL_TILE_M) > safe_rows:
+    while max_tokens > 1 and align_up(max_tokens * num_topk, tile_m) > safe_rows:
         max_tokens -= 1
     return max_tokens
 
@@ -747,6 +765,7 @@ def _eager_dynamic_token_chunk_limit(
     quant_mode: str = "nvfp4",
 ) -> int:
     """Largest eager token chunk whose exact routed tile pool fits in one launch."""
+    tile_m = _dynamic_tile_m(quant_mode)
     rows_padded_limit = _dynamic_rows_padded_limit(k, quant_mode=quant_mode)
     tile_n = _dynamic_tile_n(quant_mode)
     total_tokens = topk_ids.shape[0]
@@ -754,9 +773,10 @@ def _eager_dynamic_token_chunk_limit(
         topk_ids,
         weight_E=weight_E,
         n=n,
+        tile_m=tile_m,
         tile_n=tile_n,
     )
-    if exact_tiles * _LEVEL_TILE_M <= rows_padded_limit:
+    if exact_tiles * tile_m <= rows_padded_limit:
         exact_limit = total_tokens
     else:
         lo = 1
@@ -768,9 +788,10 @@ def _eager_dynamic_token_chunk_limit(
                 topk_ids[:mid],
                 weight_E=weight_E,
                 n=n,
+                tile_m=tile_m,
                 tile_n=tile_n,
             )
-            if prefix_tiles * _LEVEL_TILE_M <= rows_padded_limit:
+            if prefix_tiles * tile_m <= rows_padded_limit:
                 exact_limit = mid
                 lo = mid + 1
             else:
@@ -797,10 +818,11 @@ def select_tp_moe_backend(
     *,
     num_tokens: int,
     num_topk: int,
+    quant_mode: str = "nvfp4",
 ) -> str:
     """Pick the fused MoE backend from the intrinsic routed workload shape."""
     routed_rows = num_tokens * num_topk
-    if routed_rows <= _get_static_compact_cutover_pairs():
+    if routed_rows <= _get_static_compact_cutover_pairs(quant_mode):
         return "static"
     return "dynamic"
 
@@ -809,10 +831,11 @@ def _dynamic_task_geometry(
     E: int,
     n: int,
     routed_rows: int,
+    tile_m: int = _LEVEL_TILE_M,
     tile_n: int = _LEVEL_TILE_N,
 ) -> tuple[int, int, int]:
     routed_rows = max(1, routed_rows)
-    base_m_tiles = align_up(routed_rows, _LEVEL_TILE_M) // _LEVEL_TILE_M
+    base_m_tiles = align_up(routed_rows, tile_m) // tile_m
     # At most one new physical tile is introduced per active expert beyond the
     # first, and the routed workload cannot touch more experts than routed rows.
     active_expert_upper_bound = min(E, routed_rows)
@@ -828,13 +851,14 @@ def _dynamic_task_geometry_from_routing(
     *,
     weight_E: int,
     n: int,
+    tile_m: int = _LEVEL_TILE_M,
     tile_n: int = _LEVEL_TILE_N,
 ) -> tuple[int, int, int]:
     flat_ids = topk_ids.reshape(-1)
     if flat_ids.dtype != torch.int64:
         flat_ids = flat_ids.to(torch.int64)
     counts = torch.bincount(flat_ids, minlength=weight_E)
-    tiles_per_expert = (counts + (_LEVEL_TILE_M - 1)) // _LEVEL_TILE_M
+    tiles_per_expert = (counts + (tile_m - 1)) // tile_m
     exact_tiles = max(1, int(tiles_per_expert.sum().item()))
     gate_tile_cnt = max(1, (n + tile_n - 1) // tile_n)
     slice_groups = max(1, (gate_tile_cnt + _DYNAMIC_SLICE_CHUNK - 1) // _DYNAMIC_SLICE_CHUNK)
@@ -1007,16 +1031,19 @@ def _plan_core_workspace(
         )
 
     if dynamic_physical_tiles is None or dynamic_task_capacity is None:
+        dynamic_tile_m = _dynamic_tile_m(quant_mode)
         dynamic_tiles, _, dynamic_max_tasks = _dynamic_task_geometry(
             state_E,
             n,
             routed_rows,
+            tile_m=dynamic_tile_m,
             tile_n=_dynamic_tile_n(quant_mode),
         )
     else:
         dynamic_tiles = dynamic_physical_tiles
         dynamic_max_tasks = dynamic_task_capacity
-    dynamic_rows_padded = dynamic_tiles * _LEVEL_TILE_M
+        dynamic_tile_m = _dynamic_tile_m(quant_mode)
+    dynamic_rows_padded = dynamic_tiles * dynamic_tile_m
     packed_input_shape = (1, dynamic_rows_padded, k // 2)
     packed_input_dtype = torch.uint8
     if quant_mode == "w4a16":
@@ -1377,15 +1404,17 @@ def _resolve_workspace_layout(
     num_tokens: int,
     weight_E: int,
     num_topk: int,
+    quant_mode: str = "nvfp4",
 ) -> tuple[str, int, int]:
     routed_rows = num_tokens * num_topk
     implementation = select_tp_moe_backend(
         num_tokens=num_tokens,
         num_topk=num_topk,
+        quant_mode=quant_mode,
     )
     if implementation == "static":
         return implementation, max(1, routed_rows), max(1, routed_rows)
-    return implementation, weight_E, ((routed_rows + 127) // 128) * 128
+    return implementation, weight_E, align_up(routed_rows, _dynamic_tile_m(quant_mode))
 
 
 def _make_workspace_plan(
@@ -1407,11 +1436,13 @@ def _make_workspace_plan(
         num_tokens=num_tokens,
         weight_E=weight_E,
         num_topk=num_topk,
+        quant_mode=quant_mode,
     )
     dynamic_physical_tiles = None
     dynamic_task_capacity = None
     max_tokens_per_launch = num_tokens
     if implementation == "dynamic":
+        dynamic_tile_m = _dynamic_tile_m(quant_mode)
         dynamic_tile_n = _dynamic_tile_n(quant_mode)
         if eager_exact_dynamic:
             if topk_ids is None:
@@ -1420,6 +1451,7 @@ def _make_workspace_plan(
                 topk_ids,
                 weight_E=weight_E,
                 n=n,
+                tile_m=dynamic_tile_m,
                 tile_n=dynamic_tile_n,
             )
             max_tokens_per_launch = _eager_dynamic_token_chunk_limit(
@@ -1435,6 +1467,7 @@ def _make_workspace_plan(
                 state_E,
                 n,
                 routed_rows,
+                tile_m=dynamic_tile_m,
                 tile_n=dynamic_tile_n,
             )
             max_tokens_per_launch = _dynamic_token_chunk_limit(
@@ -1861,7 +1894,7 @@ def plan_tp_moe_arena_layout(
         core_token_counts = tuple(max(int(token_count), 1) for token_count in core_token_counts)
         if max_tokens not in core_token_counts:
             core_token_counts = (max_tokens, *core_token_counts)
-    static_cutover_pairs = _get_static_compact_cutover_pairs()
+    static_cutover_pairs = _get_static_compact_cutover_pairs(quant_mode)
     max_static_tokens = static_cutover_pairs // num_topk
     if max_static_tokens >= 1:
         static_boundary_tokens = min(max_tokens, max_static_tokens)
@@ -2601,21 +2634,23 @@ def _get_dynamic_kernel(
     mac_override: int | None = None,
     activation: str = "silu",
     quant_mode: str = "nvfp4",
+    share_input_across_experts: bool = False,
 ):
     quant_mode = _normalize_quant_mode(quant_mode)
+    share_input_across_experts = bool(share_input_across_experts and quant_mode == "nvfp4")
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     sf_vec_size = 16
     mac = mac_override if mac_override is not None else _get_impl_mac("dynamic")
     dynamic_down_scale = False if quant_mode == "w4a16" else _dynamic_down_scale_enabled()
     mma_tiler_mn = (
-        _LEVEL_TILE_M,
+        _dynamic_tile_m(quant_mode),
         _dynamic_tile_n(quant_mode),
     )
 
     global _LAST_KERNEL
     cache_key = (
         quant_mode, "dynamic", E, k, n, num_topk, mac, mma_tiler_mn, topk_ids_dtype,
-        fast_math, activation, dynamic_down_scale,
+        fast_math, activation, dynamic_down_scale, share_input_across_experts,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -2630,7 +2665,7 @@ def _get_dynamic_kernel(
             _LAST_KERNEL = (cache_key, cached)
             return cached
 
-    weight_dtype = cutlass.Float4E2M1FN
+    weight_dtype = cutlass.Uint8 if quant_mode == "w4a16" else cutlass.Float4E2M1FN
     a_scratch_dtype = cutlass.BFloat16 if quant_mode == "w4a16" else weight_dtype
     sf_dtype = cutlass.Float8E4M3FN
     a_dtype = cutlass.BFloat16
@@ -2642,6 +2677,8 @@ def _get_dynamic_kernel(
         fast_math=fast_math,
         dynamic_down_scale=dynamic_down_scale,
     )
+    if quant_mode == "nvfp4":
+        kernel_kwargs["share_input_across_experts"] = share_input_across_experts
     kernel = activation_spec.make_dynamic_kernel(**kernel_kwargs)
     launch = _DynamicMoELaunch(kernel, k=k, num_topk=num_topk)
 
@@ -2689,12 +2726,14 @@ def _get_dynamic_kernel(
     task_valid_rows_fake = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
     tile_write_count_fake = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
     w1_n = activation_spec.w1_rows(n)
+    w1_fake_cols = k // 2 if quant_mode == "w4a16" else k
+    w2_fake_cols = n // 2 if quant_mode == "w4a16" else n
     b_w13_fake = cute.runtime.make_fake_compact_tensor(
-        weight_dtype, (w1_n, k, E), stride_order=(1, 0, 2), assumed_align=16,
+        weight_dtype, (w1_n, w1_fake_cols, E), stride_order=(1, 0, 2), assumed_align=16,
     )
     sfb_w13_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     b_down_fake = cute.runtime.make_fake_compact_tensor(
-        weight_dtype, (k, n, E), stride_order=(1, 0, 2), assumed_align=16,
+        weight_dtype, (k, w2_fake_cols, E), stride_order=(1, 0, 2), assumed_align=16,
     )
     sfb_down_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     row_counts_fake = cute.runtime.make_fake_compact_tensor(
@@ -3097,6 +3136,7 @@ def _launch_dynamic(
     stream,
     activation: str = "silu",
     quant_mode: str = "nvfp4",
+    share_input_across_experts: bool = False,
 ) -> None:
     quant_mode = _normalize_quant_mode(quant_mode)
     effective_mac = _get_impl_mac("dynamic", routed_rows=routed_rows)
@@ -3109,6 +3149,7 @@ def _launch_dynamic(
         mac_override=effective_mac,
         activation=activation,
         quant_mode=quant_mode,
+        share_input_across_experts=share_input_across_experts,
     )
     _prepare_workspace_for_launch(workspace)
     _gptr = lambda dtype, t, align=16: make_ptr(dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
@@ -3141,7 +3182,7 @@ def _launch_dynamic(
         _gptr(cutlass.Int32, workspace.token_map, 4),
         _gptr(cutlass.Float32, workspace.token_weights, 4),
         m, max_rows,
-        workspace.physical_tiles_capacity * _LEVEL_TILE_M,
+        workspace.physical_tiles_capacity * _dynamic_tile_m(quant_mode),
         workspace.task_capacity,
         workspace.physical_tiles_capacity,
         mac, stream,
@@ -3558,6 +3599,7 @@ def b12x_moe_fp4(
             stream=stream,
             activation=activation,
             quant_mode=quant_mode,
+            share_input_across_experts=(quant_mode == "nvfp4" and a1_gscale.numel() == 1),
         )
     else:
         _launch_compact_static(
