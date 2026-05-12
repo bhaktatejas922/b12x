@@ -290,6 +290,7 @@ def make_launch(
     candidate_static_vector_scatter_width16: bool,
     candidate_static_share_gated_smem: bool,
     candidate_static_mma_regs: int | None,
+    candidate_static_exact_mma_m_tiles: bool,
     candidate_dsv4_small_m_tile: bool,
     candidate_dsv4_hot_token_reduce: bool,
 ) -> Callable[[], torch.Tensor]:
@@ -333,6 +334,8 @@ def make_launch(
                 stack.enter_context(_env("B12X_STATIC_SHARE_GATED_SMEM", "1"))
             if direct and candidate_static_mma_regs is not None:
                 stack.enter_context(_env("B12X_STATIC_MMA_REGS", str(candidate_static_mma_regs)))
+            if direct and candidate_static_exact_mma_m_tiles:
+                stack.enter_context(_env("B12X_STATIC_EXACT_MMA_M_TILES", "1"))
             if direct and candidate_dsv4_small_m_tile:
                 stack.enter_context(_env("B12X_MOE_DSV4_SMALL_M_TILE", "1"))
             if direct and candidate_dsv4_hot_token_reduce:
@@ -372,6 +375,7 @@ def candidate_changes_backend_plan(args: argparse.Namespace) -> bool:
         or args.candidate_static_vector_scatter_width16
         or args.candidate_static_share_gated_smem
         or args.candidate_static_mma_regs is not None
+        or args.candidate_static_exact_mma_m_tiles
         or args.candidate_dsv4_small_m_tile
         or args.candidate_dsv4_hot_token_reduce
         or args.candidate_quant_mode != "nvfp4"
@@ -449,6 +453,7 @@ def benchmark_shape(
         candidate_static_vector_scatter_width16=False,
         candidate_static_share_gated_smem=False,
         candidate_static_mma_regs=None,
+        candidate_static_exact_mma_m_tiles=False,
         candidate_dsv4_small_m_tile=False,
         candidate_dsv4_hot_token_reduce=False,
     )
@@ -468,6 +473,7 @@ def benchmark_shape(
         candidate_static_vector_scatter_width16=args.candidate_static_vector_scatter_width16,
         candidate_static_share_gated_smem=args.candidate_static_share_gated_smem,
         candidate_static_mma_regs=args.candidate_static_mma_regs,
+        candidate_static_exact_mma_m_tiles=args.candidate_static_exact_mma_m_tiles,
         candidate_dsv4_small_m_tile=args.candidate_dsv4_small_m_tile,
         candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
     )
@@ -524,6 +530,7 @@ def benchmark_shape(
         or args.candidate_static_vector_scatter_width16
         or args.candidate_static_share_gated_smem
         or args.candidate_static_mma_regs is not None
+        or args.candidate_static_exact_mma_m_tiles
         or args.candidate_dsv4_small_m_tile
         or args.candidate_dsv4_hot_token_reduce
     )
@@ -570,6 +577,7 @@ def profile_direct_eager_shape(
         candidate_static_vector_scatter_width16=args.candidate_static_vector_scatter_width16,
         candidate_static_share_gated_smem=args.candidate_static_share_gated_smem,
         candidate_static_mma_regs=args.candidate_static_mma_regs,
+        candidate_static_exact_mma_m_tiles=args.candidate_static_exact_mma_m_tiles,
         candidate_dsv4_small_m_tile=args.candidate_dsv4_small_m_tile,
         candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
     )
@@ -795,6 +803,14 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help="Set B12X_STATIC_MMA_REGS only for the candidate static leg.",
+    )
+    parser.add_argument(
+        "--candidate-static-exact-mma-m-tiles",
+        action="store_true",
+        help=(
+            "Set B12X_STATIC_EXACT_MMA_M_TILES=1 only for the candidate "
+            "static leg; diagnostic for tile-M row mapping in gated SiLU."
+        ),
     )
     parser.add_argument(
         "--candidate-dsv4-small-m-tile",

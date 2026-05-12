@@ -334,7 +334,8 @@ class _ActivationKernelSpec:
 
     def make_static_kernel(self, *, num_topk: int, **kernel_kwargs):
         if self.is_gated:
-            kernel_kwargs["exact_mma_m_tiles"] = (num_topk == 1)
+            requested_exact_m_tiles = bool(kernel_kwargs.get("exact_mma_m_tiles", False))
+            kernel_kwargs["exact_mma_m_tiles"] = requested_exact_m_tiles or (num_topk == 1)
         return self.static_kernel_cls(**kernel_kwargs)
 
     def make_dynamic_kernel(self, **kernel_kwargs):
@@ -2357,6 +2358,10 @@ def _get_static_kernel(
         mma_register_requirement = int(mma_register_requirement_env)
         if mma_register_requirement <= 0:
             raise ValueError("B12X_STATIC_MMA_REGS must be positive")
+    exact_mma_m_tiles = quant_mode != "w4a16" and _env_flag(
+        "B12X_STATIC_EXACT_MMA_M_TILES",
+        default=False,
+    )
     if quant_mode != "w4a16" and num_topk > 1:
         mma_tiler_mn = _select_micro_mma_tiler_mn(routed_rows, n, resident_clusters=mac)
 
@@ -2367,6 +2372,7 @@ def _get_static_kernel(
         single_token, share_input_across_experts, share_expert_scales,
         dynamic_down_scale, vectorized_scatter, vectorized_scatter_width16,
         assume_hot_routes, force_share_gated_smem, mma_register_requirement,
+        exact_mma_m_tiles,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -2393,6 +2399,7 @@ def _get_static_kernel(
         dynamic_down_scale=dynamic_down_scale,
         force_share_gated_smem=force_share_gated_smem,
         mma_register_requirement=mma_register_requirement,
+        exact_mma_m_tiles=exact_mma_m_tiles,
         single_token=single_token,
         share_input_across_experts=share_input_across_experts,
         share_expert_scales=share_expert_scales,
