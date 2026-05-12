@@ -1,0 +1,98 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "active_experts": 16,
+    "alpha": 1.0,
+    "batch_sizes": [
+      64
+    ],
+    "block_scale": 0.25,
+    "direct_max_m": 8,
+    "experts": 256,
+    "fc2_tile_mn": [
+      64,
+      128
+    ],
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 3,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 512.0,
+    "min_phase2_vs_full_speedup": 1.15,
+    "output": "benchmarks/results/dsv4_moe_fc2_grouped_dense_owner_m64_smoke_noflush_20260512.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "active_pool",
+    "routing_tile_tokens": 4,
+    "scatter_threads": 256,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_fc2_grouped_dense_owner_m64_smoke_noflush_20260512.tsv",
+    "warmup": 1,
+    "weight_scale": 0.25
+  },
+  "benchmark": "dsv4_moe_fc2_grouped_dense_phase2_gate",
+  "notes": "This measures grouped dense FP4 FC2 plus either one routed atomic scatter or a token-output-owned route reduction. It still writes the FC2 down_out tensor to global memory, so owner_phase2 is a stepping-stone gate for a fused FC2+route-reduce kernel rather than a production candidate by itself. It excludes FC1 activation materialization, so it must beat the full fused MoE incumbent by a large margin before any production split is justified.",
+  "rows": [
+    {
+      "active_experts": 16,
+      "dense_plus_owner_us": 22.880000062286854,
+      "dense_plus_scatter_us": 30.943999998271465,
+      "full_moe": {
+        "median_us": 68.03199648857117,
+        "min_us": 67.1359971165657,
+        "p90_us": 70.91200351715088
+      },
+      "grouped_fc2_only": {
+        "median_us": 11.839999817311764,
+        "min_us": 10.944000445306301,
+        "p90_us": 13.439999893307686
+      },
+      "grouped_fc2_owner": {
+        "median_us": 16.79999940097332,
+        "min_us": 16.607999801635742,
+        "p90_us": 21.95199951529503
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 25.34399926662445,
+        "min_us": 25.312000885605812,
+        "p90_us": 31.42400085926056
+      },
+      "max_rows_per_expert": 24,
+      "owner_correctness": {
+        "cosine": 0.9999998807907104,
+        "finite": true,
+        "max_abs": 0.015625,
+        "mean_abs": 1.6764012400471984e-07,
+        "passed": true,
+        "rmse": 4.6422490413533524e-05
+      },
+      "owner_phase2_vs_atomic_phase2_speedup": 1.5085714387082734,
+      "owner_phase2_vs_full_speedup": 4.049523744901425,
+      "owner_promotion_candidate": true,
+      "phase2_vs_full_speedup": 2.6843433734691824,
+      "promotion_candidate": true,
+      "routed_owner_only": {
+        "median_us": 11.04000024497509,
+        "min_us": 10.784000158309937,
+        "p90_us": 12.671999633312225
+      },
+      "routed_scatter_only": {
+        "median_us": 19.1040001809597,
+        "min_us": 18.880000337958336,
+        "p90_us": 21.47199958562851
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999924898147583,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.003622444812208414,
+        "passed": true,
+        "rmse": 0.006542929448187351
+      },
+      "tokens": 64
+    }
+  ]
+}

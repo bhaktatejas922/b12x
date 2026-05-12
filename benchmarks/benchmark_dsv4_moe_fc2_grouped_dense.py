@@ -92,12 +92,19 @@ class Row:
     max_rows_per_expert: int
     full_moe: Timing
     grouped_fc2_scatter: Timing
+    grouped_fc2_owner: Timing
     grouped_fc2_only: Timing
     routed_scatter_only: Timing
+    routed_owner_only: Timing
     phase2_vs_full_speedup: float
+    owner_phase2_vs_full_speedup: float
+    owner_phase2_vs_atomic_phase2_speedup: float
     dense_plus_scatter_us: float
+    dense_plus_owner_us: float
     scatter_correctness: Correctness
+    owner_correctness: Correctness
     promotion_candidate: bool
+    owner_promotion_candidate: bool
 
 
 def _summarize(values: list[float]) -> Timing:
@@ -117,12 +124,13 @@ def _routing_plan(
     active_experts: int,
     seed: int,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     token_slots = torch.arange(tokens, dtype=torch.int32, device=device)[:, None]
     topk_slots = torch.arange(topk, dtype=torch.int32, device=device)[None, :]
     topk_ids = (token_slots * topk + topk_slots + int(seed)) % int(active_experts)
     logits = torch.randn(tokens, topk, dtype=torch.float32, device=device)
     topk_weights = torch.softmax(logits, dim=-1).contiguous()
+    route_rows = torch.empty_like(topk_ids)
 
     row_counts = torch.zeros(active_experts, dtype=torch.int32, device=device)
     counts = torch.bincount(topk_ids.reshape(-1).to(torch.int64), minlength=active_experts)
@@ -136,14 +144,19 @@ def _routing_plan(
     write_rows = [0 for _ in range(active_experts)]
     token_map_cpu = torch.zeros((active_experts, max_rows), dtype=torch.int32)
     token_weights_cpu = torch.zeros((active_experts, max_rows), dtype=torch.float32)
+    route_rows_cpu = torch.zeros((tokens, topk), dtype=torch.int32)
     for pair_idx, expert_idx in enumerate(ids_cpu):
         row = write_rows[int(expert_idx)]
         write_rows[int(expert_idx)] += 1
-        token_map_cpu[int(expert_idx), row] = pair_idx // topk
+        token = pair_idx // topk
+        slot = pair_idx - token * topk
+        token_map_cpu[int(expert_idx), row] = token
         token_weights_cpu[int(expert_idx), row] = float(weights_cpu[pair_idx])
+        route_rows_cpu[token, slot] = row
     token_map.copy_(token_map_cpu.to(device=device, non_blocking=True))
     token_weights.copy_(token_weights_cpu.to(device=device, non_blocking=True))
-    return row_counts, token_map, token_weights, topk_weights
+    route_rows.copy_(route_rows_cpu.to(device=device, non_blocking=True))
+    return row_counts, token_map, token_weights, topk_ids.contiguous(), route_rows.contiguous(), topk_weights
 
 
 class RoutedScatterBench:
@@ -232,6 +245,94 @@ class RoutedScatterBench:
             idx += stride
 
 
+class RoutedOutputOwnerBench:
+    def __init__(
+        self,
+        *,
+        tokens: int,
+        hidden: int,
+        topk: int,
+        threads: int,
+    ):
+        if hidden % 8 != 0:
+            raise ValueError("hidden must be divisible by 8")
+        self.tokens = int(tokens)
+        self.hidden = int(hidden)
+        self.topk = int(topk)
+        self.threads = int(threads)
+        self.vectors_per_row = hidden // 8
+        self.total_vectors = tokens * self.vectors_per_row
+
+    @cute.jit
+    def __call__(
+        self,
+        down: cute.Tensor,
+        route_experts: cute.Tensor,
+        route_rows: cute.Tensor,
+        route_weights: cute.Tensor,
+        output: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        grid_x = cute.ceil_div(self.total_vectors, self.threads)
+        self.kernel(down, route_experts, route_rows, route_weights, output).launch(
+            grid=(grid_x, 1, 1),
+            block=[self.threads, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        down: cute.Tensor,
+        route_experts: cute.Tensor,
+        route_rows: cute.Tensor,
+        route_weights: cute.Tensor,
+        output: cute.Tensor,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim_x, _, _ = cute.arch.grid_dim()
+        idx = Int32(bidx) * Int32(self.threads) + Int32(tidx)
+        stride = Int32(gdim_x) * Int32(self.threads)
+        vectors_per_row = Int32(self.vectors_per_row)
+
+        while idx < Int32(self.total_vectors):
+            token = idx // vectors_per_row
+            vector_col = idx - token * vectors_per_row
+            col = vector_col * Int32(8)
+
+            acc0 = cutlass.Float32(0.0)
+            acc1 = cutlass.Float32(0.0)
+            acc2 = cutlass.Float32(0.0)
+            acc3 = cutlass.Float32(0.0)
+            acc4 = cutlass.Float32(0.0)
+            acc5 = cutlass.Float32(0.0)
+            acc6 = cutlass.Float32(0.0)
+            acc7 = cutlass.Float32(0.0)
+            for slot in cutlass.range_constexpr(self.topk):
+                expert_idx = route_experts[token, slot].to(Int32)
+                row = route_rows[token, slot].to(Int32)
+                weight = route_weights[token, slot].to(cutlass.Float32)
+                acc0 += weight * cutlass.Float32(down[row, col, expert_idx])
+                acc1 += weight * cutlass.Float32(down[row, col + Int32(1), expert_idx])
+                acc2 += weight * cutlass.Float32(down[row, col + Int32(2), expert_idx])
+                acc3 += weight * cutlass.Float32(down[row, col + Int32(3), expert_idx])
+                acc4 += weight * cutlass.Float32(down[row, col + Int32(4), expert_idx])
+                acc5 += weight * cutlass.Float32(down[row, col + Int32(5), expert_idx])
+                acc6 += weight * cutlass.Float32(down[row, col + Int32(6), expert_idx])
+                acc7 += weight * cutlass.Float32(down[row, col + Int32(7), expert_idx])
+
+            output[token, col] = acc0.to(cutlass.BFloat16)
+            output[token, col + Int32(1)] = acc1.to(cutlass.BFloat16)
+            output[token, col + Int32(2)] = acc2.to(cutlass.BFloat16)
+            output[token, col + Int32(3)] = acc3.to(cutlass.BFloat16)
+            output[token, col + Int32(4)] = acc4.to(cutlass.BFloat16)
+            output[token, col + Int32(5)] = acc5.to(cutlass.BFloat16)
+            output[token, col + Int32(6)] = acc6.to(cutlass.BFloat16)
+            output[token, col + Int32(7)] = acc7.to(cutlass.BFloat16)
+            idx += stride
+
+
 def _compile_scatter(
     *,
     tokens: int,
@@ -258,6 +359,35 @@ def _compile_scatter(
         _to_cute_tensor(row_counts, cutlass.Int32),
         _to_cute_tensor(token_map, cutlass.Int32),
         _to_cute_tensor(token_weights, cutlass.Float32),
+        _to_cute_tensor(output, cutlass.BFloat16),
+        current_cuda_stream(),
+    )
+
+
+def _compile_owner(
+    *,
+    tokens: int,
+    hidden: int,
+    topk: int,
+    threads: int,
+    down: torch.Tensor,
+    route_experts: torch.Tensor,
+    route_rows: torch.Tensor,
+    route_weights: torch.Tensor,
+    output: torch.Tensor,
+):
+    bench = RoutedOutputOwnerBench(
+        tokens=tokens,
+        hidden=hidden,
+        topk=topk,
+        threads=threads,
+    )
+    return cute.compile(
+        bench,
+        _to_cute_tensor(down, cutlass.BFloat16),
+        _to_cute_tensor(route_experts, cutlass.Int32),
+        _to_cute_tensor(route_rows, cutlass.Int32),
+        _to_cute_tensor(route_weights, cutlass.Float32),
         _to_cute_tensor(output, cutlass.BFloat16),
         current_cuda_stream(),
     )
@@ -344,7 +474,7 @@ def _benchmark_full_moe(tokens: int, *, args: argparse.Namespace, device: torch.
 
 def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.device, l2_flush) -> Row:
     torch.manual_seed(int(args.seed) + tokens)
-    row_counts, token_map, token_weights, _ = _routing_plan(
+    row_counts, token_map, token_weights, route_experts, route_rows, route_weights = _routing_plan(
         tokens=tokens,
         topk=DSV4_TOPK,
         active_experts=args.active_experts,
@@ -369,6 +499,7 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
 
     down_out = torch.empty((max_rows, DSV4_HIDDEN, args.active_experts), dtype=torch.bfloat16, device=device)
     scatter_out = torch.empty((tokens, DSV4_HIDDEN), dtype=torch.bfloat16, device=device)
+    owner_out = torch.empty_like(scatter_out)
     scatter_compiled = _compile_scatter(
         tokens=tokens,
         hidden=DSV4_HIDDEN,
@@ -380,6 +511,17 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
         token_map=token_map,
         token_weights=token_weights,
         output=scatter_out,
+    )
+    owner_compiled = _compile_owner(
+        tokens=tokens,
+        hidden=DSV4_HIDDEN,
+        topk=DSV4_TOPK,
+        threads=args.scatter_threads,
+        down=down_out,
+        route_experts=route_experts,
+        route_rows=route_rows,
+        route_weights=route_weights,
+        output=owner_out,
     )
 
     def phase2_launch():
@@ -401,6 +543,27 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
             _to_cute_tensor(token_map, cutlass.Int32),
             _to_cute_tensor(token_weights, cutlass.Float32),
             _to_cute_tensor(scatter_out, cutlass.BFloat16),
+            current_cuda_stream(),
+        )
+
+    def phase2_owner_launch():
+        dense_gemm(
+            (activated_fp4, activated_sf),
+            (w2_fp4, w2_sf),
+            out=down_out,
+            alpha=alpha,
+            ab_dtype="float4_e2m1fn",
+            sf_dtype="float8_e4m3fn",
+            c_dtype="bfloat16",
+            sf_vec_size=16,
+            mma_tiler_mn=tuple(args.fc2_tile_mn),
+        )
+        owner_compiled(
+            _to_cute_tensor(down_out, cutlass.BFloat16),
+            _to_cute_tensor(route_experts, cutlass.Int32),
+            _to_cute_tensor(route_rows, cutlass.Int32),
+            _to_cute_tensor(route_weights, cutlass.Float32),
+            _to_cute_tensor(owner_out, cutlass.BFloat16),
             current_cuda_stream(),
         )
 
@@ -428,8 +591,19 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
             current_cuda_stream(),
         )
 
+    def owner_only_launch():
+        owner_compiled(
+            _to_cute_tensor(down_out, cutlass.BFloat16),
+            _to_cute_tensor(route_experts, cutlass.Int32),
+            _to_cute_tensor(route_rows, cutlass.Int32),
+            _to_cute_tensor(route_weights, cutlass.Float32),
+            _to_cute_tensor(owner_out, cutlass.BFloat16),
+            current_cuda_stream(),
+        )
+
     # Warm compile/cache before measuring either graph.
     phase2_launch()
+    phase2_owner_launch()
     torch.cuda.synchronize()
     scatter_correctness = _scatter_correctness(
         down_out,
@@ -439,7 +613,16 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
         scatter_out,
         threshold=args.max_abs_threshold,
     )
+    owner_correctness = _scatter_correctness(
+        down_out,
+        row_counts,
+        token_map,
+        token_weights,
+        owner_out,
+        threshold=args.max_abs_threshold,
+    )
     phase2 = _time_graph(phase2_launch, warmup=args.warmup, iters=args.iters, l2_flush=l2_flush)
+    phase2_owner = _time_graph(phase2_owner_launch, warmup=args.warmup, iters=args.iters, l2_flush=l2_flush)
     fc2_only = _time_graph(fc2_only_launch, warmup=args.warmup, iters=args.iters, l2_flush=l2_flush)
     scatter_only = _time_graph(
         scatter_only_launch,
@@ -447,11 +630,24 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
         iters=args.iters,
         l2_flush=l2_flush,
     )
+    owner_only = _time_graph(
+        owner_only_launch,
+        warmup=args.warmup,
+        iters=args.iters,
+        l2_flush=l2_flush,
+    )
     full_moe = _benchmark_full_moe(tokens, args=args, device=device, l2_flush=l2_flush)
     speedup = full_moe.median_us / phase2.median_us
+    owner_speedup = full_moe.median_us / phase2_owner.median_us
+    owner_vs_atomic_speedup = phase2.median_us / phase2_owner.median_us
     promotion_candidate = bool(
         scatter_correctness.passed
         and speedup >= float(args.min_phase2_vs_full_speedup)
+    )
+    owner_promotion_candidate = bool(
+        owner_correctness.passed
+        and owner_speedup >= float(args.min_phase2_vs_full_speedup)
+        and owner_vs_atomic_speedup > 1.0
     )
     return Row(
         tokens=tokens,
@@ -459,12 +655,19 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
         max_rows_per_expert=max_rows,
         full_moe=full_moe,
         grouped_fc2_scatter=phase2,
+        grouped_fc2_owner=phase2_owner,
         grouped_fc2_only=fc2_only,
         routed_scatter_only=scatter_only,
+        routed_owner_only=owner_only,
         phase2_vs_full_speedup=speedup,
+        owner_phase2_vs_full_speedup=owner_speedup,
+        owner_phase2_vs_atomic_phase2_speedup=owner_vs_atomic_speedup,
         dense_plus_scatter_us=fc2_only.median_us + scatter_only.median_us,
+        dense_plus_owner_us=fc2_only.median_us + owner_only.median_us,
         scatter_correctness=scatter_correctness,
+        owner_correctness=owner_correctness,
         promotion_candidate=promotion_candidate,
+        owner_promotion_candidate=owner_promotion_candidate,
     )
 
 
@@ -476,14 +679,23 @@ def write_tsv(path: pathlib.Path, rows: list[Row]) -> None:
         "max_rows_per_expert",
         "full_moe_median_us",
         "phase2_median_us",
+        "owner_phase2_median_us",
         "fc2_only_median_us",
         "scatter_only_median_us",
+        "owner_only_median_us",
         "dense_plus_scatter_us",
+        "dense_plus_owner_us",
         "phase2_vs_full_speedup",
+        "owner_phase2_vs_full_speedup",
+        "owner_vs_atomic_phase2_speedup",
         "max_abs",
+        "owner_max_abs",
         "rmse",
+        "owner_rmse",
         "cosine",
+        "owner_cosine",
         "promotion_candidate",
+        "owner_promotion_candidate",
     )
     lines = ["\t".join(headers)]
     for row in rows:
@@ -495,14 +707,23 @@ def write_tsv(path: pathlib.Path, rows: list[Row]) -> None:
                     str(row.max_rows_per_expert),
                     f"{row.full_moe.median_us:.3f}",
                     f"{row.grouped_fc2_scatter.median_us:.3f}",
+                    f"{row.grouped_fc2_owner.median_us:.3f}",
                     f"{row.grouped_fc2_only.median_us:.3f}",
                     f"{row.routed_scatter_only.median_us:.3f}",
+                    f"{row.routed_owner_only.median_us:.3f}",
                     f"{row.dense_plus_scatter_us:.3f}",
+                    f"{row.dense_plus_owner_us:.3f}",
                     f"{row.phase2_vs_full_speedup:.6f}",
+                    f"{row.owner_phase2_vs_full_speedup:.6f}",
+                    f"{row.owner_phase2_vs_atomic_phase2_speedup:.6f}",
                     f"{row.scatter_correctness.max_abs:.8f}",
+                    f"{row.owner_correctness.max_abs:.8f}",
                     f"{row.scatter_correctness.rmse:.8f}",
+                    f"{row.owner_correctness.rmse:.8f}",
                     f"{row.scatter_correctness.cosine:.10f}",
+                    f"{row.owner_correctness.cosine:.10f}",
                     str(row.promotion_candidate),
+                    str(row.owner_promotion_candidate),
                 )
             )
         )
@@ -548,13 +769,20 @@ def print_row(row: Row) -> None:
         f"M={row.tokens:>2} "
         f"full={row.full_moe.median_us:8.1f}us "
         f"phase2={row.grouped_fc2_scatter.median_us:8.1f}us "
+        f"owner_phase2={row.grouped_fc2_owner.median_us:8.1f}us "
         f"fc2={row.grouped_fc2_only.median_us:8.1f}us "
         f"scatter={row.routed_scatter_only.median_us:8.1f}us "
+        f"owner={row.routed_owner_only.median_us:8.1f}us "
         f"speedup={row.phase2_vs_full_speedup:5.3f}x "
+        f"owner_speedup={row.owner_phase2_vs_full_speedup:5.3f}x "
+        f"owner/atomic={row.owner_phase2_vs_atomic_phase2_speedup:5.3f}x "
         f"maxR={row.max_rows_per_expert:>2} "
         f"max_abs={row.scatter_correctness.max_abs:.6f} "
+        f"owner_max_abs={row.owner_correctness.max_abs:.6f} "
         f"cos={row.scatter_correctness.cosine:.6f} "
-        f"promote={row.promotion_candidate}"
+        f"owner_cos={row.owner_correctness.cosine:.6f} "
+        f"promote={row.promotion_candidate} "
+        f"owner_promote={row.owner_promotion_candidate}"
     )
 
 
@@ -575,9 +803,13 @@ def main() -> int:
             for key, value in vars(args).items()
         },
         "notes": (
-            "This measures grouped dense FP4 FC2 plus one routed scatter. It excludes "
-            "FC1 activation materialization, so it must beat the full fused MoE "
-            "incumbent by a large margin before any production split is justified."
+            "This measures grouped dense FP4 FC2 plus either one routed atomic "
+            "scatter or a token-output-owned route reduction. It still writes "
+            "the FC2 down_out tensor to global memory, so owner_phase2 is a "
+            "stepping-stone gate for a fused FC2+route-reduce kernel rather "
+            "than a production candidate by itself. It excludes FC1 activation "
+            "materialization, so it must beat the full fused MoE incumbent by "
+            "a large margin before any production split is justified."
         ),
         "rows": [asdict(row) for row in rows],
     }

@@ -1,0 +1,2 @@
+tokens	active_experts	max_rows_per_expert	full_moe_median_us	phase2_median_us	owner_phase2_median_us	fc2_only_median_us	scatter_only_median_us	owner_only_median_us	dense_plus_scatter_us	dense_plus_owner_us	phase2_vs_full_speedup	owner_phase2_vs_full_speedup	owner_vs_atomic_phase2_speedup	max_abs	owner_max_abs	rmse	owner_rmse	cosine	owner_cosine	promotion_candidate	owner_promotion_candidate
+64	16	24	68.032	25.344	16.800	11.840	19.104	11.040	30.944	22.880	2.684343	4.049524	1.508571	0.06250000	0.01562500	0.00654293	0.00004642	0.9999924898	0.9999998808	True	True
