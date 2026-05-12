@@ -636,6 +636,7 @@ _MICRO_DIRECT_LAUNCH_CAP_CACHE: Dict[Tuple[int, int], bool] = {}
 _EXACT_RELU2_BS1_NEMOTRON_CACHE: Dict[Tuple, _ExactRelu2Bs1NemotronLauncher] = {}
 _LAST_EXACT_RELU2_BS1_NEMOTRON: Tuple = (None, None)  # (cache_key, launcher)
 _CURRENT_DISPATCH_STAGE: str | None = None
+_DIRECT_MICRO_SHAPE_ATTR = "_b12x_direct_micro_shape"
 
 
 @contextmanager
@@ -2767,6 +2768,14 @@ def _get_micro_kernel(
         current_cuda_stream(),        # stream
         **compile_kwargs,
     )
+    try:
+        setattr(
+            compiled,
+            _DIRECT_MICRO_SHAPE_ATTR,
+            (quant_mode, int(m), int(k), int(n), int(num_topk), int(weight_E)),
+        )
+    except Exception:
+        pass
 
     result = (compiled, kernel.grid_x)
     if reuse_compiled:
@@ -2775,12 +2784,26 @@ def _get_micro_kernel(
     return result
 
 
+def _direct_micro_shape_accepts_block_dim(compiled, block_dim: int) -> bool:
+    shape = getattr(compiled, _DIRECT_MICRO_SHAPE_ATTR, None)
+    if shape is None:
+        return True
+    quant_mode, m, _k, n, _num_topk, _weight_E = shape
+    if quant_mode == "w4a16" and int(m) >= 4 and int(n) >= 4096:
+        return False
+    return True
+
+
 def _compiled_direct_micro_accepts_block_dim(compiled, block_dim: int) -> bool:
     """Return whether the compiled direct micro kernel can launch `block_dim` threads."""
-    cache_key = (id(compiled), int(block_dim))
+    cache_key = (id(compiled), int(block_dim), getattr(compiled, _DIRECT_MICRO_SHAPE_ATTR, None))
     cached = _MICRO_DIRECT_LAUNCH_CAP_CACHE.get(cache_key)
     if cached is not None:
         return cached
+
+    if not _direct_micro_shape_accepts_block_dim(compiled, block_dim):
+        _MICRO_DIRECT_LAUNCH_CAP_CACHE[cache_key] = False
+        return False
 
     accepted = False
     try:
