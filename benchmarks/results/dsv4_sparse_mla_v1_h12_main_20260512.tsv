@@ -1,0 +1,3 @@
+rows	heads	width	extra_mode	extra_pages	graph	sink	calls_per_graph	correct	v1_median_us	b12x_median_us	speedup_median	v1_capture_wall_s	b12x_capture_wall_s	b12x_cos_ref	b12x_lse_max_abs_ref
+16	64	128	none	0	1	1	43	1	143.101762	50.795012	2.817240	0.007499	0.006734	0.999994755	0.000082016
+64	64	128	none	0	1	1	43	1	296.066473	62.008460	4.774614	0.005558	0.007276	0.999994874	0.000113964
