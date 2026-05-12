@@ -288,6 +288,8 @@ def make_launch(
     candidate_exact_max_rows_per_expert: str | None,
     candidate_static_vector_scatter: bool,
     candidate_static_vector_scatter_width16: bool,
+    candidate_static_share_gated_smem: bool,
+    candidate_static_mma_regs: int | None,
     candidate_dsv4_small_m_tile: bool,
     candidate_dsv4_hot_token_reduce: bool,
 ) -> Callable[[], torch.Tensor]:
@@ -327,6 +329,10 @@ def make_launch(
                 stack.enter_context(_env("B12X_STATIC_VECTOR_SCATTER", "1"))
             if direct and candidate_static_vector_scatter_width16:
                 stack.enter_context(_env("B12X_STATIC_VECTOR_SCATTER_WIDTH16", "1"))
+            if direct and candidate_static_share_gated_smem:
+                stack.enter_context(_env("B12X_STATIC_SHARE_GATED_SMEM", "1"))
+            if direct and candidate_static_mma_regs is not None:
+                stack.enter_context(_env("B12X_STATIC_MMA_REGS", str(candidate_static_mma_regs)))
             if direct and candidate_dsv4_small_m_tile:
                 stack.enter_context(_env("B12X_MOE_DSV4_SMALL_M_TILE", "1"))
             if direct and candidate_dsv4_hot_token_reduce:
@@ -364,6 +370,8 @@ def candidate_changes_backend_plan(args: argparse.Namespace) -> bool:
         or args.candidate_exact_max_rows_per_expert is not None
         or args.candidate_static_vector_scatter
         or args.candidate_static_vector_scatter_width16
+        or args.candidate_static_share_gated_smem
+        or args.candidate_static_mma_regs is not None
         or args.candidate_dsv4_small_m_tile
         or args.candidate_dsv4_hot_token_reduce
         or args.candidate_quant_mode != "nvfp4"
@@ -439,6 +447,8 @@ def benchmark_shape(
         candidate_exact_max_rows_per_expert=None,
         candidate_static_vector_scatter=False,
         candidate_static_vector_scatter_width16=False,
+        candidate_static_share_gated_smem=False,
+        candidate_static_mma_regs=None,
         candidate_dsv4_small_m_tile=False,
         candidate_dsv4_hot_token_reduce=False,
     )
@@ -456,6 +466,8 @@ def benchmark_shape(
         candidate_exact_max_rows_per_expert=args.candidate_exact_max_rows_per_expert,
         candidate_static_vector_scatter=args.candidate_static_vector_scatter,
         candidate_static_vector_scatter_width16=args.candidate_static_vector_scatter_width16,
+        candidate_static_share_gated_smem=args.candidate_static_share_gated_smem,
+        candidate_static_mma_regs=args.candidate_static_mma_regs,
         candidate_dsv4_small_m_tile=args.candidate_dsv4_small_m_tile,
         candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
     )
@@ -510,6 +522,8 @@ def benchmark_shape(
         or args.candidate_disable_dsv4_direct
         or args.candidate_static_vector_scatter
         or args.candidate_static_vector_scatter_width16
+        or args.candidate_static_share_gated_smem
+        or args.candidate_static_mma_regs is not None
         or args.candidate_dsv4_small_m_tile
         or args.candidate_dsv4_hot_token_reduce
     )
@@ -554,6 +568,8 @@ def profile_direct_eager_shape(
         candidate_exact_max_rows_per_expert=args.candidate_exact_max_rows_per_expert,
         candidate_static_vector_scatter=args.candidate_static_vector_scatter,
         candidate_static_vector_scatter_width16=args.candidate_static_vector_scatter_width16,
+        candidate_static_share_gated_smem=args.candidate_static_share_gated_smem,
+        candidate_static_mma_regs=args.candidate_static_mma_regs,
         candidate_dsv4_small_m_tile=args.candidate_dsv4_small_m_tile,
         candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
     )
@@ -765,6 +781,20 @@ def parse_args() -> argparse.Namespace:
             "With --candidate-static-vector-scatter, set "
             "B12X_STATIC_VECTOR_SCATTER_WIDTH16=1 only for the candidate leg."
         ),
+    )
+    parser.add_argument(
+        "--candidate-static-share-gated-smem",
+        action="store_true",
+        help=(
+            "Set B12X_STATIC_SHARE_GATED_SMEM=1 only for the candidate leg; "
+            "reuses gated up/gate staging buffers in the static SiLU kernel."
+        ),
+    )
+    parser.add_argument(
+        "--candidate-static-mma-regs",
+        type=int,
+        default=None,
+        help="Set B12X_STATIC_MMA_REGS only for the candidate static leg.",
     )
     parser.add_argument(
         "--candidate-dsv4-small-m-tile",

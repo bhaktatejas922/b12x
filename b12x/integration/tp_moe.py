@@ -2347,6 +2347,16 @@ def _get_static_kernel(
         and _env_flag("B12X_DSV4_HOT_TOKEN_REDUCE", default=False)
         and _env_flag("B12X_BENCHMARK_UNSAFE_HOT_ROUTES", default=False)
     )
+    force_share_gated_smem = quant_mode != "w4a16" and _env_flag(
+        "B12X_STATIC_SHARE_GATED_SMEM",
+        default=False,
+    )
+    mma_register_requirement_env = os.environ.get("B12X_STATIC_MMA_REGS")
+    mma_register_requirement = None
+    if mma_register_requirement_env:
+        mma_register_requirement = int(mma_register_requirement_env)
+        if mma_register_requirement <= 0:
+            raise ValueError("B12X_STATIC_MMA_REGS must be positive")
     if quant_mode != "w4a16" and num_topk > 1:
         mma_tiler_mn = _select_micro_mma_tiler_mn(routed_rows, n, resident_clusters=mac)
 
@@ -2356,7 +2366,7 @@ def _get_static_kernel(
         fast_math, activation,
         single_token, share_input_across_experts, share_expert_scales,
         dynamic_down_scale, vectorized_scatter, vectorized_scatter_width16,
-        assume_hot_routes,
+        assume_hot_routes, force_share_gated_smem, mma_register_requirement,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -2381,6 +2391,8 @@ def _get_static_kernel(
         output_tile_count_n=max(1, (n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1]),
         fast_math=fast_math,
         dynamic_down_scale=dynamic_down_scale,
+        force_share_gated_smem=force_share_gated_smem,
+        mma_register_requirement=mma_register_requirement,
         single_token=single_token,
         share_input_across_experts=share_input_across_experts,
         share_expert_scales=share_expert_scales,

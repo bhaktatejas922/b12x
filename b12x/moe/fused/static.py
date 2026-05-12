@@ -66,8 +66,10 @@ class _MoEStaticKernelBase:
         output_tile_count_n: int,
         *,
         exact_mma_m_tiles: bool = False,
+        force_share_gated_smem: bool = False,
         fast_math: bool = False,
         activation: str = "silu",
+        mma_register_requirement: int | None = None,
         dynamic_down_scale: bool = False,
     ):
         if activation not in {"silu", "relu2"}:
@@ -79,7 +81,9 @@ class _MoEStaticKernelBase:
         self.fast_math = fast_math
         self.activation = activation
         self.is_gated = activation == "silu"
-        self.share_gated_smem = self.is_gated and mma_tiler_mn[1] > 128
+        self.share_gated_smem = self.is_gated and (
+            mma_tiler_mn[1] > 128 or force_share_gated_smem
+        )
         self.dynamic_down_scale = dynamic_down_scale
         tile_k = sf_vec_size * 8
         self.tile_shape_mnk = (mma_tiler_mn[0], mma_tiler_mn[1], tile_k)
@@ -110,7 +114,11 @@ class _MoEStaticKernelBase:
             num_threads=self.threads_per_cta,
         )
         self.load_register_requirement = 32
-        self.mma_register_requirement = 232
+        self.mma_register_requirement = (
+            int(mma_register_requirement)
+            if mma_register_requirement is not None
+            else 232
+        )
 
     def _thrfrg_SFA(self, sfa_tensor, tiled_mma):
         return self._dense_cls._thrfrg_SFA(self, sfa_tensor, tiled_mma)
@@ -436,8 +444,10 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         output_tile_count_n: int,
         *,
         exact_mma_m_tiles: bool = False,
+        force_share_gated_smem: bool = False,
         fast_math: bool = False,
         activation: str = "silu",
+        mma_register_requirement: int | None = None,
         single_token: bool = False,
         share_input_across_experts: bool = False,
         share_expert_scales: bool = False,
@@ -451,8 +461,10 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             mma_tiler_mn,
             output_tile_count_n,
             exact_mma_m_tiles=exact_mma_m_tiles,
+            force_share_gated_smem=force_share_gated_smem,
             fast_math=fast_math,
             activation=activation,
+            mma_register_requirement=mma_register_requirement,
             dynamic_down_scale=dynamic_down_scale,
         )
         self.single_token = single_token
