@@ -42,6 +42,11 @@ def _env(name: str, value: str):
             os.environ[name] = old
 
 
+def _maybe_env(stack: contextlib.ExitStack, name: str, value: str | None) -> None:
+    if value is not None:
+        stack.enter_context(_env(name, value))
+
+
 @dataclass(frozen=True)
 class Timing:
     median_us: float
@@ -99,6 +104,13 @@ def _make_launch(
             stack.enter_context(_env("B12X_STATIC_VECTOR_SCATTER", "1"))
             stack.enter_context(_env("B12X_STATIC_VECTOR_SCATTER_WIDTH16", "1"))
             stack.enter_context(_env("B12X_DSV4_EXACT_MAX_ROWS_PER_EXPERT", "token"))
+            _maybe_env(stack, "B12X_MOE_TILE_MN", args.candidate_tile_mn)
+            if args.candidate_static_exact_mma_m_tiles:
+                stack.enter_context(_env("B12X_STATIC_EXACT_MMA_M_TILES", "1"))
+            if args.candidate_static_share_gated_smem:
+                stack.enter_context(_env("B12X_STATIC_SHARE_GATED_SMEM", "1"))
+            if args.candidate_static_mma_regs is not None:
+                stack.enter_context(_env("B12X_STATIC_MMA_REGS", str(args.candidate_static_mma_regs)))
             if skip_fc2:
                 stack.enter_context(_env("B12X_STATIC_SKIP_FC2", "1"))
                 stack.enter_context(_env("B12X_BENCHMARK_UNSAFE_SKIP_FC2", "1"))
@@ -183,6 +195,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--block-scale", type=float, default=0.25)
     parser.add_argument("--alpha", type=float, default=1.0)
     parser.add_argument("--direct-max-m", type=int, default=8)
+    parser.add_argument("--candidate-tile-mn", default=None)
+    parser.add_argument("--candidate-static-exact-mma-m-tiles", action="store_true")
+    parser.add_argument("--candidate-static-share-gated-smem", action="store_true")
+    parser.add_argument("--candidate-static-mma-regs", type=int, default=None)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--flush-l2", action="store_true", dest="flush_l2", default=False)
