@@ -1,0 +1,154 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      15,
+      16,
+      32
+    ],
+    "block_scale": 0.25,
+    "candidate_disable_dsv4_direct": false,
+    "candidate_scalar_a1_gscale": false,
+    "candidate_static_cutover_pairs": null,
+    "candidate_static_max_active_clusters": null,
+    "candidate_tile_mn": "64x256",
+    "cosine_threshold": 0.999,
+    "direct_max_m": 8,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 40,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 0.25,
+    "min_speedup": 1.0,
+    "output": "benchmarks/results/dsv4_moe_hot_tile_64x256_m15_m16_m32_noflush_20260511.json",
+    "profile_direct_eager_only": false,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "hot",
+    "routing_tile_tokens": 4,
+    "seed": 20260511,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_hot_tile_64x256_m15_m16_m32_noflush_20260511.tsv",
+    "warmup": 4
+  },
+  "benchmark": "dsv4_moe_tp4_b12x_direct_vs_generic",
+  "rows": [
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.999970018863678,
+        "direct_norm": 844777.875,
+        "finite": true,
+        "generic_norm": 844766.3125,
+        "max_abs": 256.0,
+        "mean_abs": 17.919889450073242,
+        "passed": false,
+        "rmse": 26.423704147338867
+      },
+      "direct": {
+        "median_us": 134.75200533866882,
+        "min_us": 134.68800485134125,
+        "p90_us": 135.55200397968292
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 73.31199944019318,
+        "min_us": 73.27999919652939,
+        "p90_us": 75.3600001335144
+      },
+      "max_routes_per_expert": 15,
+      "mean_routes_per_active_expert": 15.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 15,
+        "topk": 6
+      },
+      "speedup": 0.5440512685205684
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999707937240601,
+        "direct_norm": 893025.5625,
+        "finite": true,
+        "generic_norm": 893074.5625,
+        "max_abs": 256.0,
+        "mean_abs": 17.848770141601562,
+        "passed": false,
+        "rmse": 26.638853073120117
+      },
+      "direct": {
+        "median_us": 138.84800672531128,
+        "min_us": 136.80000603199005,
+        "p90_us": 138.84800672531128
+      },
+      "direct_hits": 6,
+      "error": null,
+      "generic": {
+        "median_us": 73.31199944019318,
+        "min_us": 72.06399738788605,
+        "p90_us": 73.31199944019318
+      },
+      "max_routes_per_expert": 16,
+      "mean_routes_per_active_expert": 16.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 16,
+        "topk": 6
+      },
+      "speedup": 0.5280018141364414
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999697208404541,
+        "direct_norm": 1203313.5,
+        "finite": true,
+        "generic_norm": 1203315.0,
+        "max_abs": 256.0,
+        "mean_abs": 17.48422622680664,
+        "passed": false,
+        "rmse": 25.881868362426758
+      },
+      "direct": {
+        "median_us": 216.67200326919556,
+        "min_us": 215.64799547195435,
+        "p90_us": 218.72000396251678
+      },
+      "direct_hits": 6,
+      "error": null,
+      "generic": {
+        "median_us": 116.31999909877777,
+        "min_us": 114.23999816179276,
+        "p90_us": 116.31999909877777
+      },
+      "max_routes_per_expert": 32,
+      "mean_routes_per_active_expert": 32.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 32,
+        "topk": 6
+      },
+      "speedup": 0.5368483114740975
+    }
+  ]
+}

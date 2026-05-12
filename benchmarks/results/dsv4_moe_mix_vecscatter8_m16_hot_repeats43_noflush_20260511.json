@@ -1,0 +1,26 @@
+{
+  "baseline_direct_max_m": 8,
+  "baseline_median_us": 3041.8879985809326,
+  "baseline_micro_hits": 0,
+  "candidate_direct_max_m": 15,
+  "candidate_median_us": 2116.192102432251,
+  "candidate_micro_hits": 0,
+  "candidate_static_vector_scatter": true,
+  "correctness": {
+    "cosine": 0.9999738335609436,
+    "direct_norm": 893128.25,
+    "finite": true,
+    "generic_norm": 893057.0,
+    "max_abs": 288.0,
+    "mean_abs": 16.907020568847656,
+    "passed": true,
+    "rmse": 25.29129981994629
+  },
+  "passed": true,
+  "per_call_baseline_us": 70.74158136234728,
+  "per_call_candidate_us": 49.21376982400584,
+  "repeats": 43,
+  "routing_pattern": "hot",
+  "speedup": 1.4374347182775753,
+  "tokens": 16
+}

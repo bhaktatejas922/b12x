@@ -1,0 +1,38 @@
+{
+  "b12x_speedup_vs_v1": 4.110458383404177,
+  "backend": "both",
+  "backend_results": {
+    "b12x": {
+      "capture_wall_s": 0.02855114999692887,
+      "graph_total": {
+        "mean_us": 14525.017547607422,
+        "median_us": 14552.319526672363,
+        "p90_us": 14559.200286865234
+      },
+      "per_call_median_us": 169.21301775200422
+    },
+    "v1": {
+      "capture_wall_s": 0.0015489899960812181,
+      "graph_total": {
+        "mean_us": 59816.524505615234,
+        "median_us": 59816.70379638672,
+        "p90_us": 59819.26345825195
+      },
+      "per_call_median_us": 695.5430673998455
+    }
+  },
+  "capturing_only": true,
+  "correctness": {},
+  "max_calls": 86,
+  "sequence_len": 516,
+  "start_index": 387,
+  "trace_path": "/trace",
+  "unique_cases": [
+    "12:cr128",
+    "12:cr4",
+    "12:none",
+    "8:cr128",
+    "8:cr4",
+    "8:none"
+  ]
+}

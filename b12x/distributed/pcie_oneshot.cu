@@ -182,6 +182,68 @@ __global__ void __launch_bounds__(512, 1) pcie_allreduce_kernel(
   }
 }
 
+// DSv4 hot consumer fusion:
+//   x_sum = allreduce(input[T, hidden])
+//   out[t, j, h] = post[t, j] * x_sum[t, h]
+//               + sum_i comb[t, i, j] * residual[t, i, h]
+// The serving shape is BF16 T<=32, hidden=4096, hc=4.
+template <typename T, int ngpus>
+__global__ void __launch_bounds__(512, 1) pcie_allreduce_mhc_post_kernel(
+    RankData* _dp,
+    RankSignals sg,
+    Signal* self_sg,
+    const T* __restrict__ residual,
+    const float* __restrict__ post,
+    const float* __restrict__ comb,
+    T* __restrict__ out,
+    int rank,
+    int tokens,
+    int hidden,
+    int hc,
+    int size_packed) {
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  auto dp = *_dp;
+  const P* rotated[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; i++) {
+    rotated[i] = (const P*)dp.ptrs[(rank + i) % ngpus];
+  }
+  multi_gpu_barrier<ngpus, true>(sg, self_sg, rank);
+
+  const int pack = P::size;
+  const int hidden_packs = hidden / pack;
+  const P* residual_p = reinterpret_cast<const P*>(residual);
+  P* out_p = reinterpret_cast<P*>(out);
+
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size_packed; idx += gridDim.x * blockDim.x) {
+    const int token = idx / hidden_packs;
+    const int h_pack = idx - token * hidden_packs;
+    A x_sum = upcast(rotated[0][idx]);
+#pragma unroll
+    for (int r = 1; r < ngpus; r++) packed_assign_add(x_sum, upcast(rotated[r][idx]));
+
+    for (int j = 0; j < hc; j++) {
+      A acc;
+      const float post_coeff = post[token * hc + j];
+#pragma unroll
+      for (int lane = 0; lane < P::size; lane++) {
+        acc.data[lane] = post_coeff * x_sum.data[lane];
+      }
+      for (int i = 0; i < hc; i++) {
+        const float coeff = comb[(token * hc + i) * hc + j];
+        const P r_pack = residual_p[(token * hc + i) * hidden_packs + h_pack];
+        const A r_val = upcast(r_pack);
+#pragma unroll
+        for (int lane = 0; lane < P::size; lane++) {
+          acc.data[lane] += coeff * r_val.data[lane];
+        }
+      }
+      out_p[(token * hc + j) * hidden_packs + h_pack] = downcast<P>(acc);
+    }
+  }
+}
+
 using IPC_KEY = std::array<uint8_t, sizeof(cudaIpcMemHandle_t)>;
 
 class PCIeAllreduce {
@@ -347,6 +409,75 @@ class PCIeAllreduce {
 #undef KL
   }
 
+  template <typename T>
+  void allreduce_mhc_post(
+      cudaStream_t stream,
+      T* input,
+      const T* residual,
+      const float* post,
+      const float* comb,
+      T* output,
+      int tokens,
+      int hidden,
+      int hc,
+      int threads = 512,
+      int block_limit = 36) {
+    auto d = packed_t<T>::P::size;
+    int size = tokens * hidden;
+    if (size % d != 0)
+      throw std::runtime_error("allreduce_mhc_post requires input length to be multiple of " + std::to_string(d));
+    if (hidden % d != 0)
+      throw std::runtime_error("allreduce_mhc_post requires hidden to be multiple of " + std::to_string(d));
+    if (block_limit > kMaxBlocks)
+      throw std::runtime_error("max supported block limit is " + std::to_string(kMaxBlocks));
+
+    RankData* ptrs;
+    cudaStreamCaptureStatus status;
+    CHECK_CUDA_SUCCESS(cudaStreamIsCapturing(stream, &status));
+
+    if (dbuf_enabled_ && status != cudaStreamCaptureStatusActive) {
+      int slot = dbuf_slot_ % 2;
+      dbuf_slot_++;
+      auto input_size = size * sizeof(T);
+      AT_CUDA_CHECK(cudaMemcpyAsync(dbuf_raw_[slot][rank_], input, input_size, cudaMemcpyDeviceToDevice, stream));
+      ptrs = dbuf_rd_[slot];
+    } else if (status == cudaStreamCaptureStatusActive) {
+      ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
+      graph_unreg_buffers_.push_back(input);
+    } else {
+      auto it = buffers_.find(input);
+      if (it == buffers_.end())
+        throw std::runtime_error(
+            "buffer address " + std::to_string(reinterpret_cast<uint64_t>(input)) + " is not registered!");
+      ptrs = it->second;
+    }
+
+    int size_packed = size / d;
+    int blocks = std::min(block_limit, (size_packed + threads - 1) / threads);
+    blocks = std::max(blocks, 1);
+
+#define KL(ngpus)                                                                                                      \
+  pcie_allreduce_mhc_post_kernel<T, ngpus><<<blocks, threads, 0, stream>>>(                                            \
+      ptrs, sg_, self_sg_, residual, post, comb, output, rank_, tokens, hidden, hc, size_packed);
+    switch (world_size_) {
+      case 2:
+        KL(2);
+        break;
+      case 4:
+        KL(4);
+        break;
+      case 6:
+        KL(6);
+        break;
+      case 8:
+        KL(8);
+        break;
+      default:
+        throw std::runtime_error("only supports (2,4,6,8) gpus, got " + std::to_string(world_size_));
+    }
+#undef KL
+  }
+
   ~PCIeAllreduce() {
     for (auto [_, ptr] : ipc_handles_) CHECK_CUDA_SUCCESS(cudaIpcCloseMemHandle(ptr));
   }
@@ -413,6 +544,57 @@ static void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, fptr_
   }
 }
 
+static void all_reduce_mhc_post(
+    fptr_t _fa,
+    torch::Tensor& inp,
+    torch::Tensor& residual,
+    torch::Tensor& post,
+    torch::Tensor& comb,
+    torch::Tensor& out) {
+  auto fa = reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+
+  TORCH_CHECK_EQ(inp.scalar_type(), at::ScalarType::BFloat16);
+  TORCH_CHECK_EQ(residual.scalar_type(), at::ScalarType::BFloat16);
+  TORCH_CHECK_EQ(out.scalar_type(), at::ScalarType::BFloat16);
+  TORCH_CHECK_EQ(post.scalar_type(), at::ScalarType::Float);
+  TORCH_CHECK_EQ(comb.scalar_type(), at::ScalarType::Float);
+  TORCH_CHECK(inp.is_cuda() && residual.is_cuda() && post.is_cuda() && comb.is_cuda() && out.is_cuda());
+  TORCH_CHECK(inp.is_contiguous() && residual.is_contiguous() && post.is_contiguous() && comb.is_contiguous() &&
+              out.is_contiguous());
+  TORCH_CHECK_EQ(inp.dim(), 2);
+  TORCH_CHECK_EQ(residual.dim(), 3);
+  TORCH_CHECK_EQ(post.dim(), 2);
+  TORCH_CHECK_EQ(comb.dim(), 3);
+  TORCH_CHECK_EQ(out.dim(), 3);
+
+  const int tokens = inp.size(0);
+  const int hidden = inp.size(1);
+  const int hc = residual.size(1);
+  TORCH_CHECK_EQ(residual.size(0), tokens);
+  TORCH_CHECK_EQ(residual.size(2), hidden);
+  TORCH_CHECK_EQ(post.size(0), tokens);
+  TORCH_CHECK_EQ(post.size(1), hc);
+  TORCH_CHECK_EQ(comb.size(0), tokens);
+  TORCH_CHECK_EQ(comb.size(1), hc);
+  TORCH_CHECK_EQ(comb.size(2), hc);
+  TORCH_CHECK_EQ(out.size(0), tokens);
+  TORCH_CHECK_EQ(out.size(1), hc);
+  TORCH_CHECK_EQ(out.size(2), hidden);
+
+  fa->allreduce_mhc_post<nv_bfloat16>(
+      stream,
+      reinterpret_cast<nv_bfloat16*>(inp.data_ptr()),
+      reinterpret_cast<const nv_bfloat16*>(residual.data_ptr()),
+      reinterpret_cast<const float*>(post.data_ptr()),
+      reinterpret_cast<const float*>(comb.data_ptr()),
+      reinterpret_cast<nv_bfloat16*>(out.data_ptr()),
+      tokens,
+      hidden,
+      hc);
+}
+
 static void dispose(fptr_t _fa) {
   delete reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
 }
@@ -461,6 +643,7 @@ static void register_graph_buffers(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("init_custom_ar", &init_custom_ar, "init PCIe allreduce");
   m.def("all_reduce", &all_reduce, "PCIe allreduce");
+  m.def("all_reduce_mhc_post", &all_reduce_mhc_post, "PCIe allreduce fused with DSv4 MHC post");
   m.def("dispose", &dispose, "dispose PCIe allreduce");
   m.def("meta_size", &meta_size, "signal metadata size");
   m.def("register_buffer", &register_buffer, "register IPC buffer");

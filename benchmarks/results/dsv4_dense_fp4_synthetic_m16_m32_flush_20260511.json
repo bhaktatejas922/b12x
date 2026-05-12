@@ -1,0 +1,78 @@
+{
+  "cosine_threshold": 0.999999,
+  "created_unix": 1778539203.4224038,
+  "flush_l2": true,
+  "iters": 25,
+  "l2_flush_bytes": 268435456,
+  "records": [
+    {
+      "b12x_median_us": 14.303999952971935,
+      "b12x_over_flashinfer_cutlass": 0.6349431747714771,
+      "batch_size": 16,
+      "flashinfer_cutlass_median_us": 22.52800017595291,
+      "k": 4096,
+      "m": 16,
+      "n": 512,
+      "name": "dsv4_wkv",
+      "note": "wkv_hidden_to_kv_lora"
+    },
+    {
+      "b12x_median_us": 14.303999952971935,
+      "b12x_over_flashinfer_cutlass": 0.6349431747714771,
+      "batch_size": 32,
+      "flashinfer_cutlass_median_us": 22.52800017595291,
+      "k": 4096,
+      "m": 32,
+      "n": 512,
+      "name": "dsv4_wkv",
+      "note": "wkv_hidden_to_kv_lora"
+    },
+    {
+      "b12x_median_us": 16.35199971497059,
+      "b12x_over_flashinfer_cutlass": 0.7258522544058403,
+      "batch_size": 16,
+      "flashinfer_cutlass_median_us": 22.52800017595291,
+      "k": 4096,
+      "m": 16,
+      "n": 1024,
+      "name": "dsv4_wqa",
+      "note": "wq_a_hidden_to_q_lora"
+    },
+    {
+      "b12x_median_us": 16.35199971497059,
+      "b12x_over_flashinfer_cutlass": 0.7248226689194545,
+      "batch_size": 32,
+      "flashinfer_cutlass_median_us": 22.5600004196167,
+      "k": 4096,
+      "m": 32,
+      "n": 1024,
+      "name": "dsv4_wqa",
+      "note": "wq_a_hidden_to_q_lora"
+    },
+    {
+      "b12x_median_us": 42.97599941492081,
+      "b12x_over_flashinfer_cutlass": 0.9117447012852472,
+      "batch_size": 16,
+      "flashinfer_cutlass_median_us": 47.13600128889084,
+      "k": 8192,
+      "m": 16,
+      "n": 4096,
+      "name": "dsv4_wob",
+      "note": "wo_b_tp_row_parallel"
+    },
+    {
+      "b12x_median_us": 42.97599941492081,
+      "b12x_over_flashinfer_cutlass": 0.8743489155033978,
+      "batch_size": 32,
+      "flashinfer_cutlass_median_us": 49.15200173854828,
+      "k": 8192,
+      "m": 32,
+      "n": 4096,
+      "name": "dsv4_wob",
+      "note": "wo_b_tp_row_parallel"
+    }
+  ],
+  "reference_backend": "cutlass",
+  "reference_label": "FlashInfer CUTLASS",
+  "warmup": 5
+}

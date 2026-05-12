@@ -30,7 +30,10 @@ def _find_loaded_library(lib_name: str) -> Optional[str]:
         for line in f:
             if lib_name in line:
                 start = line.index("/")
-                return line[start:].strip()
+                path = line[start:].strip()
+                if "libcudart_stub" in path:
+                    continue
+                return path
     return None
 
 

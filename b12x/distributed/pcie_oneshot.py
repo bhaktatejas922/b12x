@@ -499,6 +499,63 @@ class PCIeOneshotAllReduce:
         self._ext.all_reduce(self._ptr, inp, out, 0, 0)
         return out
 
+    def all_reduce_mhc_post(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Fuse BF16 TP allreduce with the DSv4 MHC post consumer.
+
+        This is intentionally narrow: it matches DSv4 decode shapes where
+        ``inp`` is ``[T, 4096]`` BF16 and ``residual/out`` are
+        ``[T, hc, 4096]`` BF16.  The method is exposed for microbenchmarking;
+        serving integration should only call it after shape-specific gates pass.
+        """
+
+        if self._closed:
+            raise RuntimeError("runtime is closed")
+        if inp.device != self.device:
+            raise ValueError(f"input device {inp.device} does not match runtime device {self.device}")
+        if inp.dtype is not torch.bfloat16:
+            raise ValueError("all_reduce_mhc_post currently supports BF16 input only")
+        if not self.should_allreduce(inp):
+            raise ValueError(
+                "input does not satisfy allreduce requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+            )
+        if inp.ndim != 2:
+            raise ValueError("input must be [tokens, hidden]")
+        tokens, hidden = inp.shape
+        if residual.dtype is not torch.bfloat16 or residual.shape[0] != tokens or residual.shape[2] != hidden:
+            raise ValueError("residual must be BF16 [tokens, hc, hidden]")
+        hc = residual.shape[1]
+        if post.dtype is not torch.float32 or tuple(post.shape) != (tokens, hc):
+            raise ValueError("post must be FP32 [tokens, hc]")
+        if comb.dtype is not torch.float32 or tuple(comb.shape) != (tokens, hc, hc):
+            raise ValueError("comb must be FP32 [tokens, hc, hc]")
+        if not (inp.is_contiguous() and residual.is_contiguous() and post.is_contiguous() and comb.is_contiguous()):
+            raise ValueError("all inputs must be contiguous")
+
+        if out is None:
+            out = torch.empty_like(residual)
+        if out.device != inp.device or out.dtype is not torch.bfloat16 or tuple(out.shape) != tuple(residual.shape):
+            raise ValueError("output must be BF16 [tokens, hc, hidden] on the input device")
+        if not out.is_contiguous():
+            raise ValueError("output must be contiguous")
+
+        local_ptr = int(inp.data_ptr())
+        if self._eager_ptrs is None and local_ptr not in self._registered_input_ptrs:
+            raise ValueError(
+                "peer_input_ptrs registration or eager IPC buffers are required before fused allreduce"
+            )
+
+        self._ext.all_reduce_mhc_post(self._ptr, inp, residual, post, comb, out)
+        return out
+
     @contextmanager
     def capture(self):
         if self.exchange_group is None:

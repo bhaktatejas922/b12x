@@ -1,0 +1,2 @@
+tokens	active_experts	max_routes_per_expert	mean_routes_per_active_expert	b12x_median_us	flashinfer_median_us	b12x_over_flashinfer	cosine	max_abs	passed
+64	128	3	3.000	353.855997	372.815996	0.949144	0.999643564	928.000000	1

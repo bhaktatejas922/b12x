@@ -1,0 +1,60 @@
+{
+  "args": {
+    "batch_sizes": [
+      6,
+      15,
+      16,
+      32
+    ],
+    "experts": 256,
+    "flush_l2": true,
+    "hidden": 4096,
+    "iters": 50,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 1e-05,
+    "min_speedup": 1.0,
+    "output": "benchmarks/results/dsv4_topk_native_scaling_flush_20260511.json",
+    "routed_scaling_factor": 1.5,
+    "topk": 6,
+    "warmup": 5
+  },
+  "benchmark": "dsv4_sqrtsoftplus_topk_native_scaling",
+  "rows": [
+    {
+      "ids_match": true,
+      "max_abs": 0.0,
+      "native_median_us": 9.79200005531311,
+      "passed": true,
+      "speedup": 1.0457516016617716,
+      "tokens": 6,
+      "workaround_median_us": 10.239999741315842
+    },
+    {
+      "ids_match": true,
+      "max_abs": 0.0,
+      "native_median_us": 10.239999741315842,
+      "passed": true,
+      "speedup": 1.2000000727595779,
+      "tokens": 15,
+      "workaround_median_us": 12.28800043463707
+    },
+    {
+      "ids_match": true,
+      "max_abs": 0.0,
+      "native_median_us": 10.239999741315842,
+      "passed": true,
+      "speedup": 1.2000000727595779,
+      "tokens": 16,
+      "workaround_median_us": 12.28800043463707
+    },
+    {
+      "ids_match": true,
+      "max_abs": 0.0,
+      "native_median_us": 10.239999741315842,
+      "passed": true,
+      "speedup": 1.2000000727595779,
+      "tokens": 32,
+      "workaround_median_us": 12.28800043463707
+    }
+  ]
+}

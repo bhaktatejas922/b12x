@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import importlib.metadata
 import inspect
@@ -537,12 +538,14 @@ def apply_cutlass_runtime_patches() -> None:
     try:
         from cutlass.base_dsl.compiler import CompileCallable
         from cutlass.base_dsl.dsl import BaseDSL
+        from cutlass.base_dsl.jit_executor import JitExecutor
     except Exception:
         return
 
     original_print_warning = BaseDSL.print_warning
     original_print_warning_once = BaseDSL.print_warning_once
     original_compile = CompileCallable._compile
+    original_get_packed_args = JitExecutor._get_invoke_packed_args
 
     @wraps(original_print_warning)
     def patched_print_warning(self, message):
@@ -573,8 +576,43 @@ def apply_cutlass_runtime_patches() -> None:
             pass
         return compiled
 
+    @wraps(original_get_packed_args)
+    def patched_get_packed_args(self, exe_args):
+        # nvidia-cutlass-dsl 4.4.x type-checks runtime stream args as
+        # cuda.bindings.driver.CUstream, but its C executor packs every runtime
+        # arg through ctypes.c_void_p(arg). cuda-python handle wrappers do not
+        # implement that conversion, so unwrap them at the final packing edge.
+        debug_pack = os.environ.get("B12X_CUTE_PACK_DEBUG", "0") != "0"
+        patched_args = []
+        for idx, arg in enumerate(exe_args):
+            if type(arg).__name__ == "CUstream":
+                raw = repr(arg)
+                try:
+                    handle = int(raw.removeprefix("<CUstream ").removesuffix(">"), 16)
+                    if debug_pack:
+                        print(
+                            f"[B12X_CUTE_PACK_DEBUG] arg[{idx}] CUstream {raw} -> 0x{handle:x}",
+                            flush=True,
+                        )
+                    patched_args.append(ctypes.c_void_p(handle))
+                    continue
+                except Exception:
+                    pass
+            if debug_pack:
+                try:
+                    display = hex(int(arg)) if isinstance(arg, int) else repr(arg)
+                except Exception:
+                    display = repr(arg)
+                print(
+                    f"[B12X_CUTE_PACK_DEBUG] arg[{idx}] type={type(arg).__name__} value={display}",
+                    flush=True,
+                )
+            patched_args.append(arg)
+        return original_get_packed_args(self, patched_args)
+
     BaseDSL.print_warning = patched_print_warning
     BaseDSL.print_warning_once = patched_print_warning_once
     CompileCallable._compile = patched_compile
+    JitExecutor._get_invoke_packed_args = patched_get_packed_args
     _patch_cutlass_sm120_blockscaled_arch_check()
     _PATCHED = True

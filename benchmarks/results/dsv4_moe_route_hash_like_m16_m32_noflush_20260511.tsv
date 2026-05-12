@@ -1,0 +1,3 @@
+tokens	experts	hidden	intermediate_tp	topk	active_experts	max_routes_per_expert	mean_routes_per_active_expert	generic_median_us	direct_median_us	speedup	max_abs	rmse	cosine	generic_norm	direct_norm	direct_hits	micro_hits	micro_rejects	passed	error
+16	256	4096	512	6	96	1	1.000	289.376	289.760	0.998675	256.00000000	24.94641876	0.9999747872	899180.31250000	899121.68750000	6	0	0	False	
+32	256	4096	512	6	192	1	1.000	548.448	547.424	1.001871	192.00000000	22.26403427	0.9999777079	1206255.87500000	1206245.00000000	6	0	0	False	

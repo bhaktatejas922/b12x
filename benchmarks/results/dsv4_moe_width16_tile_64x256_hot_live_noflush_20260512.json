@@ -1,0 +1,315 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      20,
+      24,
+      28,
+      40,
+      48,
+      56,
+      64
+    ],
+    "block_scale": 0.25,
+    "candidate_disable_dsv4_direct": false,
+    "candidate_exact_max_rows_per_expert": null,
+    "candidate_quant_mode": "nvfp4",
+    "candidate_scalar_a1_gscale": false,
+    "candidate_static_cutover_pairs": null,
+    "candidate_static_max_active_clusters": null,
+    "candidate_static_vector_scatter": true,
+    "candidate_static_vector_scatter_width16": true,
+    "candidate_tile_mn": "64x256",
+    "cosine_threshold": 0.999,
+    "direct_max_m": 8,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 20,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 512.0,
+    "min_speedup": 0.0,
+    "output": "b12x/benchmarks/results/dsv4_moe_width16_tile_64x256_hot_live_noflush_20260512.json",
+    "profile_direct_eager_only": false,
+    "routing_active_experts": 32,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "hot",
+    "routing_tile_tokens": 4,
+    "seed": 20260511,
+    "topk": 6,
+    "tsv_output": "b12x/benchmarks/results/dsv4_moe_width16_tile_64x256_hot_live_noflush_20260512.tsv",
+    "warmup": 3
+  },
+  "benchmark": "dsv4_moe_tp4_b12x_direct_vs_generic",
+  "rows": [
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999697208404541,
+        "direct_norm": 910448.6875,
+        "finite": true,
+        "generic_norm": 910452.8125,
+        "max_abs": 256.0,
+        "mean_abs": 16.723363876342773,
+        "passed": true,
+        "rmse": 24.775543212890625
+      },
+      "direct": {
+        "median_us": 87.64799684286118,
+        "min_us": 87.61599659919739,
+        "p90_us": 89.56799656152725
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 91.74399822950363,
+        "min_us": 89.6959975361824,
+        "p90_us": 91.74399822950363
+      },
+      "max_routes_per_expert": 20,
+      "mean_routes_per_active_expert": 20.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 20,
+        "topk": 6
+      },
+      "speedup": 1.0467324015856967
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999691247940063,
+        "direct_norm": 1016313.5625,
+        "finite": true,
+        "generic_norm": 1016302.25,
+        "max_abs": 256.0,
+        "mean_abs": 17.27916145324707,
+        "passed": true,
+        "rmse": 25.47555923461914
+      },
+      "direct": {
+        "median_us": 89.6959975361824,
+        "min_us": 89.66399729251862,
+        "p90_us": 91.74399822950363
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 97.88800030946732,
+        "min_us": 97.85600006580353,
+        "p90_us": 99.90400075912476
+      },
+      "max_routes_per_expert": 24,
+      "mean_routes_per_active_expert": 24.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 24,
+        "topk": 6
+      },
+      "speedup": 1.0913307505162686
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999685883522034,
+        "direct_norm": 1093556.875,
+        "finite": true,
+        "generic_norm": 1093577.75,
+        "max_abs": 192.0,
+        "mean_abs": 17.333433151245117,
+        "passed": true,
+        "rmse": 25.57566261291504
+      },
+      "direct": {
+        "median_us": 97.88800030946732,
+        "min_us": 95.83999961614609,
+        "p90_us": 98.65599870681763
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 106.08000308275223,
+        "min_us": 105.02400249242783,
+        "p90_us": 108.12799632549286
+      },
+      "max_routes_per_expert": 28,
+      "mean_routes_per_active_expert": 28.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 28,
+        "topk": 6
+      },
+      "speedup": 1.0836875076351173
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.8992077112197876,
+        "direct_norm": 1276183.75,
+        "finite": true,
+        "generic_norm": 1417784.625,
+        "max_abs": 13760.0,
+        "mean_abs": 655.6954956054688,
+        "passed": false,
+        "rmse": 1532.5023193359375
+      },
+      "direct": {
+        "median_us": 110.17599701881409,
+        "min_us": 108.92800241708755,
+        "p90_us": 111.51999980211258
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 131.02400302886963,
+        "min_us": 129.88799810409546,
+        "p90_us": 132.7040046453476
+      },
+      "max_routes_per_expert": 40,
+      "mean_routes_per_active_expert": 40.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 40,
+        "topk": 6
+      },
+      "speedup": 1.1892245731753663
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.8527372479438782,
+        "direct_norm": 1307992.5,
+        "finite": true,
+        "generic_norm": 1533887.0,
+        "max_abs": 14427.75,
+        "mean_abs": 910.9335327148438,
+        "passed": false,
+        "rmse": 1806.950439453125
+      },
+      "direct": {
+        "median_us": 120.41600048542023,
+        "min_us": 118.367999792099,
+        "p90_us": 121.2799996137619
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 147.039994597435,
+        "min_us": 147.039994597435,
+        "p90_us": 149.08799529075623
+      },
+      "max_routes_per_expert": 48,
+      "mean_routes_per_active_expert": 48.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 48,
+        "topk": 6
+      },
+      "speedup": 1.2211001362334597
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.7499610781669617,
+        "direct_norm": 1216917.5,
+        "finite": true,
+        "generic_norm": 1622799.5,
+        "max_abs": 18294.0,
+        "mean_abs": 1207.1580810546875,
+        "passed": false,
+        "rmse": 2241.345947265625
+      },
+      "direct": {
+        "median_us": 128.57599556446075,
+        "min_us": 127.58399546146393,
+        "p90_us": 130.62399625778198
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 163.40800374746323,
+        "min_us": 161.3759994506836,
+        "p90_us": 164.15999829769135
+      },
+      "max_routes_per_expert": 56,
+      "mean_routes_per_active_expert": 56.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 56,
+        "topk": 6
+      },
+      "speedup": 1.2709059963338154
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.7182550430297852,
+        "direct_norm": 1271062.375,
+        "finite": true,
+        "generic_norm": 1770178.875,
+        "max_abs": 17920.0,
+        "mean_abs": 1378.939208984375,
+        "passed": false,
+        "rmse": 2405.576416015625
+      },
+      "direct": {
+        "median_us": 139.24800604581833,
+        "min_us": 138.84800672531128,
+        "p90_us": 140.8960074186325
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 179.80800569057465,
+        "min_us": 177.76000499725342,
+        "p90_us": 181.536003947258
+      },
+      "max_routes_per_expert": 64,
+      "mean_routes_per_active_expert": 64.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 64,
+        "topk": 6
+      },
+      "speedup": 1.2912788541575986
+    }
+  ]
+}

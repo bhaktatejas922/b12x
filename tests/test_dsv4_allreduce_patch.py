@@ -59,6 +59,7 @@ class _FakeTensor:
 
 @pytest.fixture(autouse=True)
 def _clear_ar_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("B12X_PCIE_AR_ALLOW_T64", raising=False)
     monkeypatch.delenv("B12X_PCIE_AR_MAX_TOKENS", raising=False)
     monkeypatch.delenv("B12X_PCIE_AR_PREWARM_SHAPES", raising=False)
 
@@ -82,6 +83,13 @@ def test_max_tokens_env_can_narrow_but_not_broaden_to_t64(monkeypatch: pytest.Mo
     assert not ar._is_fast_path(_FakeTensor((64, 4096)))
 
 
+def test_t64_opt_in_extends_exact_profile_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("B12X_PCIE_AR_ALLOW_T64", "1")
+    monkeypatch.setenv("B12X_PCIE_AR_MAX_TOKENS", "64")
+    for tokens in (40, 48, 56, 64):
+        assert ar._is_fast_path(_FakeTensor((tokens, 4096)))
+
+
 def test_fast_path_rejects_non_dsv4_shapes_and_dtypes() -> None:
     assert not ar._is_fast_path(_FakeTensor((32, 2048)))
     assert not ar._is_fast_path(_FakeTensor((32, 4096), dtype=torch.float16))
@@ -97,4 +105,13 @@ def test_capture_prewarm_shapes_filter_to_fast_path() -> None:
 def test_default_capture_prewarm_includes_t32_and_excludes_t64() -> None:
     shapes = ar._capture_prewarm_shapes(None)
     assert (32, 4096) in shapes
+    assert (40, 4096) not in shapes
     assert (64, 4096) not in shapes
+
+
+def test_t64_opt_in_capture_prewarm_includes_profile_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("B12X_PCIE_AR_ALLOW_T64", "1")
+    monkeypatch.setenv("B12X_PCIE_AR_MAX_TOKENS", "64")
+    shapes = ar._capture_prewarm_shapes(None)
+    for shape in ((40, 4096), (48, 4096), (56, 4096), (64, 4096)):
+        assert shape in shapes

@@ -1,0 +1,234 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      9,
+      10,
+      12,
+      14,
+      15
+    ],
+    "block_scale": 0.25,
+    "candidate_disable_dsv4_direct": false,
+    "candidate_exact_max_rows_per_expert": null,
+    "candidate_quant_mode": "nvfp4",
+    "candidate_scalar_a1_gscale": false,
+    "candidate_static_cutover_pairs": null,
+    "candidate_static_max_active_clusters": null,
+    "candidate_tile_mn": null,
+    "cosine_threshold": 0.999,
+    "direct_max_m": 15,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 20,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 512.0,
+    "min_speedup": 1.0,
+    "output": "b12x/benchmarks/results/dsv4_moe_direct_m9_m15_probe_hot_noflush_20260511.json",
+    "profile_direct_eager_only": false,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "hot",
+    "routing_tile_tokens": 4,
+    "seed": 20260511,
+    "topk": 6,
+    "tsv_output": "b12x/benchmarks/results/dsv4_moe_direct_m9_m15_probe_hot_noflush_20260511.tsv",
+    "warmup": 3
+  },
+  "benchmark": "dsv4_moe_tp4_b12x_direct_vs_generic",
+  "rows": [
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999709129333496,
+        "direct_norm": 706207.3125,
+        "finite": true,
+        "generic_norm": 706182.8125,
+        "max_abs": 224.0,
+        "mean_abs": 19.346317291259766,
+        "passed": true,
+        "rmse": 28.04562759399414
+      },
+      "direct": {
+        "median_us": 63.39200213551521,
+        "min_us": 62.272001057863235,
+        "p90_us": 65.11999666690826
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 69.21599805355072,
+        "min_us": 68.44799965620041,
+        "p90_us": 69.21599805355072
+      },
+      "max_routes_per_expert": 9,
+      "mean_routes_per_active_expert": 9.0,
+      "micro_hits": 5,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 9,
+        "topk": 6
+      },
+      "speedup": 1.0918727240320532
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999656677246094,
+        "direct_norm": 613256.125,
+        "finite": true,
+        "generic_norm": 613199.1875,
+        "max_abs": 192.0,
+        "mean_abs": 17.56843376159668,
+        "passed": true,
+        "rmse": 25.112306594848633
+      },
+      "direct": {
+        "median_us": 65.47199934720993,
+        "min_us": 64.12799656391144,
+        "p90_us": 67.16799736022949
+      },
+      "direct_hits": 5,
+      "error": null,
+      "generic": {
+        "median_us": 73.31199944019318,
+        "min_us": 71.23199850320816,
+        "p90_us": 73.31199944019318
+      },
+      "max_routes_per_expert": 10,
+      "mean_routes_per_active_expert": 10.0,
+      "micro_hits": 5,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 10,
+        "topk": 6
+      },
+      "speedup": 1.1197458481664244
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999626278877258,
+        "direct_norm": 717953.25,
+        "finite": true,
+        "generic_norm": 717929.375,
+        "max_abs": 256.0,
+        "mean_abs": 19.56884765625,
+        "passed": true,
+        "rmse": 28.01949119567871
+      },
+      "direct": {
+        "median_us": 68.49600002169609,
+        "min_us": 67.1359971165657,
+        "p90_us": 69.21599805355072
+      },
+      "direct_hits": 5,
+      "error": null,
+      "generic": {
+        "median_us": 75.3600001335144,
+        "min_us": 74.5920017361641,
+        "p90_us": 75.3600001335144
+      },
+      "max_routes_per_expert": 12,
+      "mean_routes_per_active_expert": 12.0,
+      "micro_hits": 5,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 12,
+        "topk": 6
+      },
+      "speedup": 1.1002102328551178
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999744892120361,
+        "direct_norm": 839412.5,
+        "finite": true,
+        "generic_norm": 839501.1875,
+        "max_abs": 256.0,
+        "mean_abs": 17.160192489624023,
+        "passed": true,
+        "rmse": 25.037673950195312
+      },
+      "direct": {
+        "median_us": 71.23199850320816,
+        "min_us": 69.18399780988693,
+        "p90_us": 71.9359964132309
+      },
+      "direct_hits": 5,
+      "error": null,
+      "generic": {
+        "median_us": 71.88799977302551,
+        "min_us": 71.23199850320816,
+        "p90_us": 73.40800017118454
+      },
+      "max_routes_per_expert": 14,
+      "mean_routes_per_active_expert": 14.0,
+      "micro_hits": 5,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 14,
+        "topk": 6
+      },
+      "speedup": 1.0092093621350215
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.999962329864502,
+        "direct_norm": 844719.9375,
+        "finite": true,
+        "generic_norm": 844730.125,
+        "max_abs": 256.0,
+        "mean_abs": 19.962427139282227,
+        "passed": true,
+        "rmse": 29.605310440063477
+      },
+      "direct": {
+        "median_us": 69.5360004901886,
+        "min_us": 69.15199756622314,
+        "p90_us": 71.26399874687195
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 74.30399954319,
+        "min_us": 73.27999919652939,
+        "p90_us": 75.3600001335144
+      },
+      "max_routes_per_expert": 15,
+      "mean_routes_per_active_expert": 15.0,
+      "micro_hits": 5,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 15,
+        "topk": 6
+      },
+      "speedup": 1.0685687847933412
+    }
+  ]
+}

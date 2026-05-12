@@ -1,0 +1,128 @@
+{
+  "timestamp_utc": "2026-05-11T20:23:56Z",
+  "benchmark": "dsv4_sparse_mla_main_only",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cuda_capability": [
+    12,
+    0
+  ],
+  "env": {
+    "B12X_MLA_DSV4_ENABLE_KERNEL": "1",
+    "B12X_MLA_FORCE_REFERENCE": null
+  },
+  "calls_per_graph": 1,
+  "results": [
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 1,
+      "correct": true,
+      "v1": {
+        "mean_us": 178.80799770355225,
+        "median_us": 178.80799770355225,
+        "p90_us": 178.80799770355225,
+        "graph_total_us": 178.80799770355225,
+        "out_cos_ref": 0.9999999403953552,
+        "lse_max_abs_ref": 0.008434772491455078
+      },
+      "b12x": {
+        "mean_us": 51.3696014881134,
+        "median_us": 51.3696014881134,
+        "p90_us": 51.3696014881134,
+        "graph_total_us": 51.3696014881134,
+        "out_cos_ref": 0.9999947547912598,
+        "out_cos_v1": 0.999994695186615,
+        "lse_max_abs_ref": 8.20159912109375e-05
+      },
+      "speedup_median": 3.48081340955949
+    },
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "graph": true,
+      "sink": false,
+      "calls_per_graph": 1,
+      "correct": true,
+      "v1": {
+        "mean_us": 178.87359857559204,
+        "median_us": 178.87359857559204,
+        "p90_us": 178.87359857559204,
+        "graph_total_us": 178.87359857559204,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.004678249359130859
+      },
+      "b12x": {
+        "mean_us": 46.089598536491394,
+        "median_us": 46.089598536491394,
+        "p90_us": 46.089598536491394,
+        "graph_total_us": 46.089598536491394,
+        "out_cos_ref": 0.9999977350234985,
+        "out_cos_v1": 0.9999977350234985,
+        "lse_max_abs_ref": 8.916854858398438e-05
+      },
+      "speedup_median": 3.8809971068411246
+    },
+    {
+      "rows": 64,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 1,
+      "correct": true,
+      "v1": {
+        "mean_us": 355.95200061798096,
+        "median_us": 355.95200061798096,
+        "p90_us": 355.95200061798096,
+        "graph_total_us": 355.95200061798096,
+        "out_cos_ref": 0.9999998211860657,
+        "lse_max_abs_ref": 0.008649826049804688
+      },
+      "b12x": {
+        "mean_us": 63.628798723220825,
+        "median_us": 63.628798723220825,
+        "p90_us": 63.628798723220825,
+        "graph_total_us": 63.628798723220825,
+        "out_cos_ref": 0.9999948740005493,
+        "out_cos_v1": 0.9999948143959045,
+        "lse_max_abs_ref": 0.00011396408081054688
+      },
+      "speedup_median": 5.594196460730589
+    },
+    {
+      "rows": 64,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "graph": true,
+      "sink": false,
+      "calls_per_graph": 1,
+      "correct": true,
+      "v1": {
+        "mean_us": 355.29279708862305,
+        "median_us": 355.29279708862305,
+        "p90_us": 355.29279708862305,
+        "graph_total_us": 355.29279708862305,
+        "out_cos_ref": 0.9999999403953552,
+        "lse_max_abs_ref": 0.004875659942626953
+      },
+      "b12x": {
+        "mean_us": 54.34240102767944,
+        "median_us": 54.34240102767944,
+        "p90_us": 54.34240102767944,
+        "graph_total_us": 54.34240102767944,
+        "out_cos_ref": 0.9999977350234985,
+        "out_cos_v1": 0.9999977350234985,
+        "lse_max_abs_ref": 0.0001239776611328125
+      },
+      "speedup_median": 6.538040100724547
+    }
+  ]
+}

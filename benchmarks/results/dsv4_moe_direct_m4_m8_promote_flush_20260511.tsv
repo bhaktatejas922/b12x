@@ -1,0 +1,3 @@
+tokens	experts	hidden	intermediate_tp	topk	generic_median_us	direct_median_us	speedup	max_abs	rmse	cosine	generic_norm	direct_norm	direct_hits	micro_hits	micro_rejects	passed	error
+4	256	4096	512	6	145.408	100.320	1.449442	128.00000000	19.92579460	0.9999705553	332145.90625000	332112.50000000	9	9	0	True	
+8	256	4096	512	6	200.736	172.000	1.167070	192.00000000	23.95405197	0.9999630451	503925.31250000	504004.56250000	9	9	0	True	

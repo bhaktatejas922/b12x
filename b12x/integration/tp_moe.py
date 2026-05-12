@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
+import json
 import os
 import logging
+import pathlib
+import signal
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Dict, Tuple
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -57,7 +62,15 @@ _DYNAMIC_SLICE_CHUNK = 1
 _LOGGER = logging.getLogger(__name__)
 _DSV4_SILU_DIRECT_HITS = 0
 _DSV4_SILU_DIRECT_LOGGED = False
+_MICRO_DIRECT_LAUNCH_HITS = 0
+_MICRO_DIRECT_LAUNCH_REJECTS = 0
+_STATIC_COMPACT_LAUNCH_HITS = 0
+_DYNAMIC_LAUNCH_HITS = 0
+_SMALL_M_TILE_COMPILE_HITS = 0
 _MOE_FORCE_A16_ENV = "B12X_MOE_FORCE_A16"
+_ROUTE_SNAPSHOT_STATE: _RouteSnapshotState | None = None
+_ROUTE_SNAPSHOT_EXIT_REGISTERED = False
+_ROUTE_SNAPSHOT_SIGNAL_REGISTERED = False
 
 
 @dataclass(kw_only=True)
@@ -370,6 +383,192 @@ def _env_flag(name: str, *, default: bool) -> bool:
     return value not in ("", "0", "false", "False")
 
 
+@dataclass
+class _RouteSnapshotState:
+    device: torch.device
+    buffer: torch.Tensor
+    records: list[dict[str, object]]
+    max_m: int
+    max_topk: int
+    max_records: int
+
+
+def _route_snapshot_enabled() -> bool:
+    return _env_flag("B12X_MOE_TOPK_SNAPSHOT", default=False)
+
+
+def _route_snapshot_output_path() -> pathlib.Path | None:
+    raw = os.environ.get("B12X_MOE_TOPK_SNAPSHOT_PATH")
+    if not raw:
+        return None
+    rank = os.environ.get("RANK") or os.environ.get("LOCAL_RANK") or "x"
+    pid = os.getpid()
+    path = pathlib.Path(raw)
+    if path.suffix:
+        return path.with_name(f"{path.stem}.rank{rank}.pid{pid}{path.suffix}")
+    return path / f"b12x_moe_topk_snapshot.rank{rank}.pid{pid}.json"
+
+
+def _dump_route_snapshot() -> None:
+    state = _ROUTE_SNAPSHOT_STATE
+    if state is None or not state.records:
+        return
+
+    try:
+        with torch.cuda.device(state.device):
+            torch.cuda.synchronize(state.device)
+        raw = state.buffer[: len(state.records)].detach().cpu()
+        rows: list[dict[str, object]] = []
+        grouped: dict[tuple[int, int, str, int, int], int] = {}
+        for idx, meta in enumerate(state.records):
+            m = int(meta["m"])
+            topk = int(meta["topk"])
+            valid = raw[idx, :m, :topk].reshape(-1)
+            valid = valid[valid >= 0].to(torch.int64)
+            active = 0
+            max_routes = 0
+            mean_routes = 0.0
+            if valid.numel() > 0:
+                counts = torch.bincount(valid)
+                active = int((counts > 0).sum().item())
+                max_routes = int(counts.max().item())
+                mean_routes = float(valid.numel() / active) if active else 0.0
+            row = {
+                **meta,
+                "active_experts": active,
+                "max_routes_per_expert": max_routes,
+                "mean_routes_per_active": mean_routes,
+            }
+            rows.append(row)
+            key = (m, topk, str(meta["impl"]), active, max_routes)
+            grouped[key] = grouped.get(key, 0) + 1
+
+        payload = {
+            "pid": os.getpid(),
+            "rank": os.environ.get("RANK") or os.environ.get("LOCAL_RANK") or "?",
+            "records": rows,
+            "aggregates": [
+                {
+                    "m": m,
+                    "topk": topk,
+                    "impl": impl,
+                    "active_experts": active,
+                    "max_routes_per_expert": max_routes,
+                    "count": count,
+                }
+                for (m, topk, impl, active, max_routes), count in sorted(grouped.items())
+            ],
+        }
+        path = _route_snapshot_output_path()
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            print(f"b12x moe topk snapshot wrote {path}", flush=True)
+        for item in payload["aggregates"]:
+            print(
+                "b12x moe topk snapshot "
+                f"rank={payload['rank']} pid={payload['pid']} "
+                f"m={item['m']} topk={item['topk']} impl={item['impl']} "
+                f"active_experts={item['active_experts']} "
+                f"max_routes_per_expert={item['max_routes_per_expert']} "
+                f"count={item['count']}",
+                flush=True,
+            )
+    except Exception as exc:  # noqa: BLE001
+        print(f"b12x moe topk snapshot dump failed: {exc!r}", flush=True)
+
+
+def _register_route_snapshot_handlers() -> None:
+    global _ROUTE_SNAPSHOT_EXIT_REGISTERED
+    global _ROUTE_SNAPSHOT_SIGNAL_REGISTERED
+    if not _ROUTE_SNAPSHOT_EXIT_REGISTERED:
+        atexit.register(_dump_route_snapshot)
+        _ROUTE_SNAPSHOT_EXIT_REGISTERED = True
+    if not _ROUTE_SNAPSHOT_SIGNAL_REGISTERED and hasattr(signal, "SIGUSR1"):
+        previous = signal.getsignal(signal.SIGUSR1)
+
+        def _handle_usr1(signum, frame):  # noqa: ANN001
+            _dump_route_snapshot()
+            if callable(previous):
+                previous(signum, frame)
+
+        signal.signal(signal.SIGUSR1, _handle_usr1)
+        _ROUTE_SNAPSHOT_SIGNAL_REGISTERED = True
+
+
+def _get_route_snapshot_state(device: torch.device) -> _RouteSnapshotState | None:
+    global _ROUTE_SNAPSHOT_STATE
+    if not _route_snapshot_enabled():
+        return None
+    try:
+        if torch.cuda.is_current_stream_capturing():
+            return _ROUTE_SNAPSHOT_STATE
+    except Exception:
+        return _ROUTE_SNAPSHOT_STATE
+
+    if _ROUTE_SNAPSHOT_STATE is not None:
+        return _ROUTE_SNAPSHOT_STATE
+
+    max_records = int(os.environ.get("B12X_MOE_TOPK_SNAPSHOT_MAX_RECORDS", "4096"))
+    max_m = int(os.environ.get("B12X_MOE_TOPK_SNAPSHOT_MAX_M", "128"))
+    max_topk = int(os.environ.get("B12X_MOE_TOPK_SNAPSHOT_MAX_TOPK", "8"))
+    with torch.cuda.device(device):
+        buffer = torch.empty(
+            (max_records, max_m, max_topk),
+            dtype=torch.int32,
+            device=device,
+        )
+        buffer.fill_(-1)
+    _ROUTE_SNAPSHOT_STATE = _RouteSnapshotState(
+        device=device,
+        buffer=buffer,
+        records=[],
+        max_m=max_m,
+        max_topk=max_topk,
+        max_records=max_records,
+    )
+    _register_route_snapshot_handlers()
+    print(
+        "b12x moe topk snapshot enabled "
+        f"pid={os.getpid()} device={device} max_records={max_records} "
+        f"max_m={max_m} max_topk={max_topk}",
+        flush=True,
+    )
+    return _ROUTE_SNAPSHOT_STATE
+
+
+def _snapshot_topk_ids(
+    topk_ids: torch.Tensor,
+    *,
+    m: int,
+    num_topk: int,
+    impl: str,
+    activation: str,
+    quant_mode: str,
+) -> None:
+    if not _route_snapshot_enabled() or not topk_ids.is_cuda or topk_ids.ndim != 2:
+        return
+    state = _get_route_snapshot_state(topk_ids.device)
+    if state is None:
+        return
+    if m > state.max_m or num_topk > state.max_topk:
+        return
+    slot = len(state.records)
+    if slot >= state.max_records:
+        return
+    state.records.append(
+        {
+            "slot": slot,
+            "m": int(m),
+            "topk": int(num_topk),
+            "impl": impl,
+            "activation": activation,
+            "quant_mode": quant_mode,
+        }
+    )
+    state.buffer[slot, :m, :num_topk].copy_(topk_ids[:m, :num_topk])
+
+
 def default_moe_quant_mode() -> str:
     return "w4a16" if _env_flag(_MOE_FORCE_A16_ENV, default=False) else "nvfp4"
 
@@ -463,6 +662,11 @@ def clear_tp_moe_caches() -> None:
     global _DYNAMIC_CHUNK_MULTIPLIER_CACHE
     global _DSV4_SILU_DIRECT_HITS
     global _DSV4_SILU_DIRECT_LOGGED
+    global _MICRO_DIRECT_LAUNCH_HITS
+    global _MICRO_DIRECT_LAUNCH_REJECTS
+    global _STATIC_COMPACT_LAUNCH_HITS
+    global _DYNAMIC_LAUNCH_HITS
+    global _SMALL_M_TILE_COMPILE_HITS
     global _DYNAMIC_DOWN_SCALE_CACHE
     _WEIGHT_CACHE.clear()
     _MICRO_KERNEL_CACHE.clear()
@@ -479,6 +683,11 @@ def clear_tp_moe_caches() -> None:
     _DYNAMIC_CHUNK_MULTIPLIER_CACHE = None
     _DSV4_SILU_DIRECT_HITS = 0
     _DSV4_SILU_DIRECT_LOGGED = False
+    _MICRO_DIRECT_LAUNCH_HITS = 0
+    _MICRO_DIRECT_LAUNCH_REJECTS = 0
+    _STATIC_COMPACT_LAUNCH_HITS = 0
+    _DYNAMIC_LAUNCH_HITS = 0
+    _SMALL_M_TILE_COMPILE_HITS = 0
     _DYNAMIC_DOWN_SCALE_CACHE = None
     _LAST_WEIGHTS = (None, None)
     _LAST_KERNEL = (None, None)
@@ -573,9 +782,40 @@ def _dsv4_silu_direct_enabled() -> bool:
     return os.environ.get("B12X_DSV4_SILU_DIRECT", "1") != "0"
 
 
-def get_tp_moe_debug_counters() -> dict[str, int]:
+def _dsv4_exact_max_rows_per_expert(num_tokens: int, total_pairs: int) -> int:
+    mode = os.environ.get("B12X_DSV4_EXACT_MAX_ROWS_PER_EXPERT", "total_pairs")
+    if mode in ("", "0", "total_pairs", "routed_rows"):
+        return total_pairs
+    if mode in ("token", "tokens", "num_tokens"):
+        # SGLang top-k routing returns distinct experts per token, so an exact
+        # DSv4 expert cannot receive more rows than there are decoded tokens.
+        return max(1, num_tokens)
+    try:
+        max_rows = int(mode)
+    except ValueError as exc:
+        raise ValueError(
+            "B12X_DSV4_EXACT_MAX_ROWS_PER_EXPERT must be one of "
+            "'total_pairs', 'token', or a positive integer"
+        ) from exc
+    if max_rows <= 0:
+        raise ValueError("B12X_DSV4_EXACT_MAX_ROWS_PER_EXPERT must be positive")
+    return min(total_pairs, max_rows)
+
+def get_tp_moe_debug_counters() -> dict[str, object]:
     """Return lightweight process-local counters for integration smoke tests."""
-    return {"dsv4_silu_direct_hits": int(_DSV4_SILU_DIRECT_HITS)}
+    return {
+        "dsv4_silu_direct_hits": int(_DSV4_SILU_DIRECT_HITS),
+        "micro_direct_launch_hits": int(_MICRO_DIRECT_LAUNCH_HITS),
+        "micro_direct_launch_rejects": int(_MICRO_DIRECT_LAUNCH_REJECTS),
+        "static_compact_launch_hits": int(_STATIC_COMPACT_LAUNCH_HITS),
+        "dynamic_launch_hits": int(_DYNAMIC_LAUNCH_HITS),
+        "small_m_tile_compile_hits": int(_SMALL_M_TILE_COMPILE_HITS),
+        "static_vector_scatter": bool(_env_flag("B12X_STATIC_VECTOR_SCATTER", default=False)),
+        "static_vector_scatter_width16": bool(
+            _env_flag("B12X_STATIC_VECTOR_SCATTER_WIDTH16", default=False)
+        ),
+        "dsv4_small_m_tile": bool(_env_flag("B12X_MOE_DSV4_SMALL_M_TILE", default=False)),
+    }
 
 
 def _flatten_routing_ids(topk_ids: torch.Tensor) -> torch.Tensor:
@@ -947,6 +1187,11 @@ def _tensor_numel(shape: Tuple[int, ...]) -> int:
     return numel
 
 
+def _direct_micro_workspace_tokens_supported(num_tokens: int) -> bool:
+    max_m = int(os.environ.get("B12X_MOE_DIRECT_MAX_M", "8"))
+    return (1 <= num_tokens <= 8 or num_tokens in (10, 12, 15, 16, 32)) and num_tokens <= max_m
+
+
 def _plan_core_workspace(
     implementation: str,
     quant_mode: str,
@@ -973,7 +1218,7 @@ def _plan_core_workspace(
         and _direct_k_segments_supported(k // (32 * _NVFP4_BLOCK_SIZE))
         and 0 < num_topk <= 32
         and weight_E > 0
-        and routed_rows <= 8 * num_topk
+        and _direct_micro_workspace_tokens_supported(max(1, routed_rows // max(1, num_topk)))
     )
     direct_micro_tokens = max(1, routed_rows // max(1, num_topk))
     barrier_slots = max(1, routed_rows)
@@ -1525,17 +1770,20 @@ def _make_exact_silu_dsv4_decode_plan(
     dtype: torch.dtype,
     num_tokens: int,
     weight_E: int,
+    n: int,
 ) -> TPMoEPlan:
     num_topk = 6
     total_pairs = num_topk * num_tokens
+    max_rows = _dsv4_exact_max_rows_per_expert(num_tokens, total_pairs)
     return TPMoEPlan(
         implementation="static",
+        quant_mode="nvfp4",
         state_E=total_pairs,
         weight_E=weight_E,
         routed_rows=total_pairs,
-        max_rows=total_pairs,
+        max_rows=max_rows,
         k=4096,
-        n=2048,
+        n=n,
         num_topk=num_topk,
         device=device,
         dtype=dtype,
@@ -2011,8 +2259,16 @@ def _select_micro_mma_tiler_mn(
     *,
     resident_clusters: int | None = None,
 ) -> tuple[int, int]:
+    global _SMALL_M_TILE_COMPILE_HITS
     if os.environ.get("B12X_MOE_TILE_MN"):
         return tuple(int(x) for x in os.environ["B12X_MOE_TILE_MN"].split("x"))
+    if (
+        n == 512
+        and _env_flag("B12X_MOE_DSV4_SMALL_M_TILE", default=False)
+        and max_rows <= int(os.environ.get("B12X_MOE_DSV4_SMALL_M_TILE_MAX_ROWS", "168"))
+    ):
+        _SMALL_M_TILE_COMPILE_HITS += 1
+        return (64, 128)
     sm_count = get_num_sm(torch.device("cuda"))
     coarse_tile = (128, 128)
     if max_rows <= 32 and n <= 256:
@@ -2070,6 +2326,14 @@ def _get_static_kernel(
     else:
         mma_tiler_mn = (128, 128)
     dynamic_down_scale = False if quant_mode == "w4a16" else _dynamic_down_scale_enabled()
+    vectorized_scatter = quant_mode != "w4a16" and _env_flag(
+        "B12X_STATIC_VECTOR_SCATTER",
+        default=False,
+    )
+    vectorized_scatter_width16 = vectorized_scatter and _env_flag(
+        "B12X_STATIC_VECTOR_SCATTER_WIDTH16",
+        default=False,
+    )
     if quant_mode != "w4a16" and num_topk > 1:
         mma_tiler_mn = _select_micro_mma_tiler_mn(routed_rows, n, resident_clusters=mac)
 
@@ -2078,7 +2342,7 @@ def _get_static_kernel(
         quant_mode, "static", state_E, weight_E, m, k, n, num_topk, max_rows, mac, mma_tiler_mn, topk_ids_dtype,
         fast_math, activation,
         single_token, share_input_across_experts, share_expert_scales,
-        dynamic_down_scale,
+        dynamic_down_scale, vectorized_scatter, vectorized_scatter_width16,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -2103,13 +2367,15 @@ def _get_static_kernel(
         output_tile_count_n=max(1, (n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1]),
         fast_math=fast_math,
         dynamic_down_scale=dynamic_down_scale,
+        single_token=single_token,
+        share_input_across_experts=share_input_across_experts,
+        share_expert_scales=share_expert_scales,
+        vectorized_scatter=vectorized_scatter,
+        vectorized_scatter_width16=vectorized_scatter_width16,
     )
     kernel = activation_spec.make_static_kernel(
         **kernel_kwargs,
         num_topk=num_topk,
-        single_token=single_token,
-        share_input_across_experts=share_input_across_experts,
-        share_expert_scales=share_expert_scales,
     )
 
     rows_pad_k = align_up(max_rows, 128)
@@ -2410,7 +2676,7 @@ def _get_micro_kernel(
             _LAST_KERNEL = (cache_key, cached)
             return cached
 
-    kernel = activation_spec.make_micro_kernel(
+    kernel_kwargs = dict(
         sf_vec_size=16,
         mma_tiler_mn=(64, 128),
         output_tile_count_n=1,
@@ -2420,6 +2686,7 @@ def _get_micro_kernel(
         single_token=single_token,
         dynamic_down_scale=dynamic_down_scale,
     )
+    kernel = activation_spec.make_micro_kernel(**kernel_kwargs)
     kernel.configure(m, k, n, num_topk, weight_E, max_active_ctas=mac, device=device)
 
     def dummy(dt):
@@ -2987,7 +3254,7 @@ def _launch_exact_relu2_bs1_nemotron(
         resolved.row_counts, resolved.active_expert_count, resolved.weight_expert_ids, resolved.global_to_local_expert,
         launcher.input_gs, launcher.weights.w1_alpha, launcher.weights.w2_alpha, launcher.down_input_scale,
         scatter_output, resolved.token_map, resolved.token_weights,
-        launcher.mac, current_cuda_stream(),
+        current_cuda_stream(),
     )
     return scatter_output
 
@@ -3035,6 +3302,7 @@ def _launch_exact_silu_dsv4_decode(
         dtype=a.dtype,
         num_tokens=m,
         weight_E=weight_E,
+        n=n,
     )
     s = _resolve_workspace(
         workspace,
@@ -3106,7 +3374,6 @@ def _launch_exact_silu_dsv4_decode(
         num_topk=num_topk,
         routed_rows=routed_rows,
         topk_ids_dtype=launch_ids.dtype,
-        input_scales_are_reciprocal=input_scales_are_reciprocal,
         fast_math=fast_math,
         stream=current_cuda_stream(),
         share_input_across_experts=(a1_gscale.numel() == 1),
@@ -3138,6 +3405,8 @@ def _launch_dynamic(
     quant_mode: str = "nvfp4",
     share_input_across_experts: bool = False,
 ) -> None:
+    global _DYNAMIC_LAUNCH_HITS
+    _DYNAMIC_LAUNCH_HITS += 1
     quant_mode = _normalize_quant_mode(quant_mode)
     effective_mac = _get_impl_mac("dynamic", routed_rows=routed_rows)
     if not _dynamic_multicta_enabled():
@@ -3185,7 +3454,7 @@ def _launch_dynamic(
         workspace.physical_tiles_capacity * _dynamic_tile_m(quant_mode),
         workspace.task_capacity,
         workspace.physical_tiles_capacity,
-        mac, stream,
+        stream,
     )
 
 
@@ -3213,6 +3482,11 @@ def _launch_compact_static(
     activation: str = "silu",
     quant_mode: str = "nvfp4",
 ) -> None:
+    global _MICRO_DIRECT_LAUNCH_HITS
+    global _MICRO_DIRECT_LAUNCH_REJECTS
+    global _STATIC_COMPACT_LAUNCH_HITS
+
+    _STATIC_COMPACT_LAUNCH_HITS += 1
     quant_mode = _normalize_quant_mode(quant_mode)
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     micro_cls = activation_spec.micro_kernel_cls
@@ -3242,6 +3516,7 @@ def _launch_compact_static(
             compiled,
             _DIRECT_MICRO_BLOCK_DIM,
         ):
+            _MICRO_DIRECT_LAUNCH_HITS += 1
             _prepare_workspace_for_launch(workspace)
             micro_cls.launch(
                 compiled,
@@ -3264,6 +3539,7 @@ def _launch_compact_static(
                 grid_x=grid_x,
             )
             return
+        _MICRO_DIRECT_LAUNCH_REJECTS += 1
 
     if use_w4a16_micro_compact:
         micro_tile_n = _select_w4a16_micro_mma_tiler_mn(routed_rows, n)[1]
@@ -3290,7 +3566,7 @@ def _launch_compact_static(
             workspace.row_counts, workspace.active_expert_count, workspace.weight_expert_ids, workspace.global_to_local_expert,
             input_gs, weights.w1_alpha, weights.w2_alpha, down_input_scale,
             scatter_output, workspace.token_map, workspace.token_weights,
-            mac, stream,
+            stream,
         )
         return
 
@@ -3331,7 +3607,7 @@ def _launch_compact_static(
         workspace.row_counts, workspace.active_expert_count, workspace.weight_expert_ids, workspace.global_to_local_expert,
         input_gs, weights.w1_alpha, weights.w2_alpha, down_input_scale,
         scatter_output, workspace.token_map, workspace.token_weights,
-        mac, stream,
+        stream,
     )
 
 
@@ -3483,6 +3759,14 @@ def b12x_moe_fp4(
 
     impl = plan.implementation
     max_rows = plan.max_rows
+    _snapshot_topk_ids(
+        topk_ids,
+        m=m,
+        num_topk=num_topk,
+        impl=impl,
+        activation=activation,
+        quant_mode=quant_mode,
+    )
     if impl == "dynamic" and m > plan.max_tokens_per_launch:
         if not workspace_policy.can_chunk:
             raise ValueError(

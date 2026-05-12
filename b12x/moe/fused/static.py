@@ -12,8 +12,9 @@ import cutlass.utils as utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 
 from cutlass.cutlass_dsl import (
-    Int32, Int64, Uint8, Uint64, Integer,
+    Int32, Int64, Uint8, Uint64, T, Integer, dsl_user_op,
 )
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
 
 from b12x.gemm.dense import (
@@ -49,7 +50,7 @@ from b12x.cute.fp4 import (
     threadfence,
     warp_reduce,
 )
-from b12x.cute.fp4 import scatter_add_bf16x2
+from b12x.cute.fp4 import scatter_add_bf16x2, scatter_add_v4_bf16x2
 
 
 _SF_VEC_SIZE = 16
@@ -259,7 +260,6 @@ class _MoEStaticKernelBase:
             self.occupancy,
         )
         self.ab_stage = max(1, min(self.ab_stage, 2))
-
         while True:
             (
                 self.a_smem_layout_staged,
@@ -376,6 +376,40 @@ def _st_shared_i32(addr, val, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _ld_shared_i32(addr, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.s32 $0, [$1];",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_shared_f32(addr, *, loc=None, ip=None) -> cutlass.Float32:
+    return cutlass.Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int32(addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.f32 $0, [$1];",
+            "=f,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 def _compact_unique_get_work_tile(
     *,
     num_active_experts: Int32,
@@ -408,6 +442,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         share_input_across_experts: bool = False,
         share_expert_scales: bool = False,
         dynamic_down_scale: bool = False,
+        vectorized_scatter: bool = False,
+        vectorized_scatter_width16: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -421,6 +457,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         self.single_token = single_token
         self.share_input_across_experts = share_input_across_experts
         self.share_expert_scales = share_expert_scales
+        self.vectorized_scatter = vectorized_scatter
+        self.vectorized_scatter_width16 = vectorized_scatter_width16
 
     @cute.jit
     def _resident_grid_barrier(
@@ -615,7 +653,6 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             cute.size_in_bytes(self.b_dtype, b_smem_one)
             + cute.size_in_bytes(self.sf_dtype, sfb_smem_one)
         )
-
         smem = cutlass.utils.SmemAllocator()
 
         @cute.struct
@@ -713,6 +750,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                 cute.struct.MemRange[cutlass.BFloat16, cute.cosize(epi_smem_staged)],
                 self.buffer_align_bytes,
             ]
+            reduce_scratch: cute.struct.MemRange[cutlass.Float32, 5]
 
         if cutlass.const_expr(self.is_gated):
             storage = smem.allocate(
@@ -822,87 +860,75 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             scatter_output[j // cols, j % cols] = cutlass.BFloat16(0.0)
             j += flat_stride
         cute.arch.sync_threads()
-        if cutlass.const_expr(not self.share_input_across_experts):
+        if cutlass.const_expr((not self.share_input_across_experts) or (not self.single_token)):
             self._resident_grid_barrier(
                 barrier_count, barrier_epoch, Int32(gdim_z), is_cta_leader,
             )
 
         pair_idx = Int32(bidz)
-        while pair_idx < total_pairs:
-            token_idx = Int32(0)
-            weight = cutlass.Float32(0.0)
-            if cutlass.const_expr(not self.single_token):
-                expert_id = topk_ids[pair_idx].to(Int32)
-                token_idx = pair_idx // num_topk
-                weight = topk_weights[pair_idx].to(cutlass.Float32)
-
-            local_expert_id = Int32(0)
-            row = Int32(0)
-            if cutlass.const_expr(self.single_token):
-                local_expert_id = pair_idx
-                expert_id = topk_ids[local_expert_id].to(Int32)
-            else:
+        if cutlass.const_expr(self.share_input_across_experts and not self.single_token):
+            route_local_expert_base_addr = scatter_tok_base_addr
+            route_row_base_addr = scatter_tok_base_addr + Int32(32 * 4)
+            token_loop_idx = Int32(bidz)
+            while token_loop_idx < num_tokens:
                 if is_cta_leader > Int32(0):
-                    prior_local_expert_id = atomic_cas_global_i32(
-                        get_ptr_as_int64(global_to_local_expert, expert_id),
-                        Int32(-1),
-                        Int32(-2),
-                    )
-                    if prior_local_expert_id == Int32(-1):
-                        local_expert_id = atomic_add_global_i32(
-                            get_ptr_as_int64(active_expert_count, Int32(0)),
+                    topk_slot = Int32(0)
+                    while topk_slot < num_topk:
+                        expert_id = topk_ids[token_loop_idx * num_topk + topk_slot].to(Int32)
+                        weight = topk_weights[token_loop_idx * num_topk + topk_slot].to(cutlass.Float32)
+                        local_expert_id = Int32(0)
+                        row = Int32(0)
+                        prior_local_expert_id = atomic_cas_global_i32(
+                            get_ptr_as_int64(global_to_local_expert, expert_id),
+                            Int32(-1),
+                            Int32(-2),
+                        )
+                        if prior_local_expert_id == Int32(-1):
+                            local_expert_id = atomic_add_global_i32(
+                                get_ptr_as_int64(active_expert_count, Int32(0)),
+                                Int32(1),
+                            )
+                            weight_expert_ids[local_expert_id] = expert_id
+                            st_global_release_i32(
+                                get_ptr_as_int64(global_to_local_expert, expert_id),
+                                local_expert_id,
+                            )
+                        else:
+                            if prior_local_expert_id == Int32(-2):
+                                spin_wait_global_eq_i32(
+                                    get_ptr_as_int64(global_to_local_expert, expert_id),
+                                    Int32(-2),
+                                )
+                                prior_local_expert_id = ld_global_acquire_i32(
+                                    get_ptr_as_int64(global_to_local_expert, expert_id),
+                                )
+                            local_expert_id = prior_local_expert_id
+                        row = atomic_add_global_i32(
+                            get_ptr_as_int64(row_counts, local_expert_id),
                             Int32(1),
                         )
-                        weight_expert_ids[local_expert_id] = expert_id
-                        st_global_release_i32(
-                            get_ptr_as_int64(global_to_local_expert, expert_id),
+                        map_idx = local_expert_id * max_rows + row
+                        st_global_i32(get_ptr_as_int64(token_map, map_idx), token_loop_idx)
+                        st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
+                        st_shared_i32(
+                            route_local_expert_base_addr + topk_slot * Int32(4),
                             local_expert_id,
                         )
-                    else:
-                        if prior_local_expert_id == Int32(-2):
-                            spin_wait_global_eq_i32(
-                                get_ptr_as_int64(global_to_local_expert, expert_id),
-                                Int32(-2),
-                            )
-                            prior_local_expert_id = ld_global_acquire_i32(
-                                get_ptr_as_int64(global_to_local_expert, expert_id),
-                            )
-                        local_expert_id = prior_local_expert_id
-                    row = atomic_add_global_i32(
-                        get_ptr_as_int64(row_counts, local_expert_id),
-                        Int32(1),
-                    )
-                    map_idx = local_expert_id * max_rows + row
-                    st_global_i32(get_ptr_as_int64(token_map, map_idx), token_idx)
-                    st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
-                    st_shared_i32(ctrl_base_addr + Int32(0), local_expert_id)
-                    st_shared_i32(ctrl_base_addr + Int32(4), row)
+                        st_shared_i32(
+                            route_row_base_addr + topk_slot * Int32(4),
+                            row,
+                        )
+                        topk_slot += Int32(1)
                 cute.arch.sync_threads()
-                local_expert_id = ld_shared_i32_relaxed(ctrl_base_addr + Int32(0))
-                row = ld_shared_i32_relaxed(ctrl_base_addr + Int32(4))
 
-            should_quantize = Int32(1)
-            packed_local_expert_id = local_expert_id
-            packed_row = row
-            quant_expert_id = expert_id
-            if cutlass.const_expr(self.share_input_across_experts):
-                should_quantize = Int32(1) if pair_idx == Int32(0) else Int32(0)
-                quant_expert_id = topk_ids[Int32(0)].to(Int32)
-                packed_local_expert_id = Int32(0)
-                packed_row = Int32(0)
-
-            # Distribute quantization across ALL CTA threads, not just leader.
-            # Each FP4 block (16 elements) is independent — perfect parallelism.
-            if should_quantize > Int32(0):
-                scale_idx = Int32(0) if cutlass.const_expr(self.share_expert_scales) else quant_expert_id
-                gs_value = input_global_scale[scale_idx].to(cutlass.Float32)
+                gs_value = input_global_scale[Int32(0)].to(cutlass.Float32)
                 sf_idx = Int32(tidx)
                 while sf_idx < sf_blocks_per_row:
                     block_start = sf_idx * Int32(16)
                     values = cute.make_rmem_tensor((16,), cutlass.Float32)
                     block_max = cutlass.Float32(0.0)
                     for elem_idx in cutlass.range_constexpr(16):
-                        value = cutlass.Float32(a_input[token_idx, block_start + Int32(elem_idx)])
+                        value = cutlass.Float32(a_input[token_loop_idx, block_start + Int32(elem_idx)])
                         values[elem_idx] = value
                         block_max = fmax_f32(block_max, fabs_f32(value))
                     packed64 = Uint64(0)
@@ -915,36 +941,161 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                     else:
                         packed64, scale_byte = quantize_block_fp4(values, block_max, gs_value)
 
-                    output_offset = (
-                        packed_local_expert_id * max_rows * output_bytes_per_row
-                        + packed_row * output_bytes_per_row
-                        + sf_idx * Int32(8)
-                    )
-                    st_global_u64(get_ptr_as_int64(packed_a_storage, output_offset), packed64)
+                    topk_slot = Int32(0)
+                    while topk_slot < num_topk:
+                        local_expert_id = ld_shared_i32_relaxed(
+                            route_local_expert_base_addr + topk_slot * Int32(4)
+                        )
+                        row = ld_shared_i32_relaxed(
+                            route_row_base_addr + topk_slot * Int32(4)
+                        )
+                        output_offset = (
+                            local_expert_id * max_rows * output_bytes_per_row
+                            + row * output_bytes_per_row
+                            + sf_idx * Int32(8)
+                        )
+                        st_global_u64(get_ptr_as_int64(packed_a_storage, output_offset), packed64)
 
-                    m_tile_idx = packed_row // Int32(32 * 4)
-                    k_tile_idx = sf_idx // Int32(4)
-                    outer_m_idx = packed_row % Int32(32)
-                    inner_m_idx = (packed_row % Int32(32 * 4)) // Int32(32)
-                    inner_k_idx = sf_idx % Int32(4)
-                    scale_offset = (
-                        packed_local_expert_id * expert_scale_stride
-                        + m_tile_idx * num_k_tiles * Int32(32 * 4 * 4)
-                        + k_tile_idx * Int32(32 * 4 * 4)
-                        + outer_m_idx * Int32(4 * 4)
-                        + inner_m_idx * Int32(4)
-                        + inner_k_idx
-                    )
-                    scale_storage[scale_offset] = scale_byte
+                        m_tile_idx = row // Int32(32 * 4)
+                        k_tile_idx = sf_idx // Int32(4)
+                        outer_m_idx = row % Int32(32)
+                        inner_m_idx = (row % Int32(32 * 4)) // Int32(32)
+                        inner_k_idx = sf_idx % Int32(4)
+                        scale_offset = (
+                            local_expert_id * expert_scale_stride
+                            + m_tile_idx * num_k_tiles * Int32(32 * 4 * 4)
+                            + k_tile_idx * Int32(32 * 4 * 4)
+                            + outer_m_idx * Int32(4 * 4)
+                            + inner_m_idx * Int32(4)
+                            + inner_k_idx
+                        )
+                        scale_storage[scale_offset] = scale_byte
+                        topk_slot += Int32(1)
                     sf_idx += Int32(self.threads_per_cta)
 
-            if cutlass.const_expr(not self.single_token):
                 cute.arch.sync_threads()
-            pair_idx += Int32(gdim_z)
+                token_loop_idx += Int32(gdim_z)
+
+        if cutlass.const_expr(not (self.share_input_across_experts and not self.single_token)):
+            while pair_idx < total_pairs:
+                token_idx = Int32(0)
+                weight = cutlass.Float32(0.0)
+                if cutlass.const_expr(not self.single_token):
+                    expert_id = topk_ids[pair_idx].to(Int32)
+                    token_idx = pair_idx // num_topk
+                    weight = topk_weights[pair_idx].to(cutlass.Float32)
+
+                local_expert_id = Int32(0)
+                row = Int32(0)
+                if cutlass.const_expr(self.single_token):
+                    local_expert_id = pair_idx
+                    expert_id = topk_ids[local_expert_id].to(Int32)
+                else:
+                    if is_cta_leader > Int32(0):
+                        prior_local_expert_id = atomic_cas_global_i32(
+                            get_ptr_as_int64(global_to_local_expert, expert_id),
+                            Int32(-1),
+                            Int32(-2),
+                        )
+                        if prior_local_expert_id == Int32(-1):
+                            local_expert_id = atomic_add_global_i32(
+                                get_ptr_as_int64(active_expert_count, Int32(0)),
+                                Int32(1),
+                            )
+                            weight_expert_ids[local_expert_id] = expert_id
+                            st_global_release_i32(
+                                get_ptr_as_int64(global_to_local_expert, expert_id),
+                                local_expert_id,
+                            )
+                        else:
+                            if prior_local_expert_id == Int32(-2):
+                                spin_wait_global_eq_i32(
+                                    get_ptr_as_int64(global_to_local_expert, expert_id),
+                                    Int32(-2),
+                                )
+                                prior_local_expert_id = ld_global_acquire_i32(
+                                    get_ptr_as_int64(global_to_local_expert, expert_id),
+                                )
+                            local_expert_id = prior_local_expert_id
+                        row = atomic_add_global_i32(
+                            get_ptr_as_int64(row_counts, local_expert_id),
+                            Int32(1),
+                        )
+                        map_idx = local_expert_id * max_rows + row
+                        st_global_i32(get_ptr_as_int64(token_map, map_idx), token_idx)
+                        st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
+                        st_shared_i32(ctrl_base_addr + Int32(0), local_expert_id)
+                        st_shared_i32(ctrl_base_addr + Int32(4), row)
+                    cute.arch.sync_threads()
+                    local_expert_id = ld_shared_i32_relaxed(ctrl_base_addr + Int32(0))
+                    row = ld_shared_i32_relaxed(ctrl_base_addr + Int32(4))
+
+                should_quantize = Int32(1)
+                packed_local_expert_id = local_expert_id
+                packed_row = row
+                quant_expert_id = expert_id
+                if cutlass.const_expr(self.share_input_across_experts):
+                    should_quantize = Int32(1) if pair_idx == Int32(0) else Int32(0)
+                    quant_expert_id = topk_ids[Int32(0)].to(Int32)
+                    packed_local_expert_id = Int32(0)
+                    packed_row = Int32(0)
+
+                # Distribute quantization across ALL CTA threads, not just leader.
+                # Each FP4 block (16 elements) is independent — perfect parallelism.
+                if should_quantize > Int32(0):
+                    scale_idx = Int32(0) if cutlass.const_expr(self.share_expert_scales) else quant_expert_id
+                    gs_value = input_global_scale[scale_idx].to(cutlass.Float32)
+                    sf_idx = Int32(tidx)
+                    while sf_idx < sf_blocks_per_row:
+                        block_start = sf_idx * Int32(16)
+                        values = cute.make_rmem_tensor((16,), cutlass.Float32)
+                        block_max = cutlass.Float32(0.0)
+                        for elem_idx in cutlass.range_constexpr(16):
+                            value = cutlass.Float32(a_input[token_idx, block_start + Int32(elem_idx)])
+                            values[elem_idx] = value
+                            block_max = fmax_f32(block_max, fabs_f32(value))
+                        packed64 = Uint64(0)
+                        scale_byte = Uint8(0)
+                        if cutlass.const_expr(self.is_gated):
+                            if self.fast_math:
+                                packed64, scale_byte = quantize_block_fp4_fast(values, block_max, gs_value)
+                            else:
+                                packed64, scale_byte = quantize_block_fp4(values, block_max, gs_value)
+                        else:
+                            packed64, scale_byte = quantize_block_fp4(values, block_max, gs_value)
+
+                        output_offset = (
+                            packed_local_expert_id * max_rows * output_bytes_per_row
+                            + packed_row * output_bytes_per_row
+                            + sf_idx * Int32(8)
+                        )
+                        st_global_u64(get_ptr_as_int64(packed_a_storage, output_offset), packed64)
+
+                        m_tile_idx = packed_row // Int32(32 * 4)
+                        k_tile_idx = sf_idx // Int32(4)
+                        outer_m_idx = packed_row % Int32(32)
+                        inner_m_idx = (packed_row % Int32(32 * 4)) // Int32(32)
+                        inner_k_idx = sf_idx % Int32(4)
+                        scale_offset = (
+                            packed_local_expert_id * expert_scale_stride
+                            + m_tile_idx * num_k_tiles * Int32(32 * 4 * 4)
+                            + k_tile_idx * Int32(32 * 4 * 4)
+                            + outer_m_idx * Int32(4 * 4)
+                            + inner_m_idx * Int32(4)
+                            + inner_k_idx
+                        )
+                        scale_storage[scale_offset] = scale_byte
+                        sf_idx += Int32(self.threads_per_cta)
+
+                if cutlass.const_expr(not self.single_token):
+                    cute.arch.sync_threads()
+                pair_idx += Int32(gdim_z)
 
         self._resident_grid_barrier(
             barrier_count, barrier_epoch, Int32(gdim_z), is_cta_leader,
         )
+        if cutlass.const_expr(not self.single_token):
+            num_active_experts = active_expert_count[Int32(0)]
 
         gA = cute.local_tile(mA, self.sa_tile_shape_mk, (None, None, None))
         # FC1 weights tile over N. Gated activation packs [up, gate] along N;
@@ -1675,31 +1826,163 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
 
                             for scatter_n_chunk in cutlass.range_constexpr(scatter_n_chunks):
                                 chunk_n_base = warp_n_base + Int32(scatter_n_chunk * 128)
-                                pair_idx = lane_id
-                                while pair_idx < warp_epi_rows * Int32(32):
-                                    local_row = pair_idx >> Int32(5)
-                                    local_pair_col = pair_idx & Int32(31)
-                                    global_col = tile_n_base_cur + chunk_n_base + local_pair_col * Int32(2)
-                                    cached_row = rows_offset + warp_m_base + local_row
-                                    tok = Int32(0)
-                                    wv = cutlass.Float32(0.0)
-                                    if lane_id == Int32(0):
-                                        tok = _ld_shared_i32(scatter_tok_base_addr + cached_row * Int32(4))
-                                        wv = _ld_shared_f32(scatter_weight_base_addr + cached_row * Int32(4))
-                                    tok = cute.arch.shuffle_sync(tok, Int32(0))
-                                    wv = cute.arch.shuffle_sync(wv, Int32(0))
-                                    sc_v0 = cutlass.Float32(
-                                        sC[warp_m_base + local_row, chunk_n_base + local_pair_col * Int32(2), epi_buffer]
-                                    )
-                                    sc_v1 = cutlass.Float32(
-                                        sC[warp_m_base + local_row, chunk_n_base + local_pair_col * Int32(2) + Int32(1), epi_buffer]
-                                    )
-                                    scatter_add_bf16x2(
-                                        get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
-                                        wv * sc_v0,
-                                        wv * sc_v1,
-                                    )
-                                    pair_idx += Int32(self.num_threads_per_warp)
+                                if cutlass.const_expr(self.vectorized_scatter):
+                                    if cutlass.const_expr(self.vectorized_scatter_width16):
+                                        tile_vec_cols = Int32(64) // Int32(16)
+                                        vec_idx = lane_id
+                                        while vec_idx < warp_epi_rows * tile_vec_cols:
+                                            local_row = vec_idx // tile_vec_cols
+                                            local_vec_col = vec_idx - local_row * tile_vec_cols
+                                            local_col = chunk_n_base + local_vec_col * Int32(16)
+                                            global_col = tile_n_base_cur + local_col
+                                            cached_row = rows_offset + warp_m_base + local_row
+                                            tok = _ld_shared_i32(scatter_tok_base_addr + cached_row * Int32(4))
+                                            wv = _ld_shared_f32(scatter_weight_base_addr + cached_row * Int32(4))
+                                            sc_v0 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col, epi_buffer]
+                                            )
+                                            sc_v1 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(1), epi_buffer]
+                                            )
+                                            sc_v2 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(2), epi_buffer]
+                                            )
+                                            sc_v3 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(3), epi_buffer]
+                                            )
+                                            sc_v4 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(4), epi_buffer]
+                                            )
+                                            sc_v5 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(5), epi_buffer]
+                                            )
+                                            sc_v6 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(6), epi_buffer]
+                                            )
+                                            sc_v7 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(7), epi_buffer]
+                                            )
+                                            sc_v8 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(8), epi_buffer]
+                                            )
+                                            sc_v9 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(9), epi_buffer]
+                                            )
+                                            sc_v10 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(10), epi_buffer]
+                                            )
+                                            sc_v11 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(11), epi_buffer]
+                                            )
+                                            sc_v12 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(12), epi_buffer]
+                                            )
+                                            sc_v13 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(13), epi_buffer]
+                                            )
+                                            sc_v14 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(14), epi_buffer]
+                                            )
+                                            sc_v15 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(15), epi_buffer]
+                                            )
+                                            scatter_add_v4_bf16x2(
+                                                get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
+                                                wv * sc_v0,
+                                                wv * sc_v1,
+                                                wv * sc_v2,
+                                                wv * sc_v3,
+                                                wv * sc_v4,
+                                                wv * sc_v5,
+                                                wv * sc_v6,
+                                                wv * sc_v7,
+                                            )
+                                            scatter_add_v4_bf16x2(
+                                                get_ptr_as_int64(scatter_output, tok * scatter_N + global_col + Int32(8)),
+                                                wv * sc_v8,
+                                                wv * sc_v9,
+                                                wv * sc_v10,
+                                                wv * sc_v11,
+                                                wv * sc_v12,
+                                                wv * sc_v13,
+                                                wv * sc_v14,
+                                                wv * sc_v15,
+                                            )
+                                            vec_idx += Int32(self.num_threads_per_warp)
+                                    else:
+                                        tile_vec_cols = Int32(64) // Int32(8)
+                                        vec_idx = lane_id
+                                        while vec_idx < warp_epi_rows * tile_vec_cols:
+                                            local_row = vec_idx // tile_vec_cols
+                                            local_vec_col = vec_idx - local_row * tile_vec_cols
+                                            local_col = chunk_n_base + local_vec_col * Int32(8)
+                                            global_col = tile_n_base_cur + local_col
+                                            cached_row = rows_offset + warp_m_base + local_row
+                                            tok = _ld_shared_i32(scatter_tok_base_addr + cached_row * Int32(4))
+                                            wv = _ld_shared_f32(scatter_weight_base_addr + cached_row * Int32(4))
+                                            sc_v0 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col, epi_buffer]
+                                            )
+                                            sc_v1 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(1), epi_buffer]
+                                            )
+                                            sc_v2 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(2), epi_buffer]
+                                            )
+                                            sc_v3 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(3), epi_buffer]
+                                            )
+                                            sc_v4 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(4), epi_buffer]
+                                            )
+                                            sc_v5 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(5), epi_buffer]
+                                            )
+                                            sc_v6 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(6), epi_buffer]
+                                            )
+                                            sc_v7 = cutlass.Float32(
+                                                sC[warp_m_base + local_row, local_col + Int32(7), epi_buffer]
+                                            )
+                                            scatter_add_v4_bf16x2(
+                                                get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
+                                                wv * sc_v0,
+                                                wv * sc_v1,
+                                                wv * sc_v2,
+                                                wv * sc_v3,
+                                                wv * sc_v4,
+                                                wv * sc_v5,
+                                                wv * sc_v6,
+                                                wv * sc_v7,
+                                            )
+                                            vec_idx += Int32(self.num_threads_per_warp)
+                                else:
+                                    pair_idx = lane_id
+                                    while pair_idx < warp_epi_rows * Int32(32):
+                                        local_row = pair_idx >> Int32(5)
+                                        local_pair_col = pair_idx & Int32(31)
+                                        local_col = chunk_n_base + local_pair_col * Int32(2)
+                                        global_col = tile_n_base_cur + local_col
+                                        cached_row = rows_offset + warp_m_base + local_row
+                                        tok = Int32(0)
+                                        wv = cutlass.Float32(0.0)
+                                        if lane_id == Int32(0):
+                                            tok = _ld_shared_i32(scatter_tok_base_addr + cached_row * Int32(4))
+                                            wv = _ld_shared_f32(scatter_weight_base_addr + cached_row * Int32(4))
+                                        tok = cute.arch.shuffle_sync(tok, Int32(0))
+                                        wv = cute.arch.shuffle_sync(wv, Int32(0))
+                                        sc_v0 = cutlass.Float32(
+                                            sC[warp_m_base + local_row, local_col, epi_buffer]
+                                        )
+                                        sc_v1 = cutlass.Float32(
+                                            sC[warp_m_base + local_row, local_col + Int32(1), epi_buffer]
+                                        )
+                                        scatter_add_bf16x2(
+                                            get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
+                                            wv * sc_v0,
+                                            wv * sc_v1,
+                                        )
+                                        pair_idx += Int32(self.num_threads_per_warp)
 
                             self.epilog_sync_barrier.arrive_and_wait()
 
@@ -1775,11 +2058,23 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                 local_expert_idx = tc[2]
                 if cutlass.const_expr(self.single_token):
                     weight_expert_idx = topk_ids[local_expert_idx].to(Int32)
+                    valid_rows = Int32(1)
                 else:
                     weight_expert_idx = weight_expert_ids[local_expert_idx]
+                    valid_rows = row_counts[local_expert_idx]
+                tile_m_base = tc[0] * Int32(self.tile_shape_mnk[0])
+                valid_tile_rows = valid_rows - tile_m_base
+                if valid_tile_rows > Int32(self.tile_shape_mnk[0]):
+                    valid_tile_rows = Int32(self.tile_shape_mnk[0])
+                if valid_tile_rows < Int32(0):
+                    valid_tile_rows = Int32(0)
+                sa_row_base = (
+                    (tc[0] % Int32(self.sa_tiles_per_block))
+                    * Int32(self.tile_shape_mnk[0])
+                )
                 input_local_expert_idx = (
                     Int32(0)
-                    if cutlass.const_expr(self.share_input_across_experts)
+                    if cutlass.const_expr(self.share_input_across_experts and self.single_token)
                     else local_expert_idx
                 )
 

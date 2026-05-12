@@ -1,0 +1,100 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      16,
+      32
+    ],
+    "block_scale": 0.25,
+    "candidate_tile_mn": "64x256",
+    "cosine_threshold": 0.999,
+    "direct_max_m": null,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 100,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 512.0,
+    "min_speedup": 1.0,
+    "output": "/results/dsv4_moe_tile64x256_mac160_noflush_20260511.json",
+    "seed": 20260511,
+    "topk": 6,
+    "tsv_output": "/results/dsv4_moe_tile64x256_mac160_noflush_20260511.tsv",
+    "warmup": 8
+  },
+  "benchmark": "dsv4_moe_tp4_b12x_direct_vs_generic",
+  "rows": [
+    {
+      "correctness": {
+        "cosine": NaN,
+        "direct_norm": NaN,
+        "finite": false,
+        "generic_norm": NaN,
+        "max_abs": NaN,
+        "mean_abs": NaN,
+        "passed": false,
+        "rmse": NaN
+      },
+      "direct": {
+        "median_us": NaN,
+        "min_us": NaN,
+        "p90_us": NaN
+      },
+      "direct_hits": 0,
+      "error": "AttributeError: 'StorageGatedShared' object has no attribute 'reduce_scratch'",
+      "generic": {
+        "median_us": NaN,
+        "min_us": NaN,
+        "p90_us": NaN
+      },
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 16,
+        "topk": 6
+      },
+      "speedup": NaN
+    },
+    {
+      "correctness": {
+        "cosine": NaN,
+        "direct_norm": NaN,
+        "finite": false,
+        "generic_norm": NaN,
+        "max_abs": NaN,
+        "mean_abs": NaN,
+        "passed": false,
+        "rmse": NaN
+      },
+      "direct": {
+        "median_us": NaN,
+        "min_us": NaN,
+        "p90_us": NaN
+      },
+      "direct_hits": 0,
+      "error": "AttributeError: 'StorageGatedShared' object has no attribute 'reduce_scratch'",
+      "generic": {
+        "median_us": NaN,
+        "min_us": NaN,
+        "p90_us": NaN
+      },
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 32,
+        "topk": 6
+      },
+      "speedup": NaN
+    }
+  ]
+}

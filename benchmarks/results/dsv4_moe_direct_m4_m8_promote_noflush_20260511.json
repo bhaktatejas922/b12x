@@ -1,0 +1,100 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      4,
+      8
+    ],
+    "block_scale": 0.25,
+    "candidate_tile_mn": null,
+    "cosine_threshold": 0.9999,
+    "direct_max_m": 8,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 100,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 256.0,
+    "min_speedup": 1.02,
+    "output": "/results/dsv4_moe_direct_m4_m8_promote_noflush_20260511.json",
+    "seed": 20260511,
+    "topk": 6,
+    "tsv_output": "/results/dsv4_moe_direct_m4_m8_promote_noflush_20260511.tsv",
+    "warmup": 8
+  },
+  "benchmark": "dsv4_moe_tp4_b12x_direct_vs_generic",
+  "rows": [
+    {
+      "correctness": {
+        "cosine": 0.9999715685844421,
+        "direct_norm": 332112.5,
+        "finite": true,
+        "generic_norm": 332118.28125,
+        "max_abs": 128.0,
+        "mean_abs": 13.687092781066895,
+        "passed": true,
+        "rmse": 19.559785842895508
+      },
+      "direct": {
+        "median_us": 38.51199895143509,
+        "min_us": 38.46399858593941,
+        "p90_us": 40.54399952292442
+      },
+      "direct_hits": 9,
+      "error": null,
+      "generic": {
+        "median_us": 99.93600100278854,
+        "min_us": 98.91200065612793,
+        "p90_us": 101.98400169610977
+      },
+      "micro_hits": 9,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 4,
+        "topk": 6
+      },
+      "speedup": 2.594931546628134
+    },
+    {
+      "correctness": {
+        "cosine": 0.9999646544456482,
+        "direct_norm": 504004.5625,
+        "finite": true,
+        "generic_norm": 503941.25,
+        "max_abs": 160.0,
+        "mean_abs": 16.178489685058594,
+        "passed": true,
+        "rmse": 23.41783332824707
+      },
+      "direct": {
+        "median_us": 93.79199892282486,
+        "min_us": 90.04800021648407,
+        "p90_us": 93.82399916648865
+      },
+      "direct_hits": 9,
+      "error": null,
+      "generic": {
+        "median_us": 132.7040046453476,
+        "min_us": 126.56000256538391,
+        "p90_us": 136.80000603199005
+      },
+      "micro_hits": 9,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 8,
+        "topk": 6
+      },
+      "speedup": 1.4148755349008055
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+{
+  "timestamp_utc": "2026-05-11T18:52:54Z",
+  "benchmark": "dsv4_sparse_mla_main_only",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cuda_capability": [
+    12,
+    0
+  ],
+  "env": {
+    "B12X_MLA_DSV4_ENABLE_KERNEL": "1",
+    "B12X_MLA_FORCE_REFERENCE": null
+  },
+  "results": [
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "graph": true,
+      "correct": true,
+      "v1": {
+        "mean_us": 179.16271209716797,
+        "median_us": 179.16271209716797,
+        "p90_us": 179.16271209716797,
+        "out_cos_ref": 0.9999999403953552,
+        "lse_max_abs_ref": 0.008434772491455078
+      },
+      "b12x": {
+        "mean_us": 51.395840644836426,
+        "median_us": 51.395840644836426,
+        "p90_us": 51.395840644836426,
+        "out_cos_ref": 0.9999947547912598,
+        "out_cos_v1": 0.999994695186615,
+        "lse_max_abs_ref": 8.20159912109375e-05
+      },
+      "speedup_median": 3.4859379640318786
+    },
+    {
+      "rows": 32,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "graph": true,
+      "correct": true,
+      "v1": {
+        "mean_us": 179.14432525634766,
+        "median_us": 179.14432525634766,
+        "p90_us": 179.14432525634766,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.009098052978515625
+      },
+      "b12x": {
+        "mean_us": 53.27343940734863,
+        "median_us": 53.27343940734863,
+        "p90_us": 53.27343940734863,
+        "out_cos_ref": 0.9999949932098389,
+        "out_cos_v1": 0.9999949932098389,
+        "lse_max_abs_ref": 0.000102996826171875
+      },
+      "speedup_median": 3.3627324845040167
+    },
+    {
+      "rows": 64,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "graph": true,
+      "correct": true,
+      "v1": {
+        "mean_us": 354.5278549194336,
+        "median_us": 354.5278549194336,
+        "p90_us": 354.5278549194336,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.008893489837646484
+      },
+      "b12x": {
+        "mean_us": 63.503360748291016,
+        "median_us": 63.503360748291016,
+        "p90_us": 63.503360748291016,
+        "out_cos_ref": 0.9999949336051941,
+        "out_cos_v1": 0.9999948740005493,
+        "lse_max_abs_ref": 0.0001087188720703125
+      },
+      "speedup_median": 5.582820353786938
+    }
+  ]
+}

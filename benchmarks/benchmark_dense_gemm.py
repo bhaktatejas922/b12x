@@ -9,10 +9,12 @@ decode-style batch sizes.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import pathlib
 import statistics
 import sys
+import time
 from typing import Callable, List
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -58,6 +60,29 @@ class BenchmarkAbort(RuntimeError):
 
 class CorrectnessError(BenchmarkAbort):
     """Raised when replay outputs fail the correctness gate."""
+
+
+def parse_gemm_spec(spec: str) -> tuple[str, int, int, str]:
+    """Parse a benchmark shape as name:K:N[:note]."""
+    parts = spec.split(":", 3)
+    if len(parts) not in (3, 4):
+        raise argparse.ArgumentTypeError(
+            "gemm specs must use name:K:N or name:K:N:note"
+        )
+    name = parts[0]
+    try:
+        k = int(parts[1])
+        n = int(parts[2])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"K and N must be integers in gemm spec {spec!r}"
+        ) from exc
+    note = parts[3] if len(parts) == 4 else "custom shape"
+    if not name or k <= 0 or n <= 0:
+        raise argparse.ArgumentTypeError(
+            f"invalid gemm spec {spec!r}; name must be non-empty and K/N positive"
+        )
+    return name, k, n, note
 
 
 def resolve_l2_flush_bytes(bytes_hint: int) -> int:
@@ -286,6 +311,18 @@ def main():
     parser.add_argument("--iters", type=int, default=100)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=BATCH_SIZES)
     parser.add_argument(
+        "--gemm-spec",
+        action="append",
+        type=parse_gemm_spec,
+        default=None,
+        help=(
+            "Custom shape as name:K:N[:note]. May be repeated. "
+            "Defaults to the Nemotron shared-expert down projection."
+        ),
+    )
+    parser.add_argument("--json-output", type=pathlib.Path, default=None)
+    parser.add_argument("--tsv-output", type=pathlib.Path, default=None)
+    parser.add_argument(
         "--flush-l2",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -318,9 +355,13 @@ def main():
     torch.empty(1, device="cuda")
     l2_flush = make_l2_flush_fn(enabled=args.flush_l2, bytes_hint=args.l2_flush_bytes)
     l2_flush_bytes = resolve_l2_flush_bytes(args.l2_flush_bytes) if args.flush_l2 else 0
+    gemm_specs = args.gemm_spec if args.gemm_spec is not None else GEMM_SPECS
 
     print(f"Dense FP4 GEMM: b12x vs {REFERENCE_LABEL}")
-    print("NVIDIA Nemotron 3 Super shared-expert down-proj")
+    if args.gemm_spec is None:
+        print("NVIDIA Nemotron 3 Super shared-expert down-proj")
+    else:
+        print("Custom dense FP4 GEMM specs")
     print("Timing mode: CUDA graph replay")
     if args.flush_l2:
         print(f"L2 flush: on ({l2_flush_bytes / (1 << 20):.1f} MiB per launch)")
@@ -335,8 +376,9 @@ def main():
 
     # Collect all results for summary
     all_results = []  # (name, bs, M, N, K, b12x_med, ref_med)
+    run_records = []
 
-    for name, K, N, note in GEMM_SPECS:
+    for name, K, N, note in gemm_specs:
         print(f"{'=' * 75}")
         print(f"  {name}  K={K} N={N}  [{note}]")
         print(f"{'=' * 75}")
@@ -378,6 +420,23 @@ def main():
             print("  ".join(parts) + "  " + "  ".join(ratios) + "  (graph us)")
 
             all_results.append((name, bs, M, N, K, b12x_med, ref_med))
+            run_records.append(
+                {
+                    "name": name,
+                    "note": note,
+                    "batch_size": bs,
+                    "m": M,
+                    "n": N,
+                    "k": K,
+                    "b12x_median_us": b12x_med,
+                    "flashinfer_cutlass_median_us": ref_med,
+                    "b12x_over_flashinfer_cutlass": (
+                        b12x_med / ref_med
+                        if b12x_med is not None and ref_med is not None
+                        else None
+                    ),
+                }
+            )
 
         print()
 
@@ -391,7 +450,7 @@ def main():
     print("  " + "-" * 70)
 
     ref_ratios = []
-    for name, K, N, note in GEMM_SPECS:
+    for name, K, N, note in gemm_specs:
         row = f"  {name:<30}"
         for bs in args.batch_sizes:
             match = [r for r in all_results if r[0] == name and r[1] == bs]
@@ -409,6 +468,61 @@ def main():
             geo *= r
         geo **= 1.0 / len(ref_ratios)
         print(f"\n  geo mean: {geo:.2f}x")
+
+    if args.json_output is not None:
+        args.json_output.parent.mkdir(parents=True, exist_ok=True)
+        args.json_output.write_text(
+            json.dumps(
+                {
+                    "created_unix": time.time(),
+                    "reference_backend": REFERENCE_BACKEND,
+                    "reference_label": REFERENCE_LABEL,
+                    "cosine_threshold": COSINE_THRESHOLD,
+                    "warmup": args.warmup,
+                    "iters": args.iters,
+                    "flush_l2": args.flush_l2,
+                    "l2_flush_bytes": l2_flush_bytes,
+                    "records": run_records,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+    if args.tsv_output is not None:
+        args.tsv_output.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            "\t".join(
+                [
+                    "name",
+                    "m",
+                    "n",
+                    "k",
+                    "b12x_median_us",
+                    "flashinfer_cutlass_median_us",
+                    "b12x_over_flashinfer_cutlass",
+                ]
+            )
+        ]
+        for record in run_records:
+            lines.append(
+                "\t".join(
+                    [
+                        str(record["name"]),
+                        str(record["m"]),
+                        str(record["n"]),
+                        str(record["k"]),
+                        "" if record["b12x_median_us"] is None else f"{record['b12x_median_us']:.6f}",
+                        "" if record["flashinfer_cutlass_median_us"] is None else f"{record['flashinfer_cutlass_median_us']:.6f}",
+                        (
+                            ""
+                            if record["b12x_over_flashinfer_cutlass"] is None
+                            else f"{record['b12x_over_flashinfer_cutlass']:.6f}"
+                        ),
+                    ]
+                )
+            )
+        args.tsv_output.write_text("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,2 @@
+rows	heads	width	graph	correct	v1_median_us	b12x_median_us	speedup_median	b12x_cos_ref	b12x_lse_max_abs_ref
+16	64	128	0	1	187.855996	171.648003	1.094426	0.999994755	0.000082016

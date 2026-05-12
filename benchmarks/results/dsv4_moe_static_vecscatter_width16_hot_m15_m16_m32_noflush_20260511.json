@@ -1,0 +1,158 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      15,
+      16,
+      32
+    ],
+    "block_scale": 0.25,
+    "candidate_disable_dsv4_direct": false,
+    "candidate_exact_max_rows_per_expert": null,
+    "candidate_quant_mode": "nvfp4",
+    "candidate_scalar_a1_gscale": false,
+    "candidate_static_cutover_pairs": null,
+    "candidate_static_max_active_clusters": null,
+    "candidate_static_vector_scatter": true,
+    "candidate_static_vector_scatter_width16": true,
+    "candidate_tile_mn": null,
+    "cosine_threshold": 0.999,
+    "direct_max_m": null,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 80,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 512.0,
+    "min_speedup": 1.0,
+    "output": "benchmarks/results/dsv4_moe_static_vecscatter_width16_hot_m15_m16_m32_noflush_20260511.json",
+    "profile_direct_eager_only": false,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "hot",
+    "routing_tile_tokens": 4,
+    "seed": 20260511,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_static_vecscatter_width16_hot_m15_m16_m32_noflush_20260511.tsv",
+    "warmup": 10
+  },
+  "benchmark": "dsv4_moe_tp4_b12x_direct_vs_generic",
+  "rows": [
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999688863754272,
+        "direct_norm": 844689.0,
+        "finite": true,
+        "generic_norm": 844694.125,
+        "max_abs": 256.0,
+        "mean_abs": 18.17340087890625,
+        "passed": true,
+        "rmse": 26.891050338745117
+      },
+      "direct": {
+        "median_us": 52.83199995756149,
+        "min_us": 50.75199902057648,
+        "p90_us": 52.928000688552856
+      },
+      "direct_hits": 0,
+      "error": null,
+      "generic": {
+        "median_us": 73.31199944019318,
+        "min_us": 73.27999919652939,
+        "p90_us": 75.3600001335144
+      },
+      "max_routes_per_expert": 15,
+      "mean_routes_per_active_expert": 15.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 15,
+        "topk": 6
+      },
+      "speedup": 1.3876438427294577
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999694228172302,
+        "direct_norm": 893120.875,
+        "finite": true,
+        "generic_norm": 893028.3125,
+        "max_abs": 256.0,
+        "mean_abs": 18.381248474121094,
+        "passed": true,
+        "rmse": 27.305133819580078
+      },
+      "direct": {
+        "median_us": 50.75199902057648,
+        "min_us": 48.70399832725525,
+        "p90_us": 50.783999264240265
+      },
+      "direct_hits": 12,
+      "error": null,
+      "generic": {
+        "median_us": 73.31199944019318,
+        "min_us": 72.28799909353256,
+        "p90_us": 73.31199944019318
+      },
+      "max_routes_per_expert": 16,
+      "mean_routes_per_active_expert": 16.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 16,
+        "topk": 6
+      },
+      "speedup": 1.4445145187378758
+    },
+    {
+      "active_experts": 6,
+      "correctness": {
+        "cosine": 0.9999698996543884,
+        "direct_norm": 1203318.125,
+        "finite": true,
+        "generic_norm": 1203295.0,
+        "max_abs": 320.0,
+        "mean_abs": 17.31559181213379,
+        "passed": true,
+        "rmse": 25.814790725708008
+      },
+      "direct": {
+        "median_us": 67.16799736022949,
+        "min_us": 66.11199676990509,
+        "p90_us": 67.23199784755707
+      },
+      "direct_hits": 12,
+      "error": null,
+      "generic": {
+        "median_us": 116.31999909877777,
+        "min_us": 114.23999816179276,
+        "p90_us": 116.31999909877777
+      },
+      "max_routes_per_expert": 32,
+      "mean_routes_per_active_expert": 32.0,
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 32,
+        "topk": 6
+      },
+      "speedup": 1.7317770913272967
+    }
+  ]
+}

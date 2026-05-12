@@ -59,6 +59,8 @@ class MoEStaticKernelRelu2(MoEStaticKernelBackend):
         share_input_across_experts: bool = False,
         share_expert_scales: bool = False,
         dynamic_down_scale: bool = False,
+        vectorized_scatter: bool = False,
+        vectorized_scatter_width16: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -71,6 +73,8 @@ class MoEStaticKernelRelu2(MoEStaticKernelBackend):
             share_input_across_experts=share_input_across_experts,
             share_expert_scales=share_expert_scales,
             dynamic_down_scale=dynamic_down_scale,
+            vectorized_scatter=vectorized_scatter,
+            vectorized_scatter_width16=vectorized_scatter_width16,
         )
 
 

@@ -1,0 +1,865 @@
+"""Monkey-patch ``flash_mla.flash_mla_with_kvcache`` to dispatch DSv4 sparse
+MLA calls to the b12x CuTe DSL kernel.
+
+Activated by setting ``B12X_MLA_DSV4_CUTE=1`` in the environment.  The legacy
+``B12X_MLA_DECODE_CUTE=1`` name is kept as an alias for existing launchers.
+When activated, ``apply_dsv4_sparse_mla_decode_patch()`` replaces
+``flash_mla.flash_mla_interface.flash_mla_with_kvcache`` with a wrapper that
+intercepts the DSv4 sparse MLA contract (FP8 KV cache, indices supplied,
+H_Q=64 / H_Q=16 head budgets) and routes to
+:func:`b12x.cute.sm120.sparse_mla_decode_dsv4.run_dsv4_sparse_mla_decode`.
+
+All other shapes/dtypes fall through to the upstream / V1-patched
+implementation.
+
+Important: this integration hook is intentionally gated OFF by default.  The
+DSv4 oracle supports the live main tier, extra tier, and attention sink
+semantics, but the CuTe kernel body must accept the page-major MODEL1 layout
+before this can be used as a production fast path.
+
+Mirror of Track A's prewarm-before-graph-capture pattern: see
+``b12x/integration/dsv4_allreduce_patch.py`` for the proven recipe.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import threading
+from contextlib import contextmanager
+from typing import Any, Callable, Optional, Tuple
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Configuration knobs
+# ---------------------------------------------------------------------------
+_ENV_ENABLE_PRIMARY = "B12X_MLA_DSV4_CUTE"
+_ENV_ENABLE = "B12X_MLA_DECODE_CUTE"
+_ENV_PREFILL_ROWS4_UNION = "B12X_MLA_DSV4_PREFILL_ROWS4_UNION"
+_ENV_DRYRUN = "B12X_MLA_DECODE_CUTE_DRYRUN"
+_ENV_DRYRUN_MAX_LOGS = "B12X_MLA_DECODE_CUTE_DRYRUN_MAX_LOGS"
+_ENV_ANALYZE_INDICES = "B12X_MLA_DSV4_ANALYZE_INDICES"
+_ENV_ANALYZE_ROWS = "B12X_MLA_DSV4_ANALYZE_ROWS"
+_ENV_ALLOW_EXTRA = "B12X_MLA_DECODE_CUTE_ALLOW_EXTRA"
+_ENV_MIN_ROWS = "B12X_MLA_DSV4_CUTE_MIN_ROWS"
+_ENV_MAX_ROWS = "B12X_MLA_DSV4_CUTE_MAX_ROWS"
+_ENV_PREWARM = "B12X_MLA_DECODE_CUTE_PREWARM"
+_ENV_PREWARM_MAIN_PAGES = "B12X_MLA_DECODE_CUTE_PREWARM_MAIN_PAGES"
+_ENV_PREWARM_EXTRA_PAGES = "B12X_MLA_DECODE_CUTE_PREWARM_EXTRA_PAGES"
+_ENV_PREWARM_ROWS = "B12X_MLA_DECODE_CUTE_PREWARM_ROWS"
+_ENV_PREWARM_HEADS = "B12X_MLA_DECODE_CUTE_PREWARM_HEADS"
+_ENV_PREFILL_PREWARM_ROWS = "B12X_MLA_DSV4_PREFILL_PREWARM_ROWS"
+_ENV_PREFILL_PREWARM_HEADS = "B12X_MLA_DSV4_PREFILL_PREWARM_HEADS"
+_ENV_VERBOSE_PRIMARY = "B12X_MLA_DSV4_CUTE_VERBOSE"
+_ENV_VERBOSE = "B12X_MLA_DECODE_CUTE_VERBOSE"
+_ENV_KERNEL_ENABLE = "B12X_MLA_DSV4_ENABLE_KERNEL"
+
+_DSV4_NOPE_DIM = 448
+_DSV4_ROPE_DIM = 64
+_DSV4_HEAD_DIM = _DSV4_NOPE_DIM + _DSV4_ROPE_DIM   # 512
+_DSV4_V_HEAD_DIM = 512
+_DSV4_PACKED_BYTES = 584
+
+# Module-level latches so the patch is idempotent.
+_PATCH_LOCK = threading.Lock()
+_PATCH_APPLIED = False
+_DRYRUN_LOG_COUNT = 0
+_DRYRUN_LOG_LOCK = threading.Lock()
+_ANALYZE_LOGGED = False
+_ANALYZE_LOG_LOCK = threading.Lock()
+_PREWARM_LOCK = threading.Lock()
+_PREWARMED_DEVICE_INDICES: set[int] = set()
+_GRAPH_CAPTURE_HOOKED = False
+
+
+def _enabled() -> bool:
+    return _decode_enabled() or _prefill_rows4_union_enabled()
+
+
+def _decode_enabled() -> bool:
+    return (
+        os.environ.get(_ENV_ENABLE_PRIMARY, "0") in ("1", "true", "yes", "on")
+        or os.environ.get(_ENV_ENABLE, "0") in ("1", "true", "yes", "on")
+    )
+
+
+def _prefill_rows4_union_enabled() -> bool:
+    return os.environ.get(_ENV_PREFILL_ROWS4_UNION, "0") in ("1", "true", "yes", "on")
+
+
+def _verbose() -> bool:
+    return (
+        os.environ.get(_ENV_VERBOSE_PRIMARY, "0") in ("1", "true", "yes", "on")
+        or os.environ.get(_ENV_VERBOSE, "0") in ("1", "true", "yes", "on")
+    )
+
+
+def _dryrun() -> bool:
+    return os.environ.get(_ENV_DRYRUN, "0") in ("1", "true", "yes", "on")
+
+
+def _dryrun_max_logs() -> int:
+    try:
+        return max(0, int(os.environ.get(_ENV_DRYRUN_MAX_LOGS, "32")))
+    except ValueError:
+        return 32
+
+
+def _analyze_indices_enabled() -> bool:
+    return os.environ.get(_ENV_ANALYZE_INDICES, "0") in ("1", "true", "yes", "on")
+
+
+def _analyze_rows() -> int:
+    raw = os.environ.get(_ENV_ANALYZE_ROWS, "256")
+    try:
+        return max(2, int(raw))
+    except ValueError:
+        return 256
+
+
+def _prewarm_enabled() -> bool:
+    return os.environ.get(_ENV_PREWARM, "1") in ("1", "true", "yes", "on")
+
+
+def _is_launch_server_parent_process() -> bool:
+    """Return True in the top-level API/server launcher process.
+
+    The b12x MLA prewarm is useful only in scheduler workers that will capture
+    CUDA graphs. Running it in the parent process performs GPU JIT work before
+    SGLang forks workers and can stall boot while warming kernels that will not
+    be replayed by that process.
+    """
+
+    if os.getpid() == 1:
+        return True
+    argv = " ".join(str(arg) for arg in sys.argv)
+    return "sglang.launch_server" in argv or "launch_server.py" in argv
+
+
+def _allow_extra_tier() -> bool:
+    return os.environ.get(_ENV_ALLOW_EXTRA, "0") in ("1", "true", "yes", "on")
+
+
+def _max_rows() -> int:
+    raw = os.environ.get(_ENV_MAX_ROWS, "65536")
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{_ENV_MAX_ROWS} must be an integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{_ENV_MAX_ROWS} must be positive, got {value}")
+    return value
+
+
+def _min_rows() -> int:
+    raw = os.environ.get(_ENV_MIN_ROWS, "1")
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{_ENV_MIN_ROWS} must be an integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{_ENV_MIN_ROWS} must be positive, got {value}")
+    return value
+
+
+def _parse_positive_int_list(
+    env_name: str,
+    default: str,
+    *,
+    max_value: int | None = None,
+) -> tuple[int, ...]:
+    raw = os.environ.get(env_name, default)
+    values: list[int] = []
+    for item in raw.replace(";", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            value = int(item)
+        except ValueError as exc:
+            raise ValueError(f"{env_name} contains non-integer value {item!r}") from exc
+        if value <= 0:
+            raise ValueError(f"{env_name} values must be positive, got {value}")
+        if max_value is not None and value > max_value:
+            raise ValueError(f"{env_name} values must be <= {max_value}, got {value}")
+        values.append(value)
+    return tuple(dict.fromkeys(values))
+
+
+def _prewarm_rows() -> tuple[int, ...]:
+    rows = list(
+        _parse_positive_int_list(
+            _ENV_PREWARM_ROWS,
+            # Main graph uses rows=bs*4 for EAGLE verify, while draft graph uses
+            # rows=bs. Cover both sets from SGLang's cuda_graph_bs list.
+            "64,56,48,40,32,28,24,20,16,14,12,10,8,7,6,5,4,3,2,1",
+            max_value=_max_rows(),
+        )
+    )
+    if 64 not in rows and _max_rows() >= 64:
+        rows.insert(0, 64)
+    return tuple(dict.fromkeys(rows))
+
+
+def _prefill_prewarm_rows() -> tuple[int, ...]:
+    return _parse_positive_int_list(
+        _ENV_PREFILL_PREWARM_ROWS,
+        "",
+        max_value=_max_rows(),
+    )
+
+
+def _prewarm_specs() -> tuple[tuple[int, int], ...]:
+    specs: list[tuple[int, int]] = []
+    decode_heads = _parse_positive_int_list(_ENV_PREWARM_HEADS, "64", max_value=64)
+    for heads in decode_heads:
+        if heads not in (16, 64):
+            raise ValueError(f"{_ENV_PREWARM_HEADS} supports only 16 or 64 heads, got {heads}")
+        specs.extend((rows, heads) for rows in _prewarm_rows())
+
+    prefill_rows = _prefill_prewarm_rows()
+    if prefill_rows:
+        prefill_heads = _parse_positive_int_list(
+            _ENV_PREFILL_PREWARM_HEADS,
+            "16",
+            max_value=64,
+        )
+        for heads in prefill_heads:
+            if heads not in (16, 64):
+                raise ValueError(
+                    f"{_ENV_PREFILL_PREWARM_HEADS} supports only 16 or 64 heads, got {heads}"
+                )
+            specs.extend((rows, heads) for rows in prefill_rows)
+    return tuple(dict.fromkeys(specs))
+
+
+def _prewarm_page_count(env_name: str, default: int) -> int:
+    raw = os.environ.get(env_name, str(default))
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{env_name} must be an integer page count, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{env_name} must be positive, got {value}")
+    return value
+
+
+def _current_is_sm120() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, _ = torch.cuda.get_device_capability(0)
+    return major == 12
+
+
+def _matches_dsv4_decode_contract(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    indices: Optional[torch.Tensor],
+    head_dim_v: int,
+    is_fp8_kvcache: bool,
+    extra_k_cache: Optional[torch.Tensor] = None,
+    extra_indices_in_kvcache: Optional[torch.Tensor] = None,
+) -> bool:
+    """Return True if (q, k_cache, indices) match the DSv4 sparse decode contract.
+
+    Optionally validates the extra_k_cache (compress-ratio sidecar) shape too:
+    when an extra tier is present we require both extra_k_cache and
+    extra_indices to be present, with the same packed-byte format as the main
+    cache.
+    """
+    if indices is None:
+        return False
+    if not is_fp8_kvcache:
+        return False
+    if not _current_is_sm120():
+        return False
+    if q.dtype != torch.bfloat16:
+        return False
+    # sglang passes K cache as torch.float8_e4m3fn; the kernel views it as uint8 internally.
+    if k_cache.dtype not in (torch.uint8, torch.float8_e4m3fn):
+        return False
+    if q.ndim != 4 or k_cache.ndim != 4:
+        return False
+    if q.shape[-1] != _DSV4_HEAD_DIM:
+        return False
+    if k_cache.shape[-1] != _DSV4_PACKED_BYTES:
+        return False
+    if int(head_dim_v) != _DSV4_V_HEAD_DIM:
+        return False
+    # SGLang passes both decode and chunked-prefill sparse MLA through this
+    # singleton sequence dimension.  q.shape[0] is the number of query rows.
+    if q.shape[1] != 1:
+        return False
+    if q.shape[2] not in (16, 64):
+        return False
+    if q.shape[0] < _min_rows():
+        return False
+    if q.shape[0] > _max_rows():
+        return False
+    if extra_k_cache is not None:
+        # The standalone kernel handles the extra tier, but the integration
+        # merge path uses captured torch elementwise ops and has shown graph
+        # replay instability inside the full TP4 server.  Keep production
+        # routing conservative unless explicitly opted in for diagnosis.
+        if not _allow_extra_tier():
+            return False
+        if extra_indices_in_kvcache is None:
+            return False
+        if extra_k_cache.dtype not in (torch.uint8, torch.float8_e4m3fn):
+            return False
+        if extra_k_cache.ndim != 4:
+            return False
+        if extra_k_cache.shape[-1] != _DSV4_PACKED_BYTES:
+            return False
+    return True
+
+
+def _matches_dsv4_prefill_rows4_union_contract(
+    q: torch.Tensor,
+    indices: Optional[torch.Tensor],
+    topk_length: Optional[torch.Tensor],
+    extra_k_cache: Optional[torch.Tensor],
+    extra_indices_in_kvcache: Optional[torch.Tensor],
+    extra_topk_length: Optional[torch.Tensor],
+) -> bool:
+    """Return True for the exact main-tier rows4 prefill fast-path contract."""
+
+    if indices is None or topk_length is None:
+        return False
+    if extra_k_cache is not None or extra_indices_in_kvcache is not None or extra_topk_length is not None:
+        return False
+    if q.ndim != 4 or q.shape[1] != 1 or q.shape[2] != 64 or q.shape[-1] != _DSV4_HEAD_DIM:
+        return False
+    if q.shape[0] < _min_rows() or q.shape[0] % 4 != 0:
+        return False
+    if indices.reshape(indices.shape[0], -1).shape != (q.shape[0], 128):
+        return False
+    if topk_length.reshape(-1).shape != (q.shape[0],):
+        return False
+    return True
+
+
+def _maybe_log_index_reuse(indices: torch.Tensor) -> None:
+    """Debug-only sparse-index locality probe for prefill kernel design.
+
+    The production path keeps this completely disabled.  When enabled it syncs a
+    bounded prefix of the page table to CPU and reports whether adjacent query
+    rows can reuse staged K/V tiles.  That decides whether the next kernel
+    should group multiple Q rows per CTA or stay one-row/persistent.
+    """
+
+    global _ANALYZE_LOGGED
+    if not _analyze_indices_enabled():
+        return
+    with _ANALYZE_LOG_LOCK:
+        if _ANALYZE_LOGGED:
+            return
+        _ANALYZE_LOGGED = True
+    try:
+        import sys
+
+        rows = min(_analyze_rows(), int(indices.shape[0]))
+        flat = indices[:rows].reshape(rows, -1).detach().to(torch.int32).cpu()
+        if rows < 2 or flat.shape[1] == 0:
+            sys.stderr.write(
+                f"[b12x MLA index reuse] insufficient rows={rows} width={flat.shape[1]}\n"
+            )
+            return
+
+        exact = 0
+        pair_jaccard: list[float] = []
+        for i in range(rows - 1):
+            a = flat[i]
+            b = flat[i + 1]
+            if torch.equal(a, b):
+                exact += 1
+            aset = set(int(x) for x in a.tolist() if int(x) >= 0)
+            bset = set(int(x) for x in b.tolist() if int(x) >= 0)
+            union = len(aset | bset)
+            pair_jaccard.append((len(aset & bset) / union) if union else 1.0)
+
+        # Four-row window reuse is the practical CTA grouping candidate.
+        window4_jaccard: list[float] = []
+        for i in range(max(0, rows - 3)):
+            sets = [
+                set(int(x) for x in flat[j].tolist() if int(x) >= 0)
+                for j in range(i, i + 4)
+            ]
+            union = set().union(*sets)
+            inter = set.intersection(*sets) if sets else set()
+            window4_jaccard.append((len(inter) / len(union)) if union else 1.0)
+
+        pair_mean = sum(pair_jaccard) / len(pair_jaccard)
+        pair_min = min(pair_jaccard)
+        win4_mean = (
+            sum(window4_jaccard) / len(window4_jaccard)
+            if window4_jaccard
+            else float("nan")
+        )
+        sys.stderr.write(
+            "[b12x MLA index reuse] "
+            f"rows={rows} width={flat.shape[1]} "
+            f"adjacent_exact={exact}/{rows - 1} "
+            f"adjacent_jaccard_mean={pair_mean:.4f} "
+            f"adjacent_jaccard_min={pair_min:.4f} "
+            f"window4_intersection_over_union_mean={win4_mean:.4f} "
+            f"row0_first8={flat[0, :8].tolist()} row1_first8={flat[1, :8].tolist()}\n"
+        )
+    except Exception as exc:  # noqa: BLE001
+        import sys
+
+        sys.stderr.write(f"[b12x MLA index reuse] failed: {exc!r}\n")
+
+
+def _make_live_cache_view(
+    *,
+    pages: int,
+    page_block: int,
+    physical_stride: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Allocate a zero-filled cosmetic DSv4 page-major cache view.
+
+    The live SGLang layout is a ``(pages, page_block, 1, 584)`` view over a
+    page-major byte arena.  Main pages have one padding byte per token
+    (256 * 585 = 149760 physical bytes).  Extra tiers use the same useful row
+    stride but different physical page strides.  Prewarming this exact stride
+    shape avoids first-use CuTe launcher compilation during SGLang CUDA graph
+    capture.
+    """
+
+    useful_bytes = page_block * _DSV4_PACKED_BYTES
+    if physical_stride < useful_bytes:
+        raise ValueError(
+            f"physical_stride={physical_stride} does not fit useful bytes={useful_bytes}"
+        )
+    if physical_stride % 4 != 0:
+        raise ValueError(f"physical_stride must be 4-byte aligned, got {physical_stride}")
+    storage = torch.zeros((pages, physical_stride), dtype=torch.uint8, device=device)
+    return torch.as_strided(
+        storage,
+        size=(pages, page_block, 1, _DSV4_PACKED_BYTES),
+        stride=(physical_stride, _DSV4_PACKED_BYTES, _DSV4_PACKED_BYTES, 1),
+    )
+
+
+def _prewarm_dsv4_sparse_mla_decode() -> None:
+    """Compile and launch the known live DSv4 MLA shapes before graph capture."""
+
+    from b12x.cute.sm120.sparse_mla_decode_dsv4 import run_dsv4_sparse_mla_decode
+
+    if not torch.cuda.is_available():
+        return
+    device = torch.device("cuda", torch.cuda.current_device())
+    sm_scale = _DSV4_HEAD_DIM ** -0.5
+    main_pages = _prewarm_page_count(_ENV_PREWARM_MAIN_PAGES, 508)
+    main_cache = _make_live_cache_view(
+        pages=main_pages,
+        page_block=256,
+        physical_stride=149760,
+        device=device,
+    )
+
+    for rows, heads in _prewarm_specs():
+        sink = torch.zeros((heads,), dtype=torch.float32, device=device)
+        q = torch.zeros((rows, 1, heads, _DSV4_HEAD_DIM), dtype=torch.bfloat16, device=device)
+        main_idx = torch.zeros((rows, 128), dtype=torch.int32, device=device)
+        main_len = torch.full((rows,), 128, dtype=torch.int32, device=device)
+
+        out, lse = run_dsv4_sparse_mla_decode(
+            q=q,
+            k_cache=main_cache,
+            indices=main_idx,
+            topk_length=main_len,
+            attn_sink=sink,
+            sm_scale=sm_scale,
+            v_head_dim=_DSV4_V_HEAD_DIM,
+        )
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
+            raise RuntimeError(
+                "DSv4 sparse MLA main-tier prewarm produced non-finite output "
+                f"for rows={rows}, heads={heads}"
+            )
+        del q, main_idx, main_len, out, lse, sink
+
+    # Extra-tier integration is opt-in because its graph-captured merge path is
+    # not production-stable yet.
+    if _allow_extra_tier():
+        extra_pages = _prewarm_page_count(_ENV_PREWARM_EXTRA_PAGES, 5074)
+        for extra_page_block, extra_physical_stride, extra_width in (
+            (64, 37440, 512),
+            (2, 1728, 320),
+        ):
+            extra_cache = _make_live_cache_view(
+                pages=extra_pages,
+                page_block=extra_page_block,
+                physical_stride=extra_physical_stride,
+                device=device,
+            )
+            for rows, heads in _prewarm_specs():
+                sink = torch.zeros((heads,), dtype=torch.float32, device=device)
+                q = torch.zeros(
+                    (rows, 1, heads, _DSV4_HEAD_DIM),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                main_idx = torch.zeros((rows, 128), dtype=torch.int32, device=device)
+                main_len = torch.full((rows,), 128, dtype=torch.int32, device=device)
+                extra_idx = torch.zeros((rows, extra_width), dtype=torch.int32, device=device)
+                extra_len = torch.full((rows,), extra_width, dtype=torch.int32, device=device)
+                out, lse = run_dsv4_sparse_mla_decode(
+                    q=q,
+                    k_cache=main_cache,
+                    indices=main_idx,
+                    topk_length=main_len,
+                    attn_sink=sink,
+                    sm_scale=sm_scale,
+                    v_head_dim=_DSV4_V_HEAD_DIM,
+                    extra_k_cache=extra_cache,
+                    extra_indices=extra_idx,
+                    extra_topk_length=extra_len,
+                )
+                torch.cuda.synchronize()
+                if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
+                    raise RuntimeError(
+                        "DSv4 sparse MLA extra-tier prewarm produced non-finite "
+                        f"output for rows={rows}, heads={heads}, "
+                        f"extra_page_block={extra_page_block}"
+                    )
+                del q, main_idx, main_len, extra_idx, extra_len, out, lse, sink
+            del extra_cache
+    del main_cache
+    torch.cuda.empty_cache()
+
+
+def _prewarm_current_device_once() -> bool:
+    """Prewarm the current CUDA device once in the scheduler worker process.
+
+    Returns True only when this call actually performed prewarm work.  The
+    ``torch.cuda.set_device`` hook can be invoked repeatedly by framework code,
+    and logging a successful prewarm on every no-op call makes serving logs look
+    like prewarm is still running in the hot path.
+    """
+
+    if not torch.cuda.is_available():
+        return False
+    device_index = int(torch.cuda.current_device())
+    with _PREWARM_LOCK:
+        if device_index in _PREWARMED_DEVICE_INDICES:
+            return False
+        _PREWARMED_DEVICE_INDICES.add(device_index)
+    try:
+        _prewarm_dsv4_sparse_mla_decode()
+    except Exception:
+        with _PREWARM_LOCK:
+            _PREWARMED_DEVICE_INDICES.discard(device_index)
+        raise
+    return True
+
+
+def _install_graph_capture_prewarm_hook() -> None:
+    """Run MLA prewarm immediately before SGLang CUDA graph capture.
+
+    The patch itself is installed by ``sitecustomize`` before distributed
+    initialization, but CuTe compilation and dummy MLA launches must not happen
+    from ``torch.cuda.set_device`` during init. Wrapping ``GroupCoordinator``'s
+    graph-capture context keeps prewarm after process-group setup and still
+    before graph capture records the first sparse-MLA call.
+    """
+
+    global _GRAPH_CAPTURE_HOOKED
+    with _PREWARM_LOCK:
+        if _GRAPH_CAPTURE_HOOKED:
+            return
+        from sglang.srt.distributed import parallel_state as ps
+
+        current = ps.GroupCoordinator.graph_capture
+        if getattr(current, "_b12x_mla_prewarm_hook", False):
+            _GRAPH_CAPTURE_HOOKED = True
+            return
+
+        original_graph_capture = current
+
+        @contextmanager
+        def graph_capture_with_mla_prewarm(self: Any, *args: Any, **kwargs: Any):
+            if _prewarm_enabled() and not _dryrun():
+                did_prewarm = _prewarm_current_device_once()
+                if did_prewarm:
+                    logger.info(
+                        "b12x DSv4 cuteDSL sparse MLA prewarm complete before graph capture on cuda:%s (%s=1).",
+                        torch.cuda.current_device(),
+                        _ENV_PREWARM,
+                    )
+            with original_graph_capture(self, *args, **kwargs) as ctx:
+                yield ctx
+
+        graph_capture_with_mla_prewarm._b12x_mla_prewarm_hook = True  # type: ignore[attr-defined]
+        ps.GroupCoordinator.graph_capture = graph_capture_with_mla_prewarm
+        _GRAPH_CAPTURE_HOOKED = True
+
+
+def install_dsv4_sparse_mla_decode_prewarm_hook() -> bool:
+    """Install only the DSv4 sparse-MLA graph-capture prewarm hook.
+
+    The SGLang direct integration routes at the attention backend instead of
+    monkey-patching ``flash_mla_with_kvcache``. It still needs the same
+    prewarm-before-capture guard so CuTe import/JIT/allocation does not first
+    happen inside CUDA graph capture.
+    """
+
+    if not _decode_enabled() or not _prewarm_enabled() or _dryrun():
+        return False
+    _install_graph_capture_prewarm_hook()
+    return True
+
+
+def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
+    """Return a drop-in replacement for ``flash_mla_with_kvcache`` that
+    dispatches the DSv4 sparse path to the b12x cuteDSL kernel.
+    """
+    from b12x.cute.sm120.sparse_mla_decode_dsv4 import (
+        run_dsv4_sparse_mla_decode,
+    )
+    from b12x.cute.sm120.sparse_mla_prefill_dsv4 import (
+        run_dsv4_sparse_mla_prefill_rows4_union,
+    )
+
+    def flash_mla_with_kvcache(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        block_table: Optional[torch.Tensor],
+        cache_seqlens: Optional[torch.Tensor],
+        head_dim_v: int,
+        tile_scheduler_metadata: Any,
+        num_splits: Any = None,
+        softmax_scale: Optional[float] = None,
+        causal: bool = False,
+        is_fp8_kvcache: bool = False,
+        indices: Optional[torch.Tensor] = None,
+        attn_sink: Optional[torch.Tensor] = None,
+        extra_k_cache: Optional[torch.Tensor] = None,
+        extra_indices_in_kvcache: Optional[torch.Tensor] = None,
+        topk_length: Optional[torch.Tensor] = None,
+        extra_topk_length: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        global _DRYRUN_LOG_COUNT
+        eligible = _enabled() and _matches_dsv4_decode_contract(
+            q, k_cache, indices, head_dim_v, is_fp8_kvcache,
+            extra_k_cache=extra_k_cache,
+            extra_indices_in_kvcache=extra_indices_in_kvcache,
+        )
+        rows4_prefill_eligible = eligible and _prefill_rows4_union_enabled() and (
+            _matches_dsv4_prefill_rows4_union_contract(
+                q,
+                indices,
+                topk_length,
+                extra_k_cache,
+                extra_indices_in_kvcache,
+                extra_topk_length,
+            )
+        )
+        decode_eligible = eligible and _decode_enabled()
+        if _verbose():
+            import sys
+            sys.stderr.write(
+                f"[b12x MLA cute DBG] eligible={eligible} rows4_prefill={rows4_prefill_eligible} "
+                f"decode={decode_eligible} q={tuple(q.shape)}/{q.dtype} "
+                f"k={tuple(k_cache.shape)}/{k_cache.dtype} stride={tuple(k_cache.stride())} "
+                f"contig={k_cache.is_contiguous()} off={k_cache.storage_offset()} "
+                f"head_dim_v={head_dim_v} is_fp8={is_fp8_kvcache} "
+                f"indices={None if indices is None else tuple(indices.shape)} "
+                f"extra_k={None if extra_k_cache is None else tuple(extra_k_cache.shape)}\n"
+            )
+        if rows4_prefill_eligible or decode_eligible:
+            if indices is not None:
+                _maybe_log_index_reuse(indices)
+            if _dryrun():
+                with _DRYRUN_LOG_LOCK:
+                    should_log = _DRYRUN_LOG_COUNT < _dryrun_max_logs()
+                    _DRYRUN_LOG_COUNT += 1
+                if should_log:
+                    import sys
+
+                    def _summary(t: Optional[torch.Tensor]) -> str:
+                        if t is None:
+                            return "None"
+                        return (
+                            f"shape={tuple(t.shape)} stride={tuple(t.stride())} "
+                            f"dtype={t.dtype} contig={t.is_contiguous()} "
+                            f"offset={t.storage_offset()}"
+                        )
+
+                    sys.stderr.write(
+                        "[b12x MLA cute DRYRUN] falling back to original; "
+                        f"q={_summary(q)} k={_summary(k_cache)} "
+                        f"indices={_summary(indices)} "
+                        f"topk={_summary(topk_length)} "
+                        f"attn_sink={_summary(attn_sink)} "
+                        f"extra_k={_summary(extra_k_cache)} "
+                        f"extra_indices={_summary(extra_indices_in_kvcache)} "
+                        f"extra_topk={_summary(extra_topk_length)} "
+                        f"head_dim_v={head_dim_v} is_fp8={is_fp8_kvcache}\n"
+                    )
+                return original(
+                    q=q,
+                    k_cache=k_cache,
+                    block_table=block_table,
+                    cache_seqlens=cache_seqlens,
+                    head_dim_v=head_dim_v,
+                    tile_scheduler_metadata=tile_scheduler_metadata,
+                    num_splits=num_splits,
+                    softmax_scale=softmax_scale,
+                    causal=causal,
+                    is_fp8_kvcache=is_fp8_kvcache,
+                    indices=indices,
+                    attn_sink=attn_sink,
+                    extra_k_cache=extra_k_cache,
+                    extra_indices_in_kvcache=extra_indices_in_kvcache,
+                    topk_length=topk_length,
+                    extra_topk_length=extra_topk_length,
+                )
+            if softmax_scale is None:
+                softmax_scale = q.shape[-1] ** (-0.5)
+            # Convert FP8 e4m3fn caches to uint8 BEFORE entering the Triton/torch.compile
+            # path — otherwise inductor caches the kernel with FP8 dtype and the int32
+            # cast for scale-byte loads fails (cannot cast fp8e4nv to int32).
+            if k_cache.dtype == torch.float8_e4m3fn:
+                k_cache = k_cache.view(torch.uint8)
+            if extra_k_cache is not None and extra_k_cache.dtype == torch.float8_e4m3fn:
+                extra_k_cache = extra_k_cache.view(torch.uint8)
+            if _verbose():
+                logger.info(
+                    "b12x DSv4 cuteDSL sparse MLA: route=%s q=%s k=%s topk=%s "
+                    "sink=%s extra_k=%s extra_topk=%s",
+                    "rows4-prefill" if rows4_prefill_eligible else "decode",
+                    tuple(q.shape),
+                    tuple(k_cache.shape),
+                    None if indices is None else tuple(indices.shape),
+                    None if attn_sink is None else attn_sink.shape,
+                    None if extra_k_cache is None else tuple(extra_k_cache.shape),
+                    None if extra_indices_in_kvcache is None
+                        else tuple(extra_indices_in_kvcache.shape),
+                )
+            if rows4_prefill_eligible:
+                assert indices is not None
+                assert topk_length is not None
+                out, lse = run_dsv4_sparse_mla_prefill_rows4_union(
+                    q=q,
+                    k_cache=k_cache,
+                    indices=indices,
+                    topk_length=topk_length,
+                    attn_sink=attn_sink,
+                    sm_scale=float(softmax_scale),
+                    v_head_dim=int(head_dim_v),
+                )
+            else:
+                out, lse = run_dsv4_sparse_mla_decode(
+                    q=q,
+                    k_cache=k_cache,
+                    indices=indices,
+                    topk_length=topk_length,
+                    attn_sink=attn_sink,
+                    sm_scale=float(softmax_scale),
+                    v_head_dim=int(head_dim_v),
+                    extra_k_cache=extra_k_cache,
+                    extra_indices=extra_indices_in_kvcache,
+                    extra_topk_length=extra_topk_length,
+                )
+            return out, lse
+
+        # Fallback: original (V1-patched) path.
+        return original(
+            q=q,
+            k_cache=k_cache,
+            block_table=block_table,
+            cache_seqlens=cache_seqlens,
+            head_dim_v=head_dim_v,
+            tile_scheduler_metadata=tile_scheduler_metadata,
+            num_splits=num_splits,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            is_fp8_kvcache=is_fp8_kvcache,
+            indices=indices,
+            attn_sink=attn_sink,
+            extra_k_cache=extra_k_cache,
+            extra_indices_in_kvcache=extra_indices_in_kvcache,
+            topk_length=topk_length,
+            extra_topk_length=extra_topk_length,
+        )
+
+    flash_mla_with_kvcache.__wrapped__ = original  # type: ignore[attr-defined]
+    return flash_mla_with_kvcache
+
+
+def apply_dsv4_sparse_mla_decode_patch() -> bool:
+    """Idempotently install the b12x DSv4 cuteDSL sparse MLA decode wrapper.
+
+    Returns True if the patch is now live (or was already live), False if
+    skipped (env var not set, no SM_120 GPU, or flash_mla unavailable).
+    """
+    global _PATCH_APPLIED
+    with _PATCH_LOCK:
+        if _PATCH_APPLIED:
+            return True
+        if not _enabled():
+            if _verbose():
+                logger.info(
+                    "b12x DSv4 cuteDSL patch: gated OFF (set %s=1 to enable)",
+                    _ENV_ENABLE_PRIMARY,
+                )
+            return False
+        os.environ.setdefault(_ENV_KERNEL_ENABLE, "1")
+        try:
+            import flash_mla
+            from flash_mla import flash_mla_interface as _fmi
+        except ImportError:
+            logger.warning("b12x DSv4 cuteDSL patch: flash_mla not importable")
+            return False
+
+        original = getattr(_fmi, "flash_mla_with_kvcache", None)
+        if original is None:
+            logger.warning("b12x DSv4 cuteDSL patch: flash_mla_with_kvcache missing")
+            return False
+
+        schedmeta_cls = getattr(_fmi, "FlashMLASchedMeta", None)
+        wrapped = _make_wrapper(original, schedmeta_cls)
+        _fmi.flash_mla_with_kvcache = wrapped
+        flash_mla.flash_mla_with_kvcache = wrapped  # type: ignore[attr-defined]
+
+        try:
+            from vllm.third_party.flashmla import flash_mla_interface as _vfmi  # type: ignore
+            v_original = getattr(_vfmi, "flash_mla_with_kvcache", None)
+            if v_original is not None:
+                v_schedmeta = getattr(_vfmi, "FlashMLASchedMeta", None)
+                _vfmi.flash_mla_with_kvcache = _make_wrapper(v_original, v_schedmeta)
+        except ImportError:
+            pass
+
+        _PATCH_APPLIED = True
+        logger.info(
+            "b12x DSv4 cuteDSL sparse MLA patch installed (%s=1).",
+            _ENV_ENABLE_PRIMARY,
+        )
+        if _decode_enabled() and _prewarm_enabled() and not _dryrun():
+            _install_graph_capture_prewarm_hook()
+            if _verbose():
+                logger.info(
+                    "b12x DSv4 cuteDSL sparse MLA decode prewarm deferred until graph capture"
+                )
+        elif _verbose() and _is_launch_server_parent_process():
+            logger.info(
+                "b12x DSv4 cuteDSL sparse MLA decode prewarm skipped in parent launcher"
+            )
+        return True
+
+
+# Convenience export
+__all__ = [
+    "apply_dsv4_sparse_mla_decode_patch",
+    "install_dsv4_sparse_mla_decode_prewarm_hook",
+]

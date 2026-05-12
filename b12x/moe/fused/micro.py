@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Tuple
 
 import cutlass
@@ -440,7 +441,12 @@ class MoEMicroKernelBackend:
         num_topk: int,
         weight_E: int,
     ) -> bool:
-        if m not in (1, 2, 4, 8):
+        max_m = int(os.environ.get("B12X_MOE_DIRECT_MAX_M", "8"))
+        # Decode CUDA graph buckets include non-power-of-two M values. The
+        # default production cutoff remains M<=8; measured middle-bucket probes
+        # can explicitly admit M10/M12/M15 through B12X_MOE_DIRECT_MAX_M. Keep
+        # the older M16/M32 experiment hooks available without promoting them.
+        if not (1 <= m <= 8 or m in (10, 12, 15, 16, 32)) or m > max_m:
             return False
         if k <= 0 or k % (32 * _BLOCK_SIZE) != 0 or k % 128 != 0:
             return False
@@ -1760,6 +1766,7 @@ class MoEMicroKernelBackend:
             block=(Int32(_BLOCK_DIM), Int32(1), Int32(1)),
             smem=Int32(0),
             stream=stream,
+            max_number_threads=[_BLOCK_DIM, 1, 1],
         )
 
     @staticmethod

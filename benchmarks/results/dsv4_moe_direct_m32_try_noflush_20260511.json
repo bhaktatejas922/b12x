@@ -1,0 +1,64 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      32
+    ],
+    "block_scale": 0.25,
+    "candidate_tile_mn": null,
+    "cosine_threshold": 0.999,
+    "direct_max_m": 32,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 50,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 0.25,
+    "min_speedup": 0.0,
+    "output": "/workspace/b12x/benchmarks/results/dsv4_moe_direct_m32_try_noflush_20260511.json",
+    "seed": 20260511,
+    "topk": 6,
+    "tsv_output": "/workspace/b12x/benchmarks/results/dsv4_moe_direct_m32_try_noflush_20260511.tsv",
+    "warmup": 5
+  },
+  "benchmark": "dsv4_moe_tp4_b12x_direct_vs_generic",
+  "rows": [
+    {
+      "correctness": {
+        "cosine": 0.9999690651893616,
+        "direct_norm": 992235.25,
+        "finite": true,
+        "generic_norm": 992203.25,
+        "max_abs": 160.0,
+        "mean_abs": 15.026885032653809,
+        "passed": false,
+        "rmse": 21.567432403564453
+      },
+      "direct": {
+        "median_us": 400.9920060634613,
+        "min_us": 396.38400077819824,
+        "p90_us": 403.03999185562134
+      },
+      "direct_hits": 6,
+      "error": null,
+      "generic": {
+        "median_us": 362.7840131521225,
+        "min_us": 355.9359908103943,
+        "p90_us": 366.1760091781616
+      },
+      "micro_hits": 6,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 32,
+        "topk": 6
+      },
+      "speedup": 0.9047163226857645
+    }
+  ]
+}

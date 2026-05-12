@@ -1,0 +1,3 @@
+rows	heads	width	graph	sink	calls_per_graph	correct	v1_median_us	b12x_median_us	speedup_median	v1_capture_wall_s	b12x_capture_wall_s	b12x_cos_ref	b12x_lse_max_abs_ref
+16	64	128	1	1	43	1	177.713793	50.344259	3.529971	0.007539	0.006818	0.999994755	0.000082016
+64	64	128	1	1	43	1	352.883982	61.358811	5.751154	0.005421	0.007223	0.999994874	0.000113964

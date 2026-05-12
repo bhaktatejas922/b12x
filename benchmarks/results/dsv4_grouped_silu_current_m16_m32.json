@@ -1,0 +1,136 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      16,
+      32
+    ],
+    "block_scale": 0.01,
+    "cosine_threshold": 0.995,
+    "flush_l2": false,
+    "iters": 2,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 1024.0,
+    "output": "benchmarks/results/dsv4_grouped_silu_current_m16_m32.json",
+    "promotion_speedup": 1.12,
+    "seed": 20260511,
+    "warmup": 1
+  },
+  "benchmark": "dsv4_grouped_silu_current",
+  "notes": "Candidate is a Torch reference preserving expert-grouped W13/W2 reuse; it is not production dispatch and is not eligible for promotion unless both correctness and the configured speedup threshold pass.",
+  "rows": [
+    {
+      "active_routed_experts": 80,
+      "baseline": {
+        "max_event_ms": 1.571455955505371,
+        "median_event_ms": 1.1633919775485992,
+        "median_wall_ms": 1.214144504046999,
+        "min_event_ms": 0.7553279995918274,
+        "p90_event_ms": 1.571455955505371,
+        "p90_wall_ms": 1.6589589940849692
+      },
+      "correctness": {
+        "cosine": 0.9996758699417114,
+        "finite": true,
+        "max_abs": 0.0185546875,
+        "mean_abs": 0.0027675265446305275,
+        "passed": true,
+        "rmse": 0.003633941523730755
+      },
+      "grouped_activation_fc2_scatter": {
+        "max_event_ms": 32.34726333618164,
+        "median_event_ms": 32.30006408691406,
+        "median_wall_ms": 32.3164144938346,
+        "min_event_ms": 32.252864837646484,
+        "p90_event_ms": 32.34726333618164,
+        "p90_wall_ms": 32.36690899939276
+      },
+      "grouped_fc1": {
+        "max_event_ms": 34.84668731689453,
+        "median_event_ms": 34.6800479888916,
+        "median_wall_ms": 34.70388949790504,
+        "min_event_ms": 34.51340866088867,
+        "p90_event_ms": 34.84668731689453,
+        "p90_wall_ms": 34.881948988186195
+      },
+      "grouped_pack": {
+        "max_event_ms": 0.6527360081672668,
+        "median_event_ms": 0.6374239921569824,
+        "median_wall_ms": 0.6514904962386936,
+        "min_event_ms": 0.622111976146698,
+        "p90_event_ms": 0.6527360081672668,
+        "p90_wall_ms": 0.66962098935619
+      },
+      "grouped_speedup_event_vs_baseline": 0.017205477235657764,
+      "grouped_speedup_wall_vs_baseline": 0.017941662597150243,
+      "grouped_total_event_ms": 67.61753606796265,
+      "grouped_total_wall_ms": 67.67179448797833,
+      "max_rows_per_expert": 3,
+      "promotion_candidate": false,
+      "routed_rows": 96,
+      "tokens": 16
+    },
+    {
+      "active_routed_experts": 134,
+      "baseline": {
+        "max_event_ms": 1.528607964515686,
+        "median_event_ms": 1.2187519967556,
+        "median_wall_ms": 1.2578649912029505,
+        "min_event_ms": 0.9088960289955139,
+        "p90_event_ms": 1.528607964515686,
+        "p90_wall_ms": 1.5935699921101332
+      },
+      "correctness": {
+        "cosine": 0.9995747804641724,
+        "finite": true,
+        "max_abs": 0.03271484375,
+        "mean_abs": 0.0030107032507658005,
+        "passed": true,
+        "rmse": 0.004031564574688673
+      },
+      "grouped_activation_fc2_scatter": {
+        "max_event_ms": 54.46847915649414,
+        "median_event_ms": 54.35604667663574,
+        "median_wall_ms": 54.37190401426051,
+        "min_event_ms": 54.243614196777344,
+        "p90_event_ms": 54.46847915649414,
+        "p90_wall_ms": 54.48656901717186
+      },
+      "grouped_fc1": {
+        "max_event_ms": 58.17030334472656,
+        "median_event_ms": 58.165632247924805,
+        "median_wall_ms": 58.18177401670255,
+        "min_event_ms": 58.16096115112305,
+        "p90_event_ms": 58.17030334472656,
+        "p90_wall_ms": 58.18972902488895
+      },
+      "grouped_pack": {
+        "max_event_ms": 1.7004799842834473,
+        "median_event_ms": 1.6806079745292664,
+        "median_wall_ms": 1.6968449926935136,
+        "min_event_ms": 1.6607359647750854,
+        "p90_event_ms": 1.7004799842834473,
+        "p90_wall_ms": 1.718660001643002
+      },
+      "grouped_speedup_event_vs_baseline": 0.010671870326314047,
+      "grouped_speedup_wall_vs_baseline": 0.01100970882157361,
+      "grouped_total_event_ms": 114.20228689908981,
+      "grouped_total_wall_ms": 114.25052302365657,
+      "max_rows_per_expert": 4,
+      "promotion_candidate": false,
+      "routed_rows": 192,
+      "tokens": 32
+    }
+  ],
+  "surface": {
+    "experts": 256,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "tokens": [
+      16,
+      32
+    ],
+    "topk": 6
+  }
+}

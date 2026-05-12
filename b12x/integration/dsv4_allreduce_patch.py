@@ -8,8 +8,9 @@ Activated by setting ``B12X_USE_PCIE_AR=1`` in the environment.  When activated,
 * ``sglang.srt.distributed.parallel_state.GroupCoordinator.graph_capture``
 
 so that BF16 allreduces on (T, 4096) with T <= 32 are handled by
-:class:`b12x.distributed.PCIeOneshotAllReduce`.  All other shapes/dtypes fall
-through to the original NCCL/sglang path.
+:class:`b12x.distributed.PCIeOneshotAllReduce`.  An explicit diagnostic opt-in
+can extend this to T <= 64 after exact-shape microbench validation.  All other
+shapes/dtypes fall through to the original NCCL/sglang path.
 
 v2 changes (track-A v2):
 - The graph_capture wrapper now PRE-INITIALISES the b12x runtime and PRE-WARMS
@@ -21,9 +22,10 @@ v2 changes (track-A v2):
   ``max_bs * 4096`` per shape) and reused on the patched call.  If a request
   arrives during capture for a shape we did NOT pre-warm, we fall through to
   the original NCCL path instead of allocating a new buffer.
-- ``B12X_PCIE_AR_PREWARM_SHAPES`` env var
-  (default ``"1,4096;4,4096;5,4096;8,4096;16,4096;32,4096"``)
-  controls the set of shapes warmed before capture.
+- ``B12X_PCIE_AR_PREWARM_SHAPES`` env var controls the set of shapes warmed
+  before capture.  Unsupported rows are filtered out by the production
+  predicate, so the broad default is still conservative unless T64 is
+  explicitly enabled.
 - ``B12X_USE_PCIE_AR_NOGRAPH=1`` remains as a final fallback that disables
   b12x while a stream is being captured.
 
@@ -34,9 +36,14 @@ lazily on the first eligible call.
 
 from __future__ import annotations
 
+import atexit
+import json
 import logging
 import os
+from pathlib import Path
+import signal
 import threading
+import time
 from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -63,6 +70,7 @@ _DSV4_HIDDENS_FAST_PATH = (4096,)
 # regressed against NCCL.  Keep this ceiling conservative unless a benchmark
 # proves a new fused/overlapped path.
 _DSV4_MAX_TOKENS = 32
+_DSV4_EXTENDED_MAX_TOKENS = 64
 # Default eager-buffer size — needs to fit the largest fast-path AR.
 # 64 tokens * 4096 hidden * 2 bytes BF16 = 512 KB.  Round up to 1 MB.
 _DEFAULT_EAGER_BYTES = 1 * 1024 * 1024  # 1 MB
@@ -79,7 +87,19 @@ _ENV_ENABLE_NOGRAPH = "B12X_USE_PCIE_AR_NOGRAPH"
 _ENV_VERBOSE = "B12X_PCIE_AR_VERBOSE"
 _ENV_PREWARM = "B12X_PCIE_AR_PREWARM_SHAPES"
 _ENV_MAX_TOKENS = "B12X_PCIE_AR_MAX_TOKENS"
-_DEFAULT_PREWARM = "1,4096;4,4096;5,4096;8,4096;16,4096;32,4096"
+_ENV_FUSED_MHC_POST = "B12X_USE_PCIE_AR_MHC_POST"
+_ENV_FUSED_MHC_HC = "B12X_PCIE_AR_MHC_POST_HC"
+_ENV_TRACE_PATH = "B12X_PCIE_AR_TRACE_PATH"
+_ENV_ALLOW_T64 = "B12X_PCIE_AR_ALLOW_T64"
+_DEFAULT_PREWARM = (
+    "1,4096;2,4096;3,4096;4,4096;5,4096;6,4096;7,4096;8,4096;"
+    "9,4096;10,4096;12,4096;14,4096;16,4096;20,4096;24,4096;"
+    "28,4096;32,4096;40,4096;48,4096;56,4096;64,4096"
+)
+_TRACE_LOCK = threading.Lock()
+_TRACE_COUNTS: dict[Tuple[str, Tuple[int, ...], str, bool], int] = {}
+_TRACE_REGISTERED = False
+_TRACE_WRITTEN = False
 
 
 def _verbose() -> bool:
@@ -90,18 +110,148 @@ def _enabled() -> bool:
     return os.environ.get(_ENV_ENABLE, "0") in ("1", "true", "yes")
 
 
-def _max_tokens() -> int:
-    raw = os.environ.get(_ENV_MAX_TOKENS)
+def _trace_path() -> str:
+    return os.environ.get(_ENV_TRACE_PATH, "").strip()
+
+
+def _trace_output_path(raw: str) -> Path:
+    path = Path(raw)
+    rank = os.environ.get("RANK") or os.environ.get("LOCAL_RANK") or "x"
+    name = f"b12x_pcie_ar_trace.rank{rank}.pid{os.getpid()}.json"
+    if path.suffix == ".json":
+        return path.with_name(f"{path.stem}.rank{rank}.pid{os.getpid()}{path.suffix}")
+    return path / name
+
+
+def _trace_event_output_path(raw: str) -> Path:
+    path = Path(raw)
+    rank = os.environ.get("RANK") or os.environ.get("LOCAL_RANK") or "x"
+    name = f"b12x_pcie_ar_trace.rank{rank}.pid{os.getpid()}.jsonl"
+    if path.suffix == ".jsonl":
+        return path.with_name(f"{path.stem}.rank{rank}.pid{os.getpid()}{path.suffix}")
+    if path.suffix == ".json":
+        return path.with_name(f"{path.stem}.rank{rank}.pid{os.getpid()}.events.jsonl")
+    return path / name
+
+
+def _append_trace_event(reason: str, inp: torch.Tensor, *, capturing: bool) -> None:
+    raw = _trace_path()
+    if not raw:
+        return
+    try:
+        output = _trace_event_output_path(raw)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pid": os.getpid(),
+            "rank": os.environ.get("RANK"),
+            "local_rank": os.environ.get("LOCAL_RANK"),
+            "time": time.time(),
+            "reason": reason,
+            "shape": [int(dim) for dim in inp.shape],
+            "dtype": str(inp.dtype),
+            "capturing": bool(capturing),
+        }
+        with output.open("a") as handle:
+            handle.write(json.dumps(payload, sort_keys=True) + "\n")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[b12x AR] failed to append trace event: %s", exc)
+
+
+def _flush_trace() -> None:
+    global _TRACE_WRITTEN
+    raw = _trace_path()
+    if not raw or _TRACE_WRITTEN:
+        return
+    with _TRACE_LOCK:
+        if _TRACE_WRITTEN:
+            return
+        rows = [
+            {
+                "reason": reason,
+                "shape": list(shape),
+                "dtype": dtype,
+                "capturing": capturing,
+                "count": count,
+            }
+            for (reason, shape, dtype, capturing), count in sorted(_TRACE_COUNTS.items())
+        ]
+        _TRACE_WRITTEN = True
+    try:
+        output = _trace_output_path(raw)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pid": os.getpid(),
+            "rank": os.environ.get("RANK"),
+            "local_rank": os.environ.get("LOCAL_RANK"),
+            "time": time.time(),
+            "counts": rows,
+        }
+        output.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[b12x AR] failed to write trace: %s", exc)
+
+
+def _record_trace(reason: str, inp: torch.Tensor, *, capturing: bool) -> None:
+    global _TRACE_REGISTERED
+    if not _trace_path():
+        return
+    if not _TRACE_REGISTERED:
+        atexit.register(_flush_trace)
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    previous = signal.getsignal(signum)
+
+                    def _handler(sig, frame, prev=previous):  # noqa: ANN001
+                        _flush_trace()
+                        if callable(prev):
+                            prev(sig, frame)
+                        raise SystemExit(128 + int(sig))
+
+                    signal.signal(signum, _handler)
+                except Exception:  # noqa: BLE001
+                    pass
+        _TRACE_REGISTERED = True
+    key = (reason, tuple(int(dim) for dim in inp.shape), str(inp.dtype), bool(capturing))
+    with _TRACE_LOCK:
+        _TRACE_COUNTS[key] = _TRACE_COUNTS.get(key, 0) + 1
+    _append_trace_event(reason, inp, capturing=capturing)
+
+
+def _fused_mhc_post_enabled() -> bool:
+    return os.environ.get(_ENV_FUSED_MHC_POST, "0") in ("1", "true", "yes")
+
+
+def _allow_t64() -> bool:
+    return os.environ.get(_ENV_ALLOW_T64, "0") in ("1", "true", "yes")
+
+
+def _fused_mhc_hc() -> int:
+    raw = os.environ.get(_ENV_FUSED_MHC_HC)
     if raw is None:
-        return _DSV4_MAX_TOKENS
+        return 4
     try:
         value = int(raw)
     except ValueError:
-        return _DSV4_MAX_TOKENS
+        return 4
+    return max(1, value)
+
+
+def _max_tokens() -> int:
+    raw = os.environ.get(_ENV_MAX_TOKENS)
+    default = _DSV4_EXTENDED_MAX_TOKENS if _allow_t64() else _DSV4_MAX_TOKENS
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
     eager_limit = _DEFAULT_EAGER_BYTES // (_DSV4_HIDDEN * 2)
+    hard_limit = _DSV4_EXTENDED_MAX_TOKENS if _allow_t64() else _DSV4_MAX_TOKENS
     # This env var may narrow the fast path for diagnostics, but it must not
-    # raise the standalone oneshot path into the known-regressing T=64 bucket.
-    return max(1, min(value, _DSV4_MAX_TOKENS, eager_limit))
+    # raise the standalone oneshot path into the historically regressing T=64
+    # bucket unless the explicit T64 opt-in is also set.
+    return max(1, min(value, hard_limit, eager_limit))
 
 
 def _graph_disabled() -> bool:
@@ -164,11 +314,18 @@ def _capture_prewarm_shapes(value: Optional[str]) -> List[Tuple[int, int]]:
     Warmup happens before capture, but warming unsupported rows is still
     misleading and can leave output buffers around for shapes the production
     predicate must not use.  In particular, never warm T=64 for the standalone
-    oneshot path.
+    oneshot path unless the explicit T64 opt-in and max-token gate are active.
     """
     shapes = _parse_prewarm_shapes(value)
     if (1, _DSV4_HIDDEN) not in shapes:
         shapes = [(1, _DSV4_HIDDEN), *shapes]
+    if _max_tokens() >= _DSV4_EXTENDED_MAX_TOKENS:
+        seen = set(shapes)
+        for rows in (40, 48, 56, 64):
+            shape = (rows, _DSV4_HIDDEN)
+            if shape not in seen:
+                shapes.append(shape)
+                seen.add(shape)
     element_size = torch.tensor([], dtype=torch.bfloat16).element_size()
     return [shape for shape in shapes if _is_fast_shape(shape, element_size)]
 
@@ -194,6 +351,10 @@ class _RuntimeBundle:
         # by :meth:`warmup` so subsequent allreduce calls can reuse a stable
         # device pointer (critical for cuda graph replay).
         self._out_pool: Dict[Tuple[Tuple[int, ...], torch.dtype], torch.Tensor] = {}
+        self._mhc_out_pool: Dict[
+            Tuple[Tuple[int, ...], torch.dtype], Tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        self._mhc_out_next_slot: Dict[Tuple[Tuple[int, ...], torch.dtype], int] = {}
         # Persistent input scratch pool used during warmup so the kernel JITs
         # and registers IPC handles against device pointers that survive past
         # the warmup function.  Keeping these alive also guarantees that the
@@ -233,6 +394,30 @@ class _RuntimeBundle:
 
     def has_output(self, shape: Tuple[int, ...], dtype: torch.dtype) -> bool:
         return (tuple(shape), dtype) in self._out_pool
+
+    def get_mhc_output(
+        self,
+        shape: Tuple[int, ...],
+        dtype: torch.dtype,
+        *,
+        allow_alloc: bool,
+    ) -> Optional[torch.Tensor]:
+        key = (tuple(shape), dtype)
+        with self._lock:
+            cached = self._mhc_out_pool.get(key)
+            if cached is not None:
+                slot = self._mhc_out_next_slot.get(key, 0)
+                self._mhc_out_next_slot[key] = (slot + 1) % len(cached)
+                return cached[slot]
+            if not allow_alloc:
+                return None
+            outputs = (
+                torch.empty(shape, dtype=dtype, device=self.runtime.device),
+                torch.empty(shape, dtype=dtype, device=self.runtime.device),
+            )
+            self._mhc_out_pool[key] = outputs
+            self._mhc_out_next_slot[key] = 1
+            return outputs[0]
 
     # ------------------------------------------------------------------
     # Warmup: drain IPC + JIT + per-shape pool allocations BEFORE capture
@@ -288,6 +473,42 @@ class _RuntimeBundle:
                 self._warmup_done.add(key)
         # 4. Final sync: ensure every async init is committed before the
         #    caller starts a graph capture on this device.
+        torch.cuda.synchronize(device=device)
+
+    def warmup_mhc_post(
+        self,
+        shapes: Iterable[Tuple[int, int]],
+        *,
+        hc: int = 4,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        device = self.runtime.device
+        for t, h in shapes:
+            if not _is_fast_shape((t, h), torch.tensor([], dtype=dtype).element_size()):
+                continue
+            out_shape = (t, hc, h)
+            x = torch.zeros((t, h), dtype=dtype, device=device)
+            residual = torch.zeros(out_shape, dtype=dtype, device=device)
+            post = torch.zeros((t, hc), dtype=torch.float32, device=device)
+            comb = torch.zeros((t, hc, hc), dtype=torch.float32, device=device)
+            outputs = (
+                torch.empty(out_shape, dtype=dtype, device=device),
+                torch.empty(out_shape, dtype=dtype, device=device),
+            )
+            with self._lock:
+                self._mhc_out_pool[(out_shape, dtype)] = outputs
+                self._mhc_out_next_slot[(out_shape, dtype)] = 0
+            try:
+                for out in outputs:
+                    self.runtime.all_reduce_mhc_post(x, residual, post, comb, out=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[b12x AR] fused MHC-post warmup failed for shape=%s hc=%s dtype=%s: %s",
+                    (t, h),
+                    hc,
+                    dtype,
+                    exc,
+                )
         torch.cuda.synchronize(device=device)
 
 
@@ -369,13 +590,32 @@ def _get_or_create_runtime(
 
 
 def _is_fast_path(inp: torch.Tensor) -> bool:
+    return _fast_path_reject_reason(inp) is None
+
+
+def _fast_path_reject_reason(inp: torch.Tensor) -> Optional[str]:
     if inp.dtype != torch.bfloat16:
-        return False
+        return "dtype"
     if inp.device.type != "cuda":
-        return False
+        return "device"
     if not inp.is_contiguous():
-        return False
-    return _is_fast_shape(tuple(inp.shape), inp.element_size())
+        return "noncontiguous"
+    shape = tuple(inp.shape)
+    if len(shape) < 1:
+        return "rank0"
+    last = shape[-1]
+    if last not in _DSV4_HIDDENS_FAST_PATH:
+        return f"hidden_{last}"
+    rows = 1
+    for dim in shape[:-1]:
+        rows *= int(dim)
+    if rows == 0:
+        return "zero_rows"
+    if rows > _max_tokens():
+        return f"rows_gt_{_max_tokens()}"
+    if rows * last * inp.element_size() > _DEFAULT_EAGER_BYTES:
+        return "bytes_gt_eager"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -386,13 +626,17 @@ def _is_fast_path(inp: torch.Tensor) -> bool:
 def _b12x_all_reduce(group_coordinator: Any, input_: torch.Tensor) -> Optional[torch.Tensor]:
     """Run b12x oneshot AR if eligible; return ``None`` on fall-through."""
 
+    capturing = torch.cuda.is_current_stream_capturing() if torch.cuda.is_available() else False
     if group_coordinator.world_size == 1:
+        _record_trace("world_size_1", input_, capturing=capturing)
         return input_
-    if not _is_fast_path(input_):
+    reject_reason = _fast_path_reject_reason(input_)
+    if reject_reason is not None:
+        _record_trace(f"reject_{reject_reason}", input_, capturing=capturing)
         return None
 
-    capturing = torch.cuda.is_current_stream_capturing() if torch.cuda.is_available() else False
     if _graph_disabled() and capturing:
+        _record_trace("reject_graph_disabled", input_, capturing=capturing)
         return None
 
     # IPC handle exchange uses ``broadcast_object_list(..., device="cpu")`` so
@@ -402,9 +646,11 @@ def _b12x_all_reduce(group_coordinator: Any, input_: torch.Tensor) -> Optional[t
     if exchange_group is None:
         exchange_group = getattr(group_coordinator, "device_group", None)
     if exchange_group is None:
+        _record_trace("reject_no_exchange_group", input_, capturing=capturing)
         return None
     device = getattr(group_coordinator, "device", None)
     if device is None or not isinstance(device, torch.device) or device.type != "cuda":
+        _record_trace("reject_bad_device", input_, capturing=capturing)
         return None
 
     # Construction is NOT permitted while a stream is being captured.  If we
@@ -412,10 +658,12 @@ def _b12x_all_reduce(group_coordinator: Any, input_: torch.Tensor) -> Optional[t
     # through — the prewarm path should have been called earlier.
     bundle = _get_or_create_runtime(exchange_group, device, allow_create=not capturing)
     if bundle is None:
+        _record_trace("reject_no_runtime", input_, capturing=capturing)
         return None
 
     runtime = bundle.runtime
     if not runtime.should_allreduce(input_):
+        _record_trace("reject_runtime_should_false", input_, capturing=capturing)
         return None
 
     # Output buffer: must come from the pre-allocated pool when capturing.
@@ -431,6 +679,7 @@ def _b12x_all_reduce(group_coordinator: Any, input_: torch.Tensor) -> Optional[t
                 tuple(input_.shape),
                 input_.dtype,
             )
+        _record_trace("reject_missing_capture_output", input_, capturing=capturing)
         return None
 
     try:
@@ -443,8 +692,104 @@ def _b12x_all_reduce(group_coordinator: Any, input_: torch.Tensor) -> Optional[t
             input_.dtype,
             exc,
         )
+        _record_trace("reject_runtime_exception", input_, capturing=capturing)
         return None
+    _record_trace("hit", input_, capturing=capturing)
     return out
+
+
+def b12x_all_reduce_mhc_post(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    *,
+    group_coordinator: Any = None,
+) -> Optional[torch.Tensor]:
+    """Try the DSv4 fused TP allreduce + MHC-post fast path.
+
+    Returns ``None`` when the shape/runtime is not eligible so the caller can
+    fall back to the normal allreduce followed by TileLang ``mhc_post``.
+    """
+
+    if not (_enabled() and _fused_mhc_post_enabled()):
+        return None
+    if not _is_fast_path(input_):
+        return None
+    if residual.dtype != torch.bfloat16 or residual.ndim != 3:
+        return None
+    if residual.shape[0] != input_.shape[0] or residual.shape[2] != input_.shape[1]:
+        return None
+    if post.ndim == 3 and post.shape[-1] == 1:
+        post = post.squeeze(-1)
+    if post.dtype != torch.float32 or post.shape != residual.shape[:2]:
+        return None
+    if comb.dtype != torch.float32 or comb.shape != (
+        residual.shape[0],
+        residual.shape[1],
+        residual.shape[1],
+    ):
+        return None
+    if not (
+        input_.is_contiguous()
+        and residual.is_contiguous()
+        and post.is_contiguous()
+        and comb.is_contiguous()
+    ):
+        return None
+
+    if group_coordinator is None:
+        try:
+            from sglang.srt.distributed import parallel_state as ps
+
+            group_coordinator = ps.get_tp_group()
+        except Exception:  # noqa: BLE001
+            return None
+    if group_coordinator.world_size == 1:
+        return None
+
+    capturing = torch.cuda.is_current_stream_capturing() if torch.cuda.is_available() else False
+    if _graph_disabled() and capturing:
+        return None
+
+    exchange_group = getattr(group_coordinator, "cpu_group", None)
+    if exchange_group is None:
+        exchange_group = getattr(group_coordinator, "device_group", None)
+    device = getattr(group_coordinator, "device", None)
+    if exchange_group is None or device is None or device.type != "cuda":
+        return None
+
+    bundle = _get_or_create_runtime(exchange_group, device, allow_create=not capturing)
+    if bundle is None or not bundle.runtime.should_allreduce(input_):
+        return None
+
+    out_shape = tuple(residual.shape)
+    out = bundle.get_mhc_output(out_shape, residual.dtype, allow_alloc=not capturing)
+    if out is None:
+        if _verbose():
+            logger.warning(
+                "[b12x AR] fused MHC-post output buffer missing during capture; "
+                "falling back to unfused path for shape=%s",
+                out_shape,
+            )
+        return None
+
+    try:
+        return bundle.runtime.all_reduce_mhc_post(
+            input_,
+            residual,
+            post,
+            comb,
+            out=out,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[b12x AR] fused allreduce+MHC-post failed (x=%s residual=%s): %s",
+            tuple(input_.shape),
+            tuple(residual.shape),
+            exc,
+        )
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -487,6 +832,12 @@ def _make_graph_capture_wrapper(original_graph_capture):
                 shapes = _capture_prewarm_shapes(os.environ.get(_ENV_PREWARM))
                 try:
                     bundle.warmup(shapes, dtype=torch.bfloat16)
+                    if _fused_mhc_post_enabled():
+                        bundle.warmup_mhc_post(
+                            shapes,
+                            hc=_fused_mhc_hc(),
+                            dtype=torch.bfloat16,
+                        )
                     if _verbose():
                         logger.info(
                             "[b12x AR] pre-warmed %d shape(s) before graph capture: %s",
@@ -604,6 +955,7 @@ def reset_runtime_cache() -> None:
 
 __all__ = [
     "apply_dsv4_allreduce_patch",
+    "b12x_all_reduce_mhc_post",
     "is_patch_applied",
     "reset_runtime_cache",
 ]

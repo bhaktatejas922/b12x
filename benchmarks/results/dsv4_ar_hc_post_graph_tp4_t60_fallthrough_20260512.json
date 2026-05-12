@@ -1,0 +1,20 @@
+[
+  {
+    "tokens": 60,
+    "mode": "graph",
+    "nccl_ar_us": 77.77190399169922,
+    "b12x_ar_us": 45.05107116699219,
+    "mhc_post_us": 4.104767799377441,
+    "nccl_pair_us": 80.73715209960938,
+    "b12x_pair_us": 47.72480010986328,
+    "fused_pair_us": 46.04889678955078,
+    "b12x_pair_speedup_vs_nccl_pair": 1.6917232112811602,
+    "b12x_ar_speedup_vs_nccl_ar": 1.7263053236496801,
+    "fused_speedup_vs_b12x_pair": 1.036393995017331,
+    "fused_speedup_vs_nccl_pair": 1.75329177740323,
+    "max_abs_b12x_vs_nccl": 0.03125,
+    "mean_abs_b12x_vs_nccl": 0.0005285603110678494,
+    "max_abs_fused_vs_nccl": 0.03125,
+    "mean_abs_fused_vs_nccl": 0.0007218240643851459
+  }
+]

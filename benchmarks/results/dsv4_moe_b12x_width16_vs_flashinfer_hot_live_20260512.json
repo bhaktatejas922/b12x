@@ -1,0 +1,287 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "b12x_direct": true,
+    "batch_sizes": "20,24,28,40,48,56,64",
+    "block_scale": 0.25,
+    "candidate_disable_dsv4_direct": false,
+    "candidate_exact_max_rows_per_expert": null,
+    "candidate_quant_mode": "nvfp4",
+    "candidate_scalar_a1_gscale": false,
+    "candidate_static_cutover_pairs": null,
+    "candidate_static_max_active_clusters": null,
+    "candidate_static_vector_scatter": true,
+    "candidate_static_vector_scatter_width16": true,
+    "candidate_tile_mn": null,
+    "cosine_threshold": 0.999,
+    "direct_max_m": null,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 40,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 1024.0,
+    "output_json": "benchmarks/results/dsv4_moe_b12x_width16_vs_flashinfer_hot_live_20260512.json",
+    "output_tsv": "benchmarks/results/dsv4_moe_b12x_width16_vs_flashinfer_hot_live_20260512.tsv",
+    "routing_active_experts": 32,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "hot",
+    "routing_tile_tokens": 4,
+    "seed": 20260511,
+    "topk": 6,
+    "tp_rank": 0,
+    "tp_size": 4,
+    "warmup": 5
+  },
+  "benchmark": "dsv4_moe_b12x_vs_flashinfer",
+  "rows": [
+    {
+      "active_experts": 6,
+      "b12x": {
+        "median_us": 61.02399900555611,
+        "min_us": 60.15999987721443,
+        "p90_us": 61.792001128196716
+      },
+      "b12x_over_flashinfer": 1.0347260029830874,
+      "correctness": {
+        "cosine": 0.9996801614761353,
+        "direct_norm": 910676.9375,
+        "finite": true,
+        "generic_norm": 910356.5,
+        "max_abs": 554.0,
+        "mean_abs": 58.93690872192383,
+        "passed": true,
+        "rmse": 80.47549438476562
+      },
+      "flashinfer": {
+        "median_us": 58.97599831223488,
+        "min_us": 58.04799869656563,
+        "p90_us": 58.97599831223488
+      },
+      "flashinfer_over_b12x": 0.96643942175709,
+      "max_routes_per_expert": 20,
+      "mean_routes_per_active_expert": 20.0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 20,
+        "topk": 6
+      }
+    },
+    {
+      "active_experts": 6,
+      "b12x": {
+        "median_us": 61.02399900555611,
+        "min_us": 60.92799827456474,
+        "p90_us": 63.00800293684006
+      },
+      "b12x_over_flashinfer": 1.0347260029830874,
+      "correctness": {
+        "cosine": 0.9996742010116577,
+        "direct_norm": 1016262.8125,
+        "finite": true,
+        "generic_norm": 1016282.6875,
+        "max_abs": 528.0,
+        "mean_abs": 60.355072021484375,
+        "passed": true,
+        "rmse": 82.7400894165039
+      },
+      "flashinfer": {
+        "median_us": 58.97599831223488,
+        "min_us": 58.17599967122078,
+        "p90_us": 61.02399900555611
+      },
+      "flashinfer_over_b12x": 0.96643942175709,
+      "max_routes_per_expert": 24,
+      "mean_routes_per_active_expert": 24.0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 24,
+        "topk": 6
+      }
+    },
+    {
+      "active_experts": 6,
+      "b12x": {
+        "median_us": 65.11999666690826,
+        "min_us": 64.09599632024765,
+        "p90_us": 65.15199691057205
+      },
+      "b12x_over_flashinfer": 1.1041779457830523,
+      "correctness": {
+        "cosine": 0.9996408224105835,
+        "direct_norm": 1093964.125,
+        "finite": true,
+        "generic_norm": 1093585.75,
+        "max_abs": 672.0,
+        "mean_abs": 61.34342956542969,
+        "passed": true,
+        "rmse": 86.5925521850586
+      },
+      "flashinfer": {
+        "median_us": 58.97599831223488,
+        "min_us": 56.89600110054016,
+        "p90_us": 60.95999851822853
+      },
+      "flashinfer_over_b12x": 0.90565112608804,
+      "max_routes_per_expert": 28,
+      "mean_routes_per_active_expert": 28.0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 28,
+        "topk": 6
+      }
+    },
+    {
+      "active_experts": 6,
+      "b12x": {
+        "median_us": 71.26399874687195,
+        "min_us": 70.23999840021133,
+        "p90_us": 71.26399874687195
+      },
+      "b12x_over_flashinfer": 1.2083559547323146,
+      "correctness": {
+        "cosine": 0.9996658563613892,
+        "direct_norm": 1418897.25,
+        "finite": true,
+        "generic_norm": 1417828.125,
+        "max_abs": 592.0,
+        "mean_abs": 66.39983367919922,
+        "passed": true,
+        "rmse": 90.62264251708984
+      },
+      "flashinfer": {
+        "median_us": 58.97599831223488,
+        "min_us": 56.92800134420395,
+        "p90_us": 59.167999774217606
+      },
+      "flashinfer_over_b12x": 0.8275707138146463,
+      "max_routes_per_expert": 40,
+      "mean_routes_per_active_expert": 40.0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 40,
+        "topk": 6
+      }
+    },
+    {
+      "active_experts": 6,
+      "b12x": {
+        "median_us": 75.32799988985062,
+        "min_us": 74.14399832487106,
+        "p90_us": 75.3600001335144
+      },
+      "b12x_over_flashinfer": 1.2772653629539905,
+      "correctness": {
+        "cosine": 0.9997080564498901,
+        "direct_norm": 1533805.0,
+        "finite": true,
+        "generic_norm": 1533901.5,
+        "max_abs": 656.0,
+        "mean_abs": 58.802520751953125,
+        "passed": true,
+        "rmse": 83.59270477294922
+      },
+      "flashinfer": {
+        "median_us": 58.97599831223488,
+        "min_us": 56.92800134420395,
+        "p90_us": 60.99199876189232
+      },
+      "flashinfer_over_b12x": 0.7829226635311348,
+      "max_routes_per_expert": 48,
+      "mean_routes_per_active_expert": 48.0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 48,
+        "topk": 6
+      }
+    },
+    {
+      "active_experts": 6,
+      "b12x": {
+        "median_us": 79.42400127649307,
+        "min_us": 78.23999971151352,
+        "p90_us": 80.4160013794899
+      },
+      "b12x_over_flashinfer": 1.3474484062730288,
+      "correctness": {
+        "cosine": 0.9996712803840637,
+        "direct_norm": 1623145.5,
+        "finite": true,
+        "generic_norm": 1622787.375,
+        "max_abs": 768.0,
+        "mean_abs": 62.39616012573242,
+        "passed": true,
+        "rmse": 86.88078308105469
+      },
+      "flashinfer": {
+        "median_us": 58.94400179386139,
+        "min_us": 56.92800134420395,
+        "p90_us": 58.97599831223488
+      },
+      "flashinfer_over_b12x": 0.7421434433737967,
+      "max_routes_per_expert": 56,
+      "mean_routes_per_active_expert": 56.0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 56,
+        "topk": 6
+      }
+    },
+    {
+      "active_experts": 6,
+      "b12x": {
+        "median_us": 85.56800335645676,
+        "min_us": 83.52000266313553,
+        "p90_us": 85.60000360012054
+      },
+      "b12x_over_flashinfer": 1.4516829660752364,
+      "correctness": {
+        "cosine": 0.9997168183326721,
+        "direct_norm": 1769857.25,
+        "finite": true,
+        "generic_norm": 1770188.625,
+        "max_abs": 616.0,
+        "mean_abs": 60.20618438720703,
+        "passed": true,
+        "rmse": 82.28878021240234
+      },
+      "flashinfer": {
+        "median_us": 58.94400179386139,
+        "min_us": 56.92800134420395,
+        "p90_us": 58.97599831223488
+      },
+      "flashinfer_over_b12x": 0.6888556409142111,
+      "max_routes_per_expert": 64,
+      "mean_routes_per_active_expert": 64.0,
+      "passed": true,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 64,
+        "topk": 6
+      }
+    }
+  ]
+}

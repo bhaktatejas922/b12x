@@ -7,7 +7,7 @@ from b12x.integration._silu_dsv4_decode import is_exact_silu_dsv4_case
 from b12x.integration.tp_moe import B12XFP4ExpertWeights, B12XTopKRouting
 
 
-def test_dsv4_silu_exact_gate_accepts_tp4_decode_meta_tensors() -> None:
+def test_dsv4_silu_exact_gate_accepts_legacy_tp4_decode_meta_tensors() -> None:
     a = torch.empty((8, 4096), dtype=torch.bfloat16, device="meta")
     w1 = torch.empty((64, 4096, 2048), dtype=torch.uint8, device="meta")
     w2 = torch.empty((64, 4096, 1024), dtype=torch.uint8, device="meta")
@@ -36,6 +36,106 @@ def test_dsv4_silu_exact_gate_accepts_tp4_decode_meta_tensors() -> None:
         a1_gscale=scale,
         a2_gscale=scale,
     )
+
+
+def test_dsv4_silu_exact_gate_accepts_sglang_tp4_per_expert_scales() -> None:
+    a = torch.empty((16, 4096), dtype=torch.bfloat16, device="meta")
+    w1 = torch.empty((256, 1024, 2048), dtype=torch.uint8, device="meta")
+    w2 = torch.empty((256, 4096, 256), dtype=torch.uint8, device="meta")
+    topk_ids = torch.empty((16, 6), dtype=torch.int32, device="meta")
+    topk_weights = torch.empty((16, 6), dtype=torch.float32, device="meta")
+    scale = torch.empty((256,), dtype=torch.float32, device="meta")
+
+    assert is_exact_silu_dsv4_case(
+        activation="silu",
+        a=a,
+        w1_fp4=w1,
+        w2_fp4=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        a1_gscale=scale,
+        a2_gscale=scale,
+    )
+
+    assert is_exact_silu_dsv4_case(
+        activation="silu",
+        a=torch.empty((10, 4096), dtype=torch.bfloat16, device="meta"),
+        w1_fp4=w1,
+        w2_fp4=w2,
+        topk_weights=torch.empty((10, 6), dtype=torch.float32, device="meta"),
+        topk_ids=torch.empty((10, 6), dtype=torch.int32, device="meta"),
+        a1_gscale=scale,
+        a2_gscale=scale,
+    )
+
+    assert is_exact_silu_dsv4_case(
+        activation="silu",
+        a=torch.empty((12, 4096), dtype=torch.bfloat16, device="meta"),
+        w1_fp4=w1,
+        w2_fp4=w2,
+        topk_weights=torch.empty((12, 6), dtype=torch.float32, device="meta"),
+        topk_ids=torch.empty((12, 6), dtype=torch.int32, device="meta"),
+        a1_gscale=scale,
+        a2_gscale=scale,
+    )
+
+    assert is_exact_silu_dsv4_case(
+        activation="silu",
+        a=torch.empty((14, 4096), dtype=torch.bfloat16, device="meta"),
+        w1_fp4=w1,
+        w2_fp4=w2,
+        topk_weights=torch.empty((14, 6), dtype=torch.float32, device="meta"),
+        topk_ids=torch.empty((14, 6), dtype=torch.int32, device="meta"),
+        a1_gscale=scale,
+        a2_gscale=scale,
+    )
+
+    assert is_exact_silu_dsv4_case(
+        activation="silu",
+        a=torch.empty((32, 4096), dtype=torch.bfloat16, device="meta"),
+        w1_fp4=w1,
+        w2_fp4=w2,
+        topk_weights=torch.empty((32, 6), dtype=torch.float32, device="meta"),
+        topk_ids=torch.empty((32, 6), dtype=torch.int32, device="meta"),
+        a1_gscale=scale,
+        a2_gscale=scale,
+    )
+
+    assert not is_exact_silu_dsv4_case(
+        activation="silu",
+        a=torch.empty((16, 4096), dtype=torch.bfloat16, device="meta"),
+        w1_fp4=w1,
+        w2_fp4=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        a1_gscale=torch.empty((255,), dtype=torch.float32, device="meta"),
+        a2_gscale=scale,
+    )
+
+    assert not is_exact_silu_dsv4_case(
+        activation="silu",
+        a=torch.empty((33, 4096), dtype=torch.bfloat16, device="meta"),
+        w1_fp4=w1,
+        w2_fp4=w2,
+        topk_weights=torch.empty((33, 6), dtype=torch.float32, device="meta"),
+        topk_ids=torch.empty((33, 6), dtype=torch.int32, device="meta"),
+        a1_gscale=scale,
+        a2_gscale=scale,
+    )
+
+
+def test_dsv4_silu_exact_plan_uses_runtime_intermediate_width() -> None:
+    plan = tp_moe._make_exact_silu_dsv4_decode_plan(
+        device=torch.device("cuda"),
+        dtype=torch.bfloat16,
+        num_tokens=16,
+        weight_E=256,
+        n=512,
+    )
+
+    assert plan.n == 512
+    assert plan.state_E == 16 * 6
+    assert plan.weight_E == 256
 
 
 def test_b12x_moe_fp4_uses_dsv4_direct_before_generic_planning(monkeypatch) -> None:

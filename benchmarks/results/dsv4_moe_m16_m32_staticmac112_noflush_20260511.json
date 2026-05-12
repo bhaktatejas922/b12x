@@ -1,0 +1,101 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      16,
+      32
+    ],
+    "block_scale": 0.25,
+    "candidate_static_max_active_clusters": 112,
+    "candidate_tile_mn": null,
+    "cosine_threshold": 0.999,
+    "direct_max_m": null,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 10,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 0.25,
+    "min_speedup": 1.0,
+    "output": "b12x/benchmarks/results/dsv4_moe_m16_m32_staticmac112_noflush_20260511.json",
+    "seed": 20260511,
+    "topk": 6,
+    "tsv_output": "b12x/benchmarks/results/dsv4_moe_m16_m32_staticmac112_noflush_20260511.tsv",
+    "warmup": 2
+  },
+  "benchmark": "dsv4_moe_tp4_b12x_direct_vs_generic",
+  "rows": [
+    {
+      "correctness": {
+        "cosine": 0.9999713897705078,
+        "direct_norm": 729594.75,
+        "finite": true,
+        "generic_norm": 729602.0,
+        "max_abs": 256.0,
+        "mean_abs": 14.539183616638184,
+        "passed": false,
+        "rmse": 21.589338302612305
+      },
+      "direct": {
+        "median_us": 207.42399990558624,
+        "min_us": 204.352006316185,
+        "p90_us": 210.52800118923187
+      },
+      "direct_hits": 3,
+      "error": null,
+      "generic": {
+        "median_us": 206.40000700950623,
+        "min_us": 205.4399996995926,
+        "p90_us": 211.64800226688385
+      },
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 16,
+        "topk": 6
+      },
+      "speedup": 0.9950632863287464
+    },
+    {
+      "correctness": {
+        "cosine": 0.9999699592590332,
+        "direct_norm": 992211.875,
+        "finite": true,
+        "generic_norm": 992212.75,
+        "max_abs": 192.0,
+        "mean_abs": 14.456903457641602,
+        "passed": false,
+        "rmse": 21.24213218688965
+      },
+      "direct": {
+        "median_us": 362.0480000972748,
+        "min_us": 360.00001430511475,
+        "p90_us": 364.0959858894348
+      },
+      "direct_hits": 3,
+      "error": null,
+      "generic": {
+        "median_us": 362.0480000972748,
+        "min_us": 360.00001430511475,
+        "p90_us": 365.7279908657074
+      },
+      "micro_hits": 0,
+      "micro_rejects": 0,
+      "passed": false,
+      "shape": {
+        "experts": 256,
+        "hidden": 4096,
+        "intermediate_tp": 512,
+        "tokens": 32,
+        "topk": 6
+      },
+      "speedup": 1.0
+    }
+  ]
+}

@@ -1,12 +1,13 @@
 """DSv4-Flash specialized SiLU MoE decode dispatch for SM_120.
 
-EXACT shape specialization for DSv4-Flash decode:
+Exact shape specialization for DSv4-Flash decode:
 - Hidden K = 4096
-- Intermediate N = 2048
-- Num experts E = 256 (TP=4 → 64 per rank)
+- Global intermediate N = 2048
+- SGLang TP4 local intermediate N = 512, with global expert IDs
+- Num routed experts E = 256
 - Top_k = 6 (avg 1.5 per rank)
 - Activation = silu (gated)
-- m ∈ {1..8} (decode bs=1 + EAGLE expansion)
+- m is a decode CUDA-graph bucket
 
 Microbench data (single GPU, E=256):
   m=1: b12x_moe_fp4 = 0.246ms (efficiency 23.6% of bandwidth)
@@ -40,18 +41,43 @@ import os
 import torch
 
 
-# DSv4-Flash exact shapes (must match these to take fast path)
+# DSv4-Flash exact shapes (must match one of these to take fast path).
 DSV4_HIDDEN_K = 4096
 DSV4_INTERMEDIATE_N = 2048
+DSV4_TP_SIZE = 4
+DSV4_INTERMEDIATE_N_TP4 = DSV4_INTERMEDIATE_N // DSV4_TP_SIZE
 DSV4_NUM_EXPERTS = 256
 DSV4_TOP_K = 6
 DSV4_W1_FP4_SHAPE_GLOBAL = (DSV4_NUM_EXPERTS, 2 * DSV4_INTERMEDIATE_N, DSV4_HIDDEN_K // 2)  # (256, 4096, 2048) gated
 DSV4_W2_FP4_SHAPE_GLOBAL = (DSV4_NUM_EXPERTS, DSV4_HIDDEN_K, DSV4_INTERMEDIATE_N // 2)      # (256, 4096, 1024)
-DSV4_BS_SUPPORTED = (1, 2, 3, 4, 5, 6, 7, 8)
+DSV4_BS_SUPPORTED = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 32)
 
-# TP=4 partition shapes (each rank has E/4 experts)
+# Legacy TP=4 expert-sharded shapes (each rank owns E/4 experts).
 DSV4_W1_FP4_SHAPE_TP4 = (DSV4_NUM_EXPERTS // 4, 2 * DSV4_INTERMEDIATE_N, DSV4_HIDDEN_K // 2)
 DSV4_W2_FP4_SHAPE_TP4 = (DSV4_NUM_EXPERTS // 4, DSV4_HIDDEN_K, DSV4_INTERMEDIATE_N // 2)
+
+# Current SGLang TP=4 shapes: all global experts are present on each rank, but
+# the routed intermediate dimension is tensor-parallel sharded to N=512.
+DSV4_W1_FP4_SHAPE_SGLANG_TP4 = (
+    DSV4_NUM_EXPERTS,
+    2 * DSV4_INTERMEDIATE_N_TP4,
+    DSV4_HIDDEN_K // 2,
+)
+DSV4_W2_FP4_SHAPE_SGLANG_TP4 = (
+    DSV4_NUM_EXPERTS,
+    DSV4_HIDDEN_K,
+    DSV4_INTERMEDIATE_N_TP4 // 2,
+)
+
+_DSV4_WEIGHT_SHAPES = (
+    (DSV4_W1_FP4_SHAPE_GLOBAL, DSV4_W2_FP4_SHAPE_GLOBAL),
+    (DSV4_W1_FP4_SHAPE_TP4, DSV4_W2_FP4_SHAPE_TP4),
+    (DSV4_W1_FP4_SHAPE_SGLANG_TP4, DSV4_W2_FP4_SHAPE_SGLANG_TP4),
+)
+
+
+def _scale_contract_supported(scale: torch.Tensor, weight_experts: int) -> bool:
+    return scale.numel() in (1, weight_experts)
 
 
 def is_exact_silu_dsv4_case(
@@ -59,7 +85,7 @@ def is_exact_silu_dsv4_case(
     topk_weights: torch.Tensor, topk_ids: torch.Tensor,
     a1_gscale: torch.Tensor, a2_gscale: torch.Tensor,
 ) -> bool:
-    """Gate for DSv4-silu specialized path. Accepts both global and TP=4 partition shapes."""
+    """Gate for the DSv4-SiLU specialized path."""
     if os.environ.get("B12X_DSV4_SILU_DIRECT", "1") == "0":
         return False
     if activation != "silu":
@@ -72,18 +98,19 @@ def is_exact_silu_dsv4_case(
         return False
     if topk_weights.shape != topk_ids.shape:
         return False
-    if a1_gscale.numel() != 1 or a2_gscale.numel() != 1:
-        return False
     if a.shape[0] not in DSV4_BS_SUPPORTED:
         return False
     if topk_ids.shape[0] != a.shape[0]:
         return False
-    # Accept either global or TP=4-sliced shapes
-    if tuple(w1_fp4.shape) == DSV4_W1_FP4_SHAPE_GLOBAL and tuple(w2_fp4.shape) == DSV4_W2_FP4_SHAPE_GLOBAL:
-        return True
-    if tuple(w1_fp4.shape) == DSV4_W1_FP4_SHAPE_TP4 and tuple(w2_fp4.shape) == DSV4_W2_FP4_SHAPE_TP4:
-        return True
-    return False
+    w1_shape = tuple(w1_fp4.shape)
+    w2_shape = tuple(w2_fp4.shape)
+    if (w1_shape, w2_shape) not in _DSV4_WEIGHT_SHAPES:
+        return False
+    weight_experts = w1_shape[0]
+    return (
+        _scale_contract_supported(a1_gscale, weight_experts)
+        and _scale_contract_supported(a2_gscale, weight_experts)
+    )
 
 
 def launch_exact_silu_dsv4(
