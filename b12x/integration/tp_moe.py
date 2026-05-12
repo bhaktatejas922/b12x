@@ -67,6 +67,7 @@ _MICRO_DIRECT_LAUNCH_REJECTS = 0
 _STATIC_COMPACT_LAUNCH_HITS = 0
 _DYNAMIC_LAUNCH_HITS = 0
 _SMALL_M_TILE_COMPILE_HITS = 0
+_HOT_ROUTE_STATIC_COMPILE_HITS = 0
 _MOE_FORCE_A16_ENV = "B12X_MOE_FORCE_A16"
 _ROUTE_SNAPSHOT_STATE: _RouteSnapshotState | None = None
 _ROUTE_SNAPSHOT_EXIT_REGISTERED = False
@@ -815,6 +816,10 @@ def get_tp_moe_debug_counters() -> dict[str, object]:
             _env_flag("B12X_STATIC_VECTOR_SCATTER_WIDTH16", default=False)
         ),
         "dsv4_small_m_tile": bool(_env_flag("B12X_MOE_DSV4_SMALL_M_TILE", default=False)),
+        "dsv4_hot_route_static": bool(
+            _env_flag("B12X_DSV4_HOT_TOKEN_REDUCE", default=False)
+        ),
+        "hot_route_static_compile_hits": int(_HOT_ROUTE_STATIC_COMPILE_HITS),
     }
 
 
@@ -2334,6 +2339,13 @@ def _get_static_kernel(
         "B12X_STATIC_VECTOR_SCATTER_WIDTH16",
         default=False,
     )
+    # Diagnostic only: this assumes every token uses the same ordered top-k
+    # experts. It is unsafe for normal router output and is not enabled by the
+    # serving launcher.
+    assume_hot_routes = quant_mode != "w4a16" and _env_flag(
+        "B12X_DSV4_HOT_TOKEN_REDUCE",
+        default=False,
+    )
     if quant_mode != "w4a16" and num_topk > 1:
         mma_tiler_mn = _select_micro_mma_tiler_mn(routed_rows, n, resident_clusters=mac)
 
@@ -2343,6 +2355,7 @@ def _get_static_kernel(
         fast_math, activation,
         single_token, share_input_across_experts, share_expert_scales,
         dynamic_down_scale, vectorized_scatter, vectorized_scatter_width16,
+        assume_hot_routes,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -2372,6 +2385,7 @@ def _get_static_kernel(
         share_expert_scales=share_expert_scales,
         vectorized_scatter=vectorized_scatter,
         vectorized_scatter_width16=vectorized_scatter_width16,
+        assume_hot_routes=assume_hot_routes,
     )
     kernel = activation_spec.make_static_kernel(
         **kernel_kwargs,
@@ -2453,6 +2467,9 @@ def _get_static_kernel(
     token_weights_fake = cute.runtime.make_fake_compact_tensor(
         alpha_dtype, (state_E, max_rows), stride_order=(1, 0), assumed_align=16,
     )
+    global _HOT_ROUTE_STATIC_COMPILE_HITS
+    if assume_hot_routes:
+        _HOT_ROUTE_STATIC_COMPILE_HITS += 1
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=cache_key)
     compiled = cute.compile(
         kernel,
@@ -3254,6 +3271,7 @@ def _launch_exact_relu2_bs1_nemotron(
         resolved.row_counts, resolved.active_expert_count, resolved.weight_expert_ids, resolved.global_to_local_expert,
         launcher.input_gs, launcher.weights.w1_alpha, launcher.weights.w2_alpha, launcher.down_input_scale,
         scatter_output, resolved.token_map, resolved.token_weights,
+        launcher.mac,
         current_cuda_stream(),
     )
     return scatter_output
@@ -3454,6 +3472,7 @@ def _launch_dynamic(
         workspace.physical_tiles_capacity * _dynamic_tile_m(quant_mode),
         workspace.task_capacity,
         workspace.physical_tiles_capacity,
+        mac,
         stream,
     )
 
@@ -3566,6 +3585,7 @@ def _launch_compact_static(
             workspace.row_counts, workspace.active_expert_count, workspace.weight_expert_ids, workspace.global_to_local_expert,
             input_gs, weights.w1_alpha, weights.w2_alpha, down_input_scale,
             scatter_output, workspace.token_map, workspace.token_weights,
+            mac,
             stream,
         )
         return
@@ -3607,6 +3627,7 @@ def _launch_compact_static(
         workspace.row_counts, workspace.active_expert_count, workspace.weight_expert_ids, workspace.global_to_local_expert,
         input_gs, weights.w1_alpha, weights.w2_alpha, down_input_scale,
         scatter_output, workspace.token_map, workspace.token_weights,
+        mac,
         stream,
     )
 

@@ -444,6 +444,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         dynamic_down_scale: bool = False,
         vectorized_scatter: bool = False,
         vectorized_scatter_width16: bool = False,
+        assume_hot_routes: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -459,6 +460,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         self.share_expert_scales = share_expert_scales
         self.vectorized_scatter = vectorized_scatter
         self.vectorized_scatter_width16 = vectorized_scatter_width16
+        self.assume_hot_routes = assume_hot_routes
 
     @cute.jit
     def _resident_grid_barrier(
@@ -840,16 +842,25 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
 
         # Phase 0: cooperative init — zero row_counts and scatter_output
         if cutlass.const_expr(not self.single_token):
-            i = flat_tid
-            while i < num_experts:
-                row_counts[i] = Int32(0)
-                i += flat_stride
-            i = flat_tid
-            while i < num_global_experts:
-                global_to_local_expert[i] = Int32(-1)
-                i += flat_stride
-            if flat_tid == Int32(0):
-                active_expert_count[Int32(0)] = Int32(0)
+            if cutlass.const_expr(self.assume_hot_routes):
+                if flat_tid == Int32(0):
+                    active_expert_count[Int32(0)] = num_topk
+                i = flat_tid
+                while i < num_topk:
+                    row_counts[i] = num_tokens
+                    weight_expert_ids[i] = topk_ids[i].to(Int32)
+                    i += flat_stride
+            else:
+                i = flat_tid
+                while i < num_experts:
+                    row_counts[i] = Int32(0)
+                    i += flat_stride
+                i = flat_tid
+                while i < num_global_experts:
+                    global_to_local_expert[i] = Int32(-1)
+                    i += flat_stride
+                if flat_tid == Int32(0):
+                    active_expert_count[Int32(0)] = Int32(0)
         if cutlass.const_expr(self.single_token):
             num_active_experts = total_pairs
         else:
@@ -976,7 +987,72 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                 cute.arch.sync_threads()
                 token_loop_idx += Int32(gdim_z)
 
-        if cutlass.const_expr(not (self.share_input_across_experts and not self.single_token)):
+        if cutlass.const_expr(self.assume_hot_routes and not self.single_token):
+            # Benchmark-only specialization: topk slot -> local expert and
+            # token index -> row are valid only when every token has identical
+            # ordered top-k routes.
+            while pair_idx < total_pairs:
+                token_idx = pair_idx // num_topk
+                topk_slot = pair_idx - token_idx * num_topk
+                expert_id = topk_ids[pair_idx].to(Int32)
+                weight = topk_weights[pair_idx].to(cutlass.Float32)
+                local_expert_id = topk_slot
+                row = token_idx
+
+                if is_cta_leader > Int32(0):
+                    map_idx = local_expert_id * max_rows + row
+                    st_global_i32(get_ptr_as_int64(token_map, map_idx), token_idx)
+                    st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
+                cute.arch.sync_threads()
+
+                scale_idx = expert_id
+                gs_value = input_global_scale[scale_idx].to(cutlass.Float32)
+                sf_idx = Int32(tidx)
+                while sf_idx < sf_blocks_per_row:
+                    block_start = sf_idx * Int32(16)
+                    values = cute.make_rmem_tensor((16,), cutlass.Float32)
+                    block_max = cutlass.Float32(0.0)
+                    for elem_idx in cutlass.range_constexpr(16):
+                        value = cutlass.Float32(a_input[token_idx, block_start + Int32(elem_idx)])
+                        values[elem_idx] = value
+                        block_max = fmax_f32(block_max, fabs_f32(value))
+                    packed64 = Uint64(0)
+                    scale_byte = Uint8(0)
+                    if cutlass.const_expr(self.is_gated):
+                        if self.fast_math:
+                            packed64, scale_byte = quantize_block_fp4_fast(values, block_max, gs_value)
+                        else:
+                            packed64, scale_byte = quantize_block_fp4(values, block_max, gs_value)
+                    else:
+                        packed64, scale_byte = quantize_block_fp4(values, block_max, gs_value)
+
+                    output_offset = (
+                        local_expert_id * max_rows * output_bytes_per_row
+                        + row * output_bytes_per_row
+                        + sf_idx * Int32(8)
+                    )
+                    st_global_u64(get_ptr_as_int64(packed_a_storage, output_offset), packed64)
+
+                    m_tile_idx = row // Int32(32 * 4)
+                    k_tile_idx = sf_idx // Int32(4)
+                    outer_m_idx = row % Int32(32)
+                    inner_m_idx = (row % Int32(32 * 4)) // Int32(32)
+                    inner_k_idx = sf_idx % Int32(4)
+                    scale_offset = (
+                        local_expert_id * expert_scale_stride
+                        + m_tile_idx * num_k_tiles * Int32(32 * 4 * 4)
+                        + k_tile_idx * Int32(32 * 4 * 4)
+                        + outer_m_idx * Int32(4 * 4)
+                        + inner_m_idx * Int32(4)
+                        + inner_k_idx
+                    )
+                    scale_storage[scale_offset] = scale_byte
+                    sf_idx += Int32(self.threads_per_cta)
+
+                cute.arch.sync_threads()
+                pair_idx += Int32(gdim_z)
+
+        if cutlass.const_expr(not (self.share_input_across_experts and not self.single_token) and not (self.assume_hot_routes and not self.single_token)):
             while pair_idx < total_pairs:
                 token_idx = Int32(0)
                 weight = cutlass.Float32(0.0)

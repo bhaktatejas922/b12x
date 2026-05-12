@@ -289,6 +289,7 @@ def make_launch(
     candidate_static_vector_scatter: bool,
     candidate_static_vector_scatter_width16: bool,
     candidate_dsv4_small_m_tile: bool,
+    candidate_dsv4_hot_token_reduce: bool,
 ) -> Callable[[], torch.Tensor]:
     workspace = allocate_tp_moe_workspace_pool()
     env_value = "0" if (direct and candidate_disable_dsv4_direct) else ("1" if direct else "0")
@@ -328,6 +329,8 @@ def make_launch(
                 stack.enter_context(_env("B12X_STATIC_VECTOR_SCATTER_WIDTH16", "1"))
             if direct and candidate_dsv4_small_m_tile:
                 stack.enter_context(_env("B12X_MOE_DSV4_SMALL_M_TILE", "1"))
+            if direct and candidate_dsv4_hot_token_reduce:
+                stack.enter_context(_env("B12X_DSV4_HOT_TOKEN_REDUCE", "1"))
             return b12x_moe_fp4(
                 case.x,
                 a1_gscale,
@@ -361,6 +364,7 @@ def candidate_changes_backend_plan(args: argparse.Namespace) -> bool:
         or args.candidate_static_vector_scatter
         or args.candidate_static_vector_scatter_width16
         or args.candidate_dsv4_small_m_tile
+        or args.candidate_dsv4_hot_token_reduce
         or args.candidate_quant_mode != "nvfp4"
     )
 
@@ -435,6 +439,7 @@ def benchmark_shape(
         candidate_static_vector_scatter=False,
         candidate_static_vector_scatter_width16=False,
         candidate_dsv4_small_m_tile=False,
+        candidate_dsv4_hot_token_reduce=False,
     )
     direct_launch = make_launch(
         case,
@@ -451,6 +456,7 @@ def benchmark_shape(
         candidate_static_vector_scatter=args.candidate_static_vector_scatter,
         candidate_static_vector_scatter_width16=args.candidate_static_vector_scatter_width16,
         candidate_dsv4_small_m_tile=args.candidate_dsv4_small_m_tile,
+        candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
     )
 
     generic_launch()
@@ -504,6 +510,7 @@ def benchmark_shape(
         or args.candidate_static_vector_scatter
         or args.candidate_static_vector_scatter_width16
         or args.candidate_dsv4_small_m_tile
+        or args.candidate_dsv4_hot_token_reduce
     )
     passed = correctness.passed and speedup >= args.min_speedup and candidate_dispatched
     return BenchmarkRow(
@@ -547,6 +554,7 @@ def profile_direct_eager_shape(
         candidate_static_vector_scatter=args.candidate_static_vector_scatter,
         candidate_static_vector_scatter_width16=args.candidate_static_vector_scatter_width16,
         candidate_dsv4_small_m_tile=args.candidate_dsv4_small_m_tile,
+        candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
     )
 
     for _ in range(args.warmup):
@@ -767,6 +775,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--candidate-dsv4-hot-token-reduce",
+        action="store_true",
+        help=(
+            "Set B12X_DSV4_HOT_TOKEN_REDUCE=1 only for the candidate leg. "
+            "This assumes --routing-pattern=hot and removes static route-map "
+            "atomics to measure the upper bound of a DSv4 hot-route specialization."
+        ),
+    )
+    parser.add_argument(
         "--candidate-quant-mode",
         choices=("nvfp4", "w4a16"),
         default="nvfp4",
@@ -808,6 +825,11 @@ def print_row(row: BenchmarkRow) -> None:
 
 def main() -> int:
     args = parse_args()
+    if args.candidate_dsv4_hot_token_reduce and args.routing_pattern != "hot":
+        raise ValueError(
+            "--candidate-dsv4-hot-token-reduce assumes --routing-pattern=hot; "
+            "use the normal static path for non-identical per-token top-k routes"
+        )
     device = require_sm120()
     torch.set_grad_enabled(False)
     l2_flush = make_l2_flush_fn(args.flush_l2, args.l2_flush_bytes)
