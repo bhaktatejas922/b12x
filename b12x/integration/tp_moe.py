@@ -2339,12 +2339,13 @@ def _get_static_kernel(
         "B12X_STATIC_VECTOR_SCATTER_WIDTH16",
         default=False,
     )
-    # Diagnostic only: this assumes every token uses the same ordered top-k
-    # experts. It is unsafe for normal router output and is not enabled by the
-    # serving launcher.
-    assume_hot_routes = quant_mode != "w4a16" and _env_flag(
-        "B12X_DSV4_HOT_TOKEN_REDUCE",
-        default=False,
+    # Benchmark diagnostic only: this assumes every token uses the same ordered
+    # top-k experts. Require a second bench-only guard so setting the old probe
+    # env in serving cannot silently change model math.
+    assume_hot_routes = (
+        quant_mode != "w4a16"
+        and _env_flag("B12X_DSV4_HOT_TOKEN_REDUCE", default=False)
+        and _env_flag("B12X_BENCHMARK_UNSAFE_HOT_ROUTES", default=False)
     )
     if quant_mode != "w4a16" and num_topk > 1:
         mma_tiler_mn = _select_micro_mma_tiler_mn(routed_rows, n, resident_clusters=mac)

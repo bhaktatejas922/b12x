@@ -331,6 +331,7 @@ def make_launch(
                 stack.enter_context(_env("B12X_MOE_DSV4_SMALL_M_TILE", "1"))
             if direct and candidate_dsv4_hot_token_reduce:
                 stack.enter_context(_env("B12X_DSV4_HOT_TOKEN_REDUCE", "1"))
+                stack.enter_context(_env("B12X_BENCHMARK_UNSAFE_HOT_ROUTES", "1"))
             return b12x_moe_fp4(
                 case.x,
                 a1_gscale,
