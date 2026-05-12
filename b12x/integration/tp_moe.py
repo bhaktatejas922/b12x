@@ -550,6 +550,10 @@ def _snapshot_topk_ids(
 ) -> None:
     if not _route_snapshot_enabled() or not topk_ids.is_cuda or topk_ids.ndim != 2:
         return
+    try:
+        capturing = bool(torch.cuda.is_current_stream_capturing())
+    except Exception:
+        capturing = False
     state = _get_route_snapshot_state(topk_ids.device)
     if state is None:
         return
@@ -566,6 +570,7 @@ def _snapshot_topk_ids(
             "impl": impl,
             "activation": activation,
             "quant_mode": quant_mode,
+            "capturing": capturing,
         }
     )
     state.buffer[slot, :m, :num_topk].copy_(topk_ids[:m, :num_topk])
