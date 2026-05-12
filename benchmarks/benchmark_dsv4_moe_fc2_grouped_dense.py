@@ -92,7 +92,10 @@ class Row:
     max_rows_per_expert: int
     full_moe: Timing
     grouped_fc2_scatter: Timing
+    grouped_fc2_only: Timing
+    routed_scatter_only: Timing
     phase2_vs_full_speedup: float
+    dense_plus_scatter_us: float
     scatter_correctness: Correctness
     promotion_candidate: bool
 
@@ -401,6 +404,30 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
             current_cuda_stream(),
         )
 
+    def fc2_only_launch():
+        dense_gemm(
+            (activated_fp4, activated_sf),
+            (w2_fp4, w2_sf),
+            out=down_out,
+            alpha=alpha,
+            ab_dtype="float4_e2m1fn",
+            sf_dtype="float8_e4m3fn",
+            c_dtype="bfloat16",
+            sf_vec_size=16,
+            mma_tiler_mn=tuple(args.fc2_tile_mn),
+        )
+
+    def scatter_only_launch():
+        scatter_out.zero_()
+        scatter_compiled(
+            _to_cute_tensor(down_out, cutlass.BFloat16),
+            _to_cute_tensor(row_counts, cutlass.Int32),
+            _to_cute_tensor(token_map, cutlass.Int32),
+            _to_cute_tensor(token_weights, cutlass.Float32),
+            _to_cute_tensor(scatter_out, cutlass.BFloat16),
+            current_cuda_stream(),
+        )
+
     # Warm compile/cache before measuring either graph.
     phase2_launch()
     torch.cuda.synchronize()
@@ -413,6 +440,13 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
         threshold=args.max_abs_threshold,
     )
     phase2 = _time_graph(phase2_launch, warmup=args.warmup, iters=args.iters, l2_flush=l2_flush)
+    fc2_only = _time_graph(fc2_only_launch, warmup=args.warmup, iters=args.iters, l2_flush=l2_flush)
+    scatter_only = _time_graph(
+        scatter_only_launch,
+        warmup=args.warmup,
+        iters=args.iters,
+        l2_flush=l2_flush,
+    )
     full_moe = _benchmark_full_moe(tokens, args=args, device=device, l2_flush=l2_flush)
     speedup = full_moe.median_us / phase2.median_us
     promotion_candidate = bool(
@@ -425,7 +459,10 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
         max_rows_per_expert=max_rows,
         full_moe=full_moe,
         grouped_fc2_scatter=phase2,
+        grouped_fc2_only=fc2_only,
+        routed_scatter_only=scatter_only,
         phase2_vs_full_speedup=speedup,
+        dense_plus_scatter_us=fc2_only.median_us + scatter_only.median_us,
         scatter_correctness=scatter_correctness,
         promotion_candidate=promotion_candidate,
     )
@@ -439,6 +476,9 @@ def write_tsv(path: pathlib.Path, rows: list[Row]) -> None:
         "max_rows_per_expert",
         "full_moe_median_us",
         "phase2_median_us",
+        "fc2_only_median_us",
+        "scatter_only_median_us",
+        "dense_plus_scatter_us",
         "phase2_vs_full_speedup",
         "max_abs",
         "rmse",
@@ -455,6 +495,9 @@ def write_tsv(path: pathlib.Path, rows: list[Row]) -> None:
                     str(row.max_rows_per_expert),
                     f"{row.full_moe.median_us:.3f}",
                     f"{row.grouped_fc2_scatter.median_us:.3f}",
+                    f"{row.grouped_fc2_only.median_us:.3f}",
+                    f"{row.routed_scatter_only.median_us:.3f}",
+                    f"{row.dense_plus_scatter_us:.3f}",
                     f"{row.phase2_vs_full_speedup:.6f}",
                     f"{row.scatter_correctness.max_abs:.8f}",
                     f"{row.scatter_correctness.rmse:.8f}",
@@ -505,6 +548,8 @@ def print_row(row: Row) -> None:
         f"M={row.tokens:>2} "
         f"full={row.full_moe.median_us:8.1f}us "
         f"phase2={row.grouped_fc2_scatter.median_us:8.1f}us "
+        f"fc2={row.grouped_fc2_only.median_us:8.1f}us "
+        f"scatter={row.routed_scatter_only.median_us:8.1f}us "
         f"speedup={row.phase2_vs_full_speedup:5.3f}x "
         f"maxR={row.max_rows_per_expert:>2} "
         f"max_abs={row.scatter_correctness.max_abs:.6f} "

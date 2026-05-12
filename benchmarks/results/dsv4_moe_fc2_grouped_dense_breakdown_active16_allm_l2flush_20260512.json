@@ -1,0 +1,298 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "active_experts": 16,
+    "alpha": 1.0,
+    "batch_sizes": [
+      20,
+      24,
+      28,
+      40,
+      48,
+      56,
+      64
+    ],
+    "block_scale": 0.25,
+    "direct_max_m": 8,
+    "experts": 256,
+    "fc2_tile_mn": [
+      64,
+      128
+    ],
+    "flush_l2": true,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 20,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 512.0,
+    "min_phase2_vs_full_speedup": 1.15,
+    "output": "benchmarks/results/dsv4_moe_fc2_grouped_dense_breakdown_active16_allm_l2flush_20260512.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "active_pool",
+    "routing_tile_tokens": 4,
+    "scatter_threads": 256,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_fc2_grouped_dense_breakdown_active16_allm_l2flush_20260512.tsv",
+    "warmup": 3,
+    "weight_scale": 0.25
+  },
+  "benchmark": "dsv4_moe_fc2_grouped_dense_phase2_gate",
+  "notes": "This measures grouped dense FP4 FC2 plus one routed scatter. It excludes FC1 activation materialization, so it must beat the full fused MoE incumbent by a large margin before any production split is justified.",
+  "rows": [
+    {
+      "active_experts": 16,
+      "dense_plus_scatter_us": 38.896000012755394,
+      "full_moe": {
+        "median_us": 90.08000046014786,
+        "min_us": 88.03199976682663,
+        "p90_us": 90.11200070381165
+      },
+      "grouped_fc2_only": {
+        "median_us": 26.639999821782112,
+        "min_us": 26.59199945628643,
+        "p90_us": 30.432000756263733
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 34.80000048875809,
+        "min_us": 34.78400036692619,
+        "p90_us": 36.83200106024742
+      },
+      "max_rows_per_expert": 8,
+      "phase2_vs_full_speedup": 2.588505723994102,
+      "promotion_candidate": true,
+      "routed_scatter_only": {
+        "median_us": 12.256000190973282,
+        "min_us": 10.239999741315842,
+        "p90_us": 12.256000190973282
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999923706054688,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.0033400587271898985,
+        "passed": true,
+        "rmse": 0.00617206608876586
+      },
+      "tokens": 20
+    },
+    {
+      "active_experts": 16,
+      "dense_plus_scatter_us": 40.92800011858344,
+      "full_moe": {
+        "median_us": 92.14400127530098,
+        "min_us": 90.08000046014786,
+        "p90_us": 94.2080020904541
+      },
+      "grouped_fc2_only": {
+        "median_us": 28.64000014960766,
+        "min_us": 26.59199945628643,
+        "p90_us": 30.688000842928886
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 36.83200106024742,
+        "min_us": 34.78400036692619,
+        "p90_us": 38.88000175356865
+      },
+      "max_rows_per_expert": 9,
+      "phase2_vs_full_speedup": 2.5017375820710295,
+      "promotion_candidate": true,
+      "routed_scatter_only": {
+        "median_us": 12.287999968975782,
+        "min_us": 12.256000190973282,
+        "p90_us": 14.303999952971935
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999921321868896,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.003716016188263893,
+        "passed": true,
+        "rmse": 0.006653670221567154
+      },
+      "tokens": 24
+    },
+    {
+      "active_experts": 16,
+      "dense_plus_scatter_us": 43.96799998357892,
+      "full_moe": {
+        "median_us": 94.2080020904541,
+        "min_us": 92.12800115346909,
+        "p90_us": 96.25600278377533
+      },
+      "grouped_fc2_only": {
+        "median_us": 28.64000014960766,
+        "min_us": 26.59199945628643,
+        "p90_us": 28.736000880599022
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 38.88000175356865,
+        "min_us": 36.83200106024742,
+        "p90_us": 40.92799872159958
+      },
+      "max_rows_per_expert": 11,
+      "phase2_vs_full_speedup": 2.42304521197217,
+      "promotion_candidate": true,
+      "routed_scatter_only": {
+        "median_us": 15.327999833971262,
+        "min_us": 14.303999952971935,
+        "p90_us": 16.35199971497059
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999926686286926,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.003411713521927595,
+        "passed": true,
+        "rmse": 0.006302819121629
+      },
+      "tokens": 28
+    },
+    {
+      "active_experts": 16,
+      "dense_plus_scatter_us": 47.10400104522705,
+      "full_moe": {
+        "median_us": 96.22400254011154,
+        "min_us": 94.17600184679031,
+        "p90_us": 98.01600128412247
+      },
+      "grouped_fc2_only": {
+        "median_us": 28.704000636935234,
+        "min_us": 28.64000014960766,
+        "p90_us": 30.719999223947525
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 42.97599941492081,
+        "min_us": 40.92799872159958,
+        "p90_us": 45.024000108242035
+      },
+      "max_rows_per_expert": 15,
+      "phase2_vs_full_speedup": 2.2390172154252124,
+      "promotion_candidate": true,
+      "routed_scatter_only": {
+        "median_us": 18.400000408291817,
+        "min_us": 18.400000408291817,
+        "p90_us": 20.447999238967896
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999921321868896,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.0037017189897596836,
+        "passed": true,
+        "rmse": 0.006640064064413309
+      },
+      "tokens": 40
+    },
+    {
+      "active_experts": 16,
+      "dense_plus_scatter_us": 51.16800032556057,
+      "full_moe": {
+        "median_us": 100.3359965980053,
+        "min_us": 98.27200323343277,
+        "p90_us": 100.35199671983719
+      },
+      "grouped_fc2_only": {
+        "median_us": 28.672000393271446,
+        "min_us": 26.623999699950218,
+        "p90_us": 30.81599995493889
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 45.024000108242035,
+        "min_us": 42.97599941492081,
+        "p90_us": 45.05600035190582
+      },
+      "max_rows_per_expert": 18,
+      "phase2_vs_full_speedup": 2.2285002744489137,
+      "promotion_candidate": true,
+      "routed_scatter_only": {
+        "median_us": 22.495999932289124,
+        "min_us": 20.447999238967896,
+        "p90_us": 22.495999932289124
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999923706054688,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.0036333638709038496,
+        "passed": true,
+        "rmse": 0.006521708332002163
+      },
+      "tokens": 48
+    },
+    {
+      "active_experts": 16,
+      "dense_plus_scatter_us": 53.2160010188818,
+      "full_moe": {
+        "median_us": 102.39999741315842,
+        "min_us": 100.35199671983719,
+        "p90_us": 103.13600301742554
+      },
+      "grouped_fc2_only": {
+        "median_us": 28.672000393271446,
+        "min_us": 26.59199945628643,
+        "p90_us": 29.440000653266907
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 45.024000108242035,
+        "min_us": 45.024000108242035,
+        "p90_us": 47.07200080156326
+      },
+      "max_rows_per_expert": 21,
+      "phase2_vs_full_speedup": 2.274342509927571,
+      "promotion_candidate": true,
+      "routed_scatter_only": {
+        "median_us": 24.54400062561035,
+        "min_us": 22.495999932289124,
+        "p90_us": 24.54400062561035
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999924898147583,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.0035793883726000786,
+        "passed": true,
+        "rmse": 0.006402269937098026
+      },
+      "tokens": 56
+    },
+    {
+      "active_experts": 16,
+      "dense_plus_scatter_us": 55.74400071054697,
+      "full_moe": {
+        "median_us": 102.39999741315842,
+        "min_us": 100.3199964761734,
+        "p90_us": 104.44799810647964
+      },
+      "grouped_fc2_only": {
+        "median_us": 28.672000393271446,
+        "min_us": 26.623999699950218,
+        "p90_us": 31.5839983522892
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 48.608001321554184,
+        "min_us": 45.024000108242035,
+        "p90_us": 49.18399825692177
+      },
+      "max_rows_per_expert": 24,
+      "phase2_vs_full_speedup": 2.1066490007634053,
+      "promotion_candidate": true,
+      "routed_scatter_only": {
+        "median_us": 27.072000317275524,
+        "min_us": 26.59199945628643,
+        "p90_us": 28.64000014960766
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999924898147583,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.0036001072730869055,
+        "passed": true,
+        "rmse": 0.006507366430014372
+      },
+      "tokens": 64
+    }
+  ]
+}
