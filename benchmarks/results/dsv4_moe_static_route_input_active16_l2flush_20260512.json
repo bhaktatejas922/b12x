@@ -1,0 +1,146 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      40,
+      48,
+      56,
+      64
+    ],
+    "block_scale": 0.25,
+    "candidate_static_exact_mma_m_tiles": false,
+    "candidate_static_mma_regs": null,
+    "candidate_static_share_gated_smem": false,
+    "candidate_tile_mn": null,
+    "direct_max_m": 8,
+    "experts": 256,
+    "flush_l2": true,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 20,
+    "l2_flush_bytes": 0,
+    "output": "benchmarks/results/dsv4_moe_static_route_input_active16_l2flush_20260512.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "active_pool",
+    "routing_tile_tokens": 4,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_static_route_input_active16_l2flush_20260512.tsv",
+    "warmup": 3
+  },
+  "benchmark": "dsv4_moe_static_activation_only_skip_fc2",
+  "notes": "Activation-only uses B12X_STATIC_SKIP_FC2=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC2=1. Output is intentionally invalid; fc1_only additionally uses B12X_STATIC_SKIP_ACTIVATION_QUANT=1 with B12X_BENCHMARK_UNSAFE_SKIP_ACTIVATION_QUANT=1. route_input_only also uses B12X_STATIC_SKIP_FC1=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC1=1. This is a phase-budget diagnostic only.",
+  "rows": [
+    {
+      "activation_only": {
+        "median_us": 71.68000191450119,
+        "min_us": 69.60000097751617,
+        "p90_us": 73.72800260782242
+      },
+      "activation_quant_median_us": 4.080001264810562,
+      "active_experts": 16,
+      "fc1_compute_median_us": 51.21600069105625,
+      "fc1_only": {
+        "median_us": 67.60000064969063,
+        "min_us": 67.55200028419495,
+        "p90_us": 69.60000097751617
+      },
+      "full_moe": {
+        "median_us": 96.25600278377533,
+        "min_us": 94.17600184679031,
+        "p90_us": 96.28800302743912
+      },
+      "full_vs_activation_speedup": 1.3428571458269214,
+      "route_input_only": {
+        "median_us": 16.383999958634377,
+        "min_us": 14.303999952971935,
+        "p90_us": 16.383999958634377
+      },
+      "tokens": 40
+    },
+    {
+      "activation_only": {
+        "median_us": 73.72800260782242,
+        "min_us": 71.6480016708374,
+        "p90_us": 75.77600330114365
+      },
+      "activation_quant_median_us": 4.128001630306244,
+      "active_experts": 16,
+      "fc1_compute_median_us": 54.22400077804923,
+      "fc1_only": {
+        "median_us": 69.60000097751617,
+        "min_us": 67.55200028419495,
+        "p90_us": 69.60000097751617
+      },
+      "full_moe": {
+        "median_us": 100.3199964761734,
+        "min_us": 98.27200323343277,
+        "p90_us": 101.08800232410431
+      },
+      "full_vs_activation_speedup": 1.3606769874100675,
+      "route_input_only": {
+        "median_us": 15.376000199466944,
+        "min_us": 14.303999952971935,
+        "p90_us": 16.383999958634377
+      },
+      "tokens": 48
+    },
+    {
+      "activation_only": {
+        "median_us": 75.77600330114365,
+        "min_us": 73.72800260782242,
+        "p90_us": 75.77600330114365
+      },
+      "activation_quant_median_us": 6.176002323627472,
+      "active_experts": 16,
+      "fc1_compute_median_us": 53.2160010188818,
+      "fc1_only": {
+        "median_us": 69.60000097751617,
+        "min_us": 67.55200028419495,
+        "p90_us": 69.66400146484375
+      },
+      "full_moe": {
+        "median_us": 100.35199671983719,
+        "min_us": 100.35199671983719,
+        "p90_us": 102.4319976568222
+      },
+      "full_vs_activation_speedup": 1.3243242233431785,
+      "route_input_only": {
+        "median_us": 16.383999958634377,
+        "min_us": 14.303999952971935,
+        "p90_us": 16.416000202298164
+      },
+      "tokens": 56
+    },
+    {
+      "activation_only": {
+        "median_us": 75.77600330114365,
+        "min_us": 73.69600236415863,
+        "p90_us": 76.51200145483017
+      },
+      "activation_quant_median_us": 6.176002323627472,
+      "active_experts": 16,
+      "fc1_compute_median_us": 51.16800032556057,
+      "fc1_only": {
+        "median_us": 69.60000097751617,
+        "min_us": 67.55200028419495,
+        "p90_us": 71.68000191450119
+      },
+      "full_moe": {
+        "median_us": 102.39999741315842,
+        "min_us": 100.3199964761734,
+        "p90_us": 104.16000336408615
+      },
+      "full_vs_activation_speedup": 1.3513512583424012,
+      "route_input_only": {
+        "median_us": 18.432000651955605,
+        "min_us": 16.35199971497059,
+        "p90_us": 20.479999482631683
+      },
+      "tokens": 64
+    }
+  ]
+}

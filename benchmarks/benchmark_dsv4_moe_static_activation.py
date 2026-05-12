@@ -4,9 +4,9 @@
 This is a benchmark-only diagnostic for the grouped-FC2 split plan. It times
 the real compact-static route setup, input quantization, FC1 gate/up, SiLU, and
 activation quantization while skipping FC2 and output scatter. It also reports
-a second benchmark-only FC1-only lane that skips activation quantization. The
-output is intentionally invalid for both skip lanes; use this only to budget
-candidate splits before writing production dispatch.
+benchmark-only FC1-only and route/input-only lanes. The output is intentionally
+invalid for all skip lanes; use this only to budget candidate splits before
+writing production dispatch.
 """
 
 from __future__ import annotations
@@ -62,8 +62,10 @@ class Row:
     full_moe: Timing
     activation_only: Timing
     fc1_only: Timing
+    route_input_only: Timing
     full_vs_activation_speedup: float
     activation_quant_median_us: float
+    fc1_compute_median_us: float
 
 
 def _summarize(values: list[float]) -> Timing:
@@ -89,6 +91,7 @@ def _make_launch(
     device: torch.device,
     skip_fc2: bool,
     skip_activation_quant: bool = False,
+    skip_fc1: bool = False,
 ):
     shape = DSv4MoEShape(
         tokens=tokens,
@@ -121,6 +124,9 @@ def _make_launch(
             if skip_activation_quant:
                 stack.enter_context(_env("B12X_STATIC_SKIP_ACTIVATION_QUANT", "1"))
                 stack.enter_context(_env("B12X_BENCHMARK_UNSAFE_SKIP_ACTIVATION_QUANT", "1"))
+            if skip_fc1:
+                stack.enter_context(_env("B12X_STATIC_SKIP_FC1", "1"))
+                stack.enter_context(_env("B12X_BENCHMARK_UNSAFE_SKIP_FC1", "1"))
             return b12x_moe_fp4(
                 *case.args(),
                 workspace=workspace,
@@ -173,14 +179,34 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
         iters=args.iters,
         l2_flush=l2_flush,
     )
+
+    clear_tp_moe_caches()
+    route_input_launch = _make_launch(
+        tokens=tokens,
+        args=args,
+        device=device,
+        skip_fc2=True,
+        skip_activation_quant=True,
+        skip_fc1=True,
+    )
+    route_input_launch()
+    torch.cuda.synchronize()
+    route_input = _time_graph(
+        route_input_launch,
+        warmup=args.warmup,
+        iters=args.iters,
+        l2_flush=l2_flush,
+    )
     return Row(
         tokens=tokens,
         active_experts=args.routing_active_experts,
         full_moe=full,
         activation_only=activation,
         fc1_only=fc1,
+        route_input_only=route_input,
         full_vs_activation_speedup=full.median_us / activation.median_us,
         activation_quant_median_us=max(0.0, activation.median_us - fc1.median_us),
+        fc1_compute_median_us=max(0.0, fc1.median_us - route_input.median_us),
     )
 
 
@@ -192,7 +218,9 @@ def write_tsv(path: pathlib.Path, rows: list[Row]) -> None:
         "full_moe_median_us",
         "activation_only_median_us",
         "fc1_only_median_us",
+        "route_input_only_median_us",
         "activation_quant_median_us",
+        "fc1_compute_median_us",
         "full_vs_activation_speedup",
     )
     lines = ["\t".join(headers)]
@@ -205,7 +233,9 @@ def write_tsv(path: pathlib.Path, rows: list[Row]) -> None:
                     f"{row.full_moe.median_us:.3f}",
                     f"{row.activation_only.median_us:.3f}",
                     f"{row.fc1_only.median_us:.3f}",
+                    f"{row.route_input_only.median_us:.3f}",
                     f"{row.activation_quant_median_us:.3f}",
+                    f"{row.fc1_compute_median_us:.3f}",
                     f"{row.full_vs_activation_speedup:.6f}",
                 )
             )
@@ -250,7 +280,9 @@ def print_row(row: Row) -> None:
         f"full={row.full_moe.median_us:8.1f}us "
         f"activation={row.activation_only.median_us:8.1f}us "
         f"fc1={row.fc1_only.median_us:8.1f}us "
+        f"route_input={row.route_input_only.median_us:8.1f}us "
         f"act_quant={row.activation_quant_median_us:6.1f}us "
+        f"fc1_compute={row.fc1_compute_median_us:6.1f}us "
         f"speedup={row.full_vs_activation_speedup:5.3f}x"
     )
 
@@ -273,8 +305,10 @@ def main() -> int:
             "Activation-only uses B12X_STATIC_SKIP_FC2=1 with "
             "B12X_BENCHMARK_UNSAFE_SKIP_FC2=1. Output is intentionally invalid; "
             "fc1_only additionally uses B12X_STATIC_SKIP_ACTIVATION_QUANT=1 with "
-            "B12X_BENCHMARK_UNSAFE_SKIP_ACTIVATION_QUANT=1. This is a "
-            "phase-budget diagnostic only."
+            "B12X_BENCHMARK_UNSAFE_SKIP_ACTIVATION_QUANT=1. route_input_only "
+            "also uses B12X_STATIC_SKIP_FC1=1 with "
+            "B12X_BENCHMARK_UNSAFE_SKIP_FC1=1. This is a phase-budget "
+            "diagnostic only."
         ),
         "rows": [asdict(row) for row in rows],
     }

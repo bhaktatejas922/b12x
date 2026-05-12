@@ -457,6 +457,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         assume_hot_routes: bool = False,
         skip_fc2: bool = False,
         skip_activation_quant: bool = False,
+        skip_fc1: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -477,6 +478,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         self.assume_hot_routes = assume_hot_routes
         self.skip_fc2 = skip_fc2
         self.skip_activation_quant = skip_activation_quant
+        self.skip_fc1 = skip_fc1
 
     @cute.jit
     def _resident_grid_barrier(
@@ -1347,6 +1349,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                     accum_tile_m=accum_tile_m,
                     cta_id_in_cluster=cta_id_in_cluster,
                 )
+            if cutlass.const_expr(self.skip_fc1):
+                is_valid_tile = Int32(0) < Int32(0)
 
             while is_valid_tile:
                 # tile_coord = (m_tile, intermediate_slice, local_expert_idx)
@@ -2149,6 +2153,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                     accum_tile_m=accum_tile_m,
                     cta_id_in_cluster=cta_id_in_cluster,
                 )
+            if cutlass.const_expr(self.skip_fc1):
+                is_valid_tile = Int32(0) < Int32(0)
 
             while is_valid_tile:
                 tc = tile_coord

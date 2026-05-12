@@ -1,0 +1,62 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      40
+    ],
+    "block_scale": 0.25,
+    "candidate_static_exact_mma_m_tiles": false,
+    "candidate_static_mma_regs": null,
+    "candidate_static_share_gated_smem": false,
+    "candidate_tile_mn": null,
+    "direct_max_m": 8,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 5,
+    "l2_flush_bytes": 0,
+    "output": "benchmarks/results/dsv4_moe_static_route_input_smoke_m40_20260512.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "active_pool",
+    "routing_tile_tokens": 4,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_static_route_input_smoke_m40_20260512.tsv",
+    "warmup": 2
+  },
+  "benchmark": "dsv4_moe_static_activation_only_skip_fc2",
+  "notes": "Activation-only uses B12X_STATIC_SKIP_FC2=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC2=1. Output is intentionally invalid; fc1_only additionally uses B12X_STATIC_SKIP_ACTIVATION_QUANT=1 with B12X_BENCHMARK_UNSAFE_SKIP_ACTIVATION_QUANT=1. route_input_only also uses B12X_STATIC_SKIP_FC1=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC1=1. This is a phase-budget diagnostic only.",
+  "rows": [
+    {
+      "activation_only": {
+        "median_us": 37.248000502586365,
+        "min_us": 36.41600161790848,
+        "p90_us": 42.11200028657913
+      },
+      "activation_quant_median_us": 2.560000866651535,
+      "active_experts": 16,
+      "fc1_compute_median_us": 21.95199951529503,
+      "fc1_only": {
+        "median_us": 34.68799963593483,
+        "min_us": 32.32000023126602,
+        "p90_us": 35.93600168824196
+      },
+      "full_moe": {
+        "median_us": 61.02399900555611,
+        "min_us": 60.99199876189232,
+        "p90_us": 65.60000032186508
+      },
+      "full_vs_activation_speedup": 1.6383161023990758,
+      "route_input_only": {
+        "median_us": 12.736000120639801,
+        "min_us": 11.168000288307667,
+        "p90_us": 15.904000028967857
+      },
+      "tokens": 40
+    }
+  ]
+}
