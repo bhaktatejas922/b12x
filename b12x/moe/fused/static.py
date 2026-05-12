@@ -455,6 +455,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         vectorized_scatter: bool = False,
         vectorized_scatter_width16: bool = False,
         assume_hot_routes: bool = False,
+        skip_fc2: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -473,6 +474,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         self.vectorized_scatter = vectorized_scatter
         self.vectorized_scatter_width16 = vectorized_scatter_width16
         self.assume_hot_routes = assume_hot_routes
+        self.skip_fc2 = skip_fc2
 
     @cute.jit
     def _resident_grid_barrier(
@@ -877,11 +879,12 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             num_active_experts = total_pairs
         else:
             num_active_experts = active_expert_count[Int32(0)]
-        scatter_total = num_tokens * cols
-        j = flat_tid
-        while j < scatter_total:
-            scatter_output[j // cols, j % cols] = cutlass.BFloat16(0.0)
-            j += flat_stride
+        if cutlass.const_expr(not self.skip_fc2):
+            scatter_total = num_tokens * cols
+            j = flat_tid
+            while j < scatter_total:
+                scatter_output[j // cols, j % cols] = cutlass.BFloat16(0.0)
+                j += flat_stride
         cute.arch.sync_threads()
         if cutlass.const_expr((not self.share_input_across_experts) or (not self.single_token)):
             self._resident_grid_barrier(
@@ -1253,6 +1256,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         intermediate_tile_cnt = cute.size(gB_w13_tiled, mode=[2])
         gate_tile_cnt = intermediate_tile_cnt // Int32(2) if self.is_gated else intermediate_tile_cnt
         output_tile_cnt = cute.size(gB_down, mode=[2])
+        if cutlass.const_expr(self.skip_fc2):
+            output_tile_cnt = 0
 
         prod_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.ab_stage)
         cons_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.ab_stage)
@@ -2262,7 +2267,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             ml_pipeline.producer_tail(prod_state)
             if cutlass.const_expr(self.is_gated):
                 up_pipeline.producer_tail(up_prod_state)
-            phase2_pipeline.producer_tail(phase2_prod_state)
+            if cutlass.const_expr(not self.skip_fc2):
+                phase2_pipeline.producer_tail(phase2_prod_state)
         return
 
 

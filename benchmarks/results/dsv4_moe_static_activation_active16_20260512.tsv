@@ -1,0 +1,5 @@
+tokens	active_experts	full_moe_median_us	activation_only_median_us	full_vs_activation_speedup
+40	16	60.992	36.448	1.673398
+48	16	63.424	38.480	1.648233
+56	16	65.088	38.496	1.690773
+64	16	67.136	39.568	1.696725

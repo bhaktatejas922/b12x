@@ -2348,6 +2348,11 @@ def _get_static_kernel(
         and _env_flag("B12X_DSV4_HOT_TOKEN_REDUCE", default=False)
         and _env_flag("B12X_BENCHMARK_UNSAFE_HOT_ROUTES", default=False)
     )
+    skip_fc2 = (
+        quant_mode != "w4a16"
+        and _env_flag("B12X_STATIC_SKIP_FC2", default=False)
+        and _env_flag("B12X_BENCHMARK_UNSAFE_SKIP_FC2", default=False)
+    )
     force_share_gated_smem = quant_mode != "w4a16" and _env_flag(
         "B12X_STATIC_SHARE_GATED_SMEM",
         default=False,
@@ -2372,7 +2377,7 @@ def _get_static_kernel(
         single_token, share_input_across_experts, share_expert_scales,
         dynamic_down_scale, vectorized_scatter, vectorized_scatter_width16,
         assume_hot_routes, force_share_gated_smem, mma_register_requirement,
-        exact_mma_m_tiles,
+        exact_mma_m_tiles, skip_fc2,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -2406,6 +2411,7 @@ def _get_static_kernel(
         vectorized_scatter=vectorized_scatter,
         vectorized_scatter_width16=vectorized_scatter_width16,
         assume_hot_routes=assume_hot_routes,
+        skip_fc2=skip_fc2,
     )
     kernel = activation_spec.make_static_kernel(
         **kernel_kwargs,

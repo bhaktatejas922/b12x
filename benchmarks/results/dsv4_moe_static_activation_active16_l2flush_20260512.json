@@ -1,0 +1,94 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      40,
+      48,
+      56,
+      64
+    ],
+    "block_scale": 0.25,
+    "direct_max_m": 8,
+    "experts": 256,
+    "flush_l2": true,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 10,
+    "l2_flush_bytes": 0,
+    "output": "benchmarks/results/dsv4_moe_static_activation_active16_l2flush_20260512.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "active_pool",
+    "routing_tile_tokens": 4,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_static_activation_active16_l2flush_20260512.tsv",
+    "warmup": 2
+  },
+  "benchmark": "dsv4_moe_static_activation_only_skip_fc2",
+  "notes": "Activation-only uses B12X_STATIC_SKIP_FC2=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC2=1. Output is intentionally invalid; this is a phase-budget diagnostic only.",
+  "rows": [
+    {
+      "activation_only": {
+        "median_us": 71.68000191450119,
+        "min_us": 69.63200122117996,
+        "p90_us": 71.68000191450119
+      },
+      "active_experts": 16,
+      "full_moe": {
+        "median_us": 95.71200236678123,
+        "min_us": 94.17600184679031,
+        "p90_us": 96.25600278377533
+      },
+      "full_vs_activation_speedup": 1.3352678544978982,
+      "tokens": 40
+    },
+    {
+      "activation_only": {
+        "median_us": 73.71200248599052,
+        "min_us": 73.69600236415863,
+        "p90_us": 75.77600330114365
+      },
+      "active_experts": 16,
+      "full_moe": {
+        "median_us": 100.3199964761734,
+        "min_us": 98.27200323343277,
+        "p90_us": 100.35199671983719
+      },
+      "full_vs_activation_speedup": 1.360972339548636,
+      "tokens": 48
+    },
+    {
+      "activation_only": {
+        "median_us": 74.75200295448303,
+        "min_us": 73.72800260782242,
+        "p90_us": 75.77600330114365
+      },
+      "active_experts": 16,
+      "full_moe": {
+        "median_us": 100.8479967713356,
+        "min_us": 100.3199964761734,
+        "p90_us": 102.39999741315842
+      },
+      "full_vs_activation_speedup": 1.349100930883987,
+      "tokens": 56
+    },
+    {
+      "activation_only": {
+        "median_us": 75.77600330114365,
+        "min_us": 73.69600236415863,
+        "p90_us": 75.77600330114365
+      },
+      "active_experts": 16,
+      "full_moe": {
+        "median_us": 102.38399729132652,
+        "min_us": 102.36799716949463,
+        "p90_us": 104.44799810647964
+      },
+      "full_vs_activation_speedup": 1.3511401080951613,
+      "tokens": 64
+    }
+  ]
+}
