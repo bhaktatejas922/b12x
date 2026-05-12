@@ -458,6 +458,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         skip_fc2: bool = False,
         skip_activation_quant: bool = False,
         skip_fc1: bool = False,
+        skip_up_fc1: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -479,6 +480,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         self.skip_fc2 = skip_fc2
         self.skip_activation_quant = skip_activation_quant
         self.skip_fc1 = skip_fc1
+        self.skip_up_fc1 = skip_up_fc1
 
     @cute.jit
     def _resident_grid_barrier(
@@ -1611,7 +1613,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                 # gate staging buffers, either for the up pass or FC2 prefetch.
                 self.pass_sync_barrier.arrive_and_wait()
 
-                if cutlass.const_expr(self.is_gated):
+                if cutlass.const_expr(self.is_gated and not self.skip_up_fc1):
                     up_acc.fill(0.0)
                     up_cons_state.reset_count()
                     peek = up_pipeline.consumer_try_wait(up_cons_state)
@@ -2212,7 +2214,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                 # before reusing the gate staging buffers.
                 self.pass_sync_barrier.arrive_and_wait()
 
-                if cutlass.const_expr(self.is_gated):
+                if cutlass.const_expr(self.is_gated and not self.skip_up_fc1):
                     # ---- FC1 up pass ----
                     up_prod_state.reset_count()
                     for k_tile in range(0, fc1_k_tile_cnt, 1, unroll=4):
@@ -2276,7 +2278,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                     )
 
             ml_pipeline.producer_tail(prod_state)
-            if cutlass.const_expr(self.is_gated):
+            if cutlass.const_expr(self.is_gated and not self.skip_up_fc1):
                 up_pipeline.producer_tail(up_prod_state)
             if cutlass.const_expr(not self.skip_fc2):
                 phase2_pipeline.producer_tail(phase2_prod_state)

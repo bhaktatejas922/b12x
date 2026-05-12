@@ -62,9 +62,11 @@ class Row:
     full_moe: Timing
     activation_only: Timing
     fc1_only: Timing
+    gate_fc1_only: Timing
     route_input_only: Timing
     full_vs_activation_speedup: float
     activation_quant_median_us: float
+    up_fc1_median_us: float
     fc1_compute_median_us: float
 
 
@@ -92,6 +94,7 @@ def _make_launch(
     skip_fc2: bool,
     skip_activation_quant: bool = False,
     skip_fc1: bool = False,
+    skip_up_fc1: bool = False,
 ):
     shape = DSv4MoEShape(
         tokens=tokens,
@@ -127,6 +130,9 @@ def _make_launch(
             if skip_fc1:
                 stack.enter_context(_env("B12X_STATIC_SKIP_FC1", "1"))
                 stack.enter_context(_env("B12X_BENCHMARK_UNSAFE_SKIP_FC1", "1"))
+            if skip_up_fc1:
+                stack.enter_context(_env("B12X_STATIC_SKIP_UP_FC1", "1"))
+                stack.enter_context(_env("B12X_BENCHMARK_UNSAFE_SKIP_UP_FC1", "1"))
             return b12x_moe_fp4(
                 *case.args(),
                 workspace=workspace,
@@ -181,6 +187,24 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
     )
 
     clear_tp_moe_caches()
+    gate_fc1_launch = _make_launch(
+        tokens=tokens,
+        args=args,
+        device=device,
+        skip_fc2=True,
+        skip_activation_quant=True,
+        skip_up_fc1=True,
+    )
+    gate_fc1_launch()
+    torch.cuda.synchronize()
+    gate_fc1 = _time_graph(
+        gate_fc1_launch,
+        warmup=args.warmup,
+        iters=args.iters,
+        l2_flush=l2_flush,
+    )
+
+    clear_tp_moe_caches()
     route_input_launch = _make_launch(
         tokens=tokens,
         args=args,
@@ -203,9 +227,11 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
         full_moe=full,
         activation_only=activation,
         fc1_only=fc1,
+        gate_fc1_only=gate_fc1,
         route_input_only=route_input,
         full_vs_activation_speedup=full.median_us / activation.median_us,
         activation_quant_median_us=max(0.0, activation.median_us - fc1.median_us),
+        up_fc1_median_us=max(0.0, fc1.median_us - gate_fc1.median_us),
         fc1_compute_median_us=max(0.0, fc1.median_us - route_input.median_us),
     )
 
@@ -218,8 +244,10 @@ def write_tsv(path: pathlib.Path, rows: list[Row]) -> None:
         "full_moe_median_us",
         "activation_only_median_us",
         "fc1_only_median_us",
+        "gate_fc1_only_median_us",
         "route_input_only_median_us",
         "activation_quant_median_us",
+        "up_fc1_median_us",
         "fc1_compute_median_us",
         "full_vs_activation_speedup",
     )
@@ -233,8 +261,10 @@ def write_tsv(path: pathlib.Path, rows: list[Row]) -> None:
                     f"{row.full_moe.median_us:.3f}",
                     f"{row.activation_only.median_us:.3f}",
                     f"{row.fc1_only.median_us:.3f}",
+                    f"{row.gate_fc1_only.median_us:.3f}",
                     f"{row.route_input_only.median_us:.3f}",
                     f"{row.activation_quant_median_us:.3f}",
+                    f"{row.up_fc1_median_us:.3f}",
                     f"{row.fc1_compute_median_us:.3f}",
                     f"{row.full_vs_activation_speedup:.6f}",
                 )
@@ -280,8 +310,10 @@ def print_row(row: Row) -> None:
         f"full={row.full_moe.median_us:8.1f}us "
         f"activation={row.activation_only.median_us:8.1f}us "
         f"fc1={row.fc1_only.median_us:8.1f}us "
+        f"gate_fc1={row.gate_fc1_only.median_us:8.1f}us "
         f"route_input={row.route_input_only.median_us:8.1f}us "
         f"act_quant={row.activation_quant_median_us:6.1f}us "
+        f"up_fc1={row.up_fc1_median_us:6.1f}us "
         f"fc1_compute={row.fc1_compute_median_us:6.1f}us "
         f"speedup={row.full_vs_activation_speedup:5.3f}x"
     )
@@ -307,8 +339,10 @@ def main() -> int:
             "fc1_only additionally uses B12X_STATIC_SKIP_ACTIVATION_QUANT=1 with "
             "B12X_BENCHMARK_UNSAFE_SKIP_ACTIVATION_QUANT=1. route_input_only "
             "also uses B12X_STATIC_SKIP_FC1=1 with "
-            "B12X_BENCHMARK_UNSAFE_SKIP_FC1=1. This is a phase-budget "
-            "diagnostic only."
+            "B12X_BENCHMARK_UNSAFE_SKIP_FC1=1. gate_fc1_only uses "
+            "B12X_STATIC_SKIP_UP_FC1=1 with "
+            "B12X_BENCHMARK_UNSAFE_SKIP_UP_FC1=1 to estimate the up-FC1 "
+            "budget. This is a phase-budget diagnostic only."
         ),
         "rows": [asdict(row) for row in rows],
     }

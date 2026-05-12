@@ -67,6 +67,7 @@ class MoEStaticKernelRelu2(MoEStaticKernelBackend):
         skip_fc2: bool = False,
         skip_activation_quant: bool = False,
         skip_fc1: bool = False,
+        skip_up_fc1: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -87,6 +88,7 @@ class MoEStaticKernelRelu2(MoEStaticKernelBackend):
             skip_fc2=skip_fc2,
             skip_activation_quant=skip_activation_quant,
             skip_fc1=skip_fc1,
+            skip_up_fc1=skip_up_fc1,
         )
 
 

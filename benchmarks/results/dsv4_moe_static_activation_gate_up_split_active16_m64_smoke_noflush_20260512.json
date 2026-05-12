@@ -1,0 +1,68 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      64
+    ],
+    "block_scale": 0.25,
+    "candidate_static_exact_mma_m_tiles": false,
+    "candidate_static_mma_regs": null,
+    "candidate_static_share_gated_smem": false,
+    "candidate_tile_mn": null,
+    "direct_max_m": 8,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 3,
+    "l2_flush_bytes": 0,
+    "output": "benchmarks/results/dsv4_moe_static_activation_gate_up_split_active16_m64_smoke_noflush_20260512.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "active_pool",
+    "routing_tile_tokens": 4,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_static_activation_gate_up_split_active16_m64_smoke_noflush_20260512.tsv",
+    "warmup": 1
+  },
+  "benchmark": "dsv4_moe_static_activation_only_skip_fc2",
+  "notes": "Activation-only uses B12X_STATIC_SKIP_FC2=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC2=1. Output is intentionally invalid; fc1_only additionally uses B12X_STATIC_SKIP_ACTIVATION_QUANT=1 with B12X_BENCHMARK_UNSAFE_SKIP_ACTIVATION_QUANT=1. route_input_only also uses B12X_STATIC_SKIP_FC1=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC1=1. gate_fc1_only uses B12X_STATIC_SKIP_UP_FC1=1 with B12X_BENCHMARK_UNSAFE_SKIP_UP_FC1=1 to estimate the up-FC1 budget. This is a phase-budget diagnostic only.",
+  "rows": [
+    {
+      "activation_only": {
+        "median_us": 39.64800015091896,
+        "min_us": 38.46399858593941,
+        "p90_us": 42.49599948525429
+      },
+      "activation_quant_median_us": 3.199998289346695,
+      "active_experts": 16,
+      "fc1_compute_median_us": 23.45600165426731,
+      "fc1_only": {
+        "median_us": 36.448001861572266,
+        "min_us": 35.232000052928925,
+        "p90_us": 38.07999938726425
+      },
+      "full_moe": {
+        "median_us": 67.1359971165657,
+        "min_us": 66.20799750089645,
+        "p90_us": 72.15999811887741
+      },
+      "full_vs_activation_speedup": 1.6933009700619068,
+      "gate_fc1_only": {
+        "median_us": 25.280000641942024,
+        "min_us": 25.280000641942024,
+        "p90_us": 27.615999802947044
+      },
+      "route_input_only": {
+        "median_us": 12.992000207304955,
+        "min_us": 12.959999963641167,
+        "p90_us": 18.912000581622124
+      },
+      "tokens": 64,
+      "up_fc1_median_us": 11.168001219630241
+    }
+  ]
+}
