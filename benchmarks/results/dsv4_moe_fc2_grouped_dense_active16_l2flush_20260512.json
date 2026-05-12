@@ -1,0 +1,143 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "active_experts": 16,
+    "alpha": 1.0,
+    "batch_sizes": [
+      40,
+      48,
+      56,
+      64
+    ],
+    "block_scale": 0.25,
+    "direct_max_m": 8,
+    "experts": 256,
+    "fc2_tile_mn": [
+      64,
+      128
+    ],
+    "flush_l2": true,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 10,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 512.0,
+    "min_phase2_vs_full_speedup": 1.15,
+    "output": "benchmarks/results/dsv4_moe_fc2_grouped_dense_active16_l2flush_20260512.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "active_pool",
+    "routing_tile_tokens": 4,
+    "scatter_threads": 256,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_fc2_grouped_dense_active16_l2flush_20260512.tsv",
+    "warmup": 2,
+    "weight_scale": 0.25
+  },
+  "benchmark": "dsv4_moe_fc2_grouped_dense_phase2_gate",
+  "notes": "This measures grouped dense FP4 FC2 plus one routed scatter. It excludes FC1 activation materialization, so it must beat the full fused MoE incumbent by a large margin before any production split is justified.",
+  "rows": [
+    {
+      "active_experts": 16,
+      "full_moe": {
+        "median_us": 96.24000266194344,
+        "min_us": 94.17600184679031,
+        "p90_us": 97.28000313043594
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 40.92799872159958,
+        "min_us": 38.91199827194214,
+        "p90_us": 42.97599941492081
+      },
+      "max_rows_per_expert": 15,
+      "phase2_vs_full_speedup": 2.3514465810211527,
+      "promotion_candidate": true,
+      "scatter_correctness": {
+        "cosine": 0.9999922513961792,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.0036723241209983826,
+        "passed": true,
+        "rmse": 0.006598417181521654
+      },
+      "tokens": 40
+    },
+    {
+      "active_experts": 16,
+      "full_moe": {
+        "median_us": 100.3199964761734,
+        "min_us": 98.27200323343277,
+        "p90_us": 100.35199671983719
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 42.97599941492081,
+        "min_us": 40.95999896526337,
+        "p90_us": 45.024000108242035
+      },
+      "max_rows_per_expert": 18,
+      "phase2_vs_full_speedup": 2.3343260853020062,
+      "promotion_candidate": true,
+      "scatter_correctness": {
+        "cosine": 0.9999924898147583,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.003614995628595352,
+        "passed": true,
+        "rmse": 0.006494134198874235
+      },
+      "tokens": 48
+    },
+    {
+      "active_experts": 16,
+      "full_moe": {
+        "median_us": 100.35199671983719,
+        "min_us": 99.32799637317657,
+        "p90_us": 102.39999741315842
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 47.07200080156326,
+        "min_us": 47.07200080156326,
+        "p90_us": 47.07200080156326
+      },
+      "max_rows_per_expert": 21,
+      "phase2_vs_full_speedup": 2.131882966753019,
+      "promotion_candidate": true,
+      "scatter_correctness": {
+        "cosine": 0.9999924898147583,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.0035810088738799095,
+        "passed": true,
+        "rmse": 0.006394730880856514
+      },
+      "tokens": 56
+    },
+    {
+      "active_experts": 16,
+      "full_moe": {
+        "median_us": 102.39999741315842,
+        "min_us": 102.36799716949463,
+        "p90_us": 104.44799810647964
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 47.07200080156326,
+        "min_us": 47.07200080156326,
+        "p90_us": 49.12000149488449
+      },
+      "max_rows_per_expert": 24,
+      "phase2_vs_full_speedup": 2.175390798552113,
+      "promotion_candidate": true,
+      "scatter_correctness": {
+        "cosine": 0.9999924898147583,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.003597911214455962,
+        "passed": true,
+        "rmse": 0.006498714908957481
+      },
+      "tokens": 64
+    }
+  ]
+}

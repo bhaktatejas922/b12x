@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""Microbenchmark a DSv4 grouped-FC2 split candidate.
+
+This is a gate for the proposed two-phase DSv4 MoE dataflow:
+
+1. materialize activated FC1 rows as grouped NVFP4, one group per active expert
+2. run grouped FC2 with the existing B12X dense FP4 GEMM
+3. scatter one weighted contribution per routed expert back to token output
+
+The benchmark deliberately compares this *phase-2 only* cost with the current
+full fused B12X DSv4 MoE kernel for the same routed shape. If phase 2 alone is
+not materially faster than the incumbent full MoE path, a production split
+kernel cannot plausibly help C16 decode.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import pathlib
+import statistics
+import sys
+from dataclasses import asdict, dataclass
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+import torch
+import torch.nn.functional as F
+from cutlass import Int32
+from cutlass.cute.runtime import from_dlpack
+
+from benchmarks.common import bench_cuda_graph, capture_cuda_graph, make_l2_flush_fn, require_sm120
+from benchmarks.benchmark_dsv4_moe import DSv4MoEShape, make_case
+from b12x.cute.fp4 import get_ptr_as_int64, quantize_grouped_nvfp4_torch, scatter_add_v4_bf16x2
+from b12x.cute.utils import current_cuda_stream
+from b12x.gemm.dense import dense_gemm
+from b12x.integration.tp_moe import allocate_tp_moe_workspace_pool, b12x_moe_fp4, clear_tp_moe_caches
+
+
+DSV4_HIDDEN = 4096
+DSV4_INTERMEDIATE_TP = 512
+DSV4_TOPK = 6
+DSV4_EXPERTS = 256
+
+
+def _to_cute_tensor(x: torch.Tensor, dtype) -> cute.Tensor:
+    tensor = from_dlpack(x, assumed_align=16)
+    tensor.element_type = dtype
+    return tensor
+
+
+@contextlib.contextmanager
+def _env(name: str, value: str):
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
+
+
+@dataclass(frozen=True)
+class Timing:
+    median_us: float
+    min_us: float
+    p90_us: float
+
+
+@dataclass(frozen=True)
+class Correctness:
+    max_abs: float
+    mean_abs: float
+    rmse: float
+    cosine: float
+    finite: bool
+    passed: bool
+
+
+@dataclass(frozen=True)
+class Row:
+    tokens: int
+    active_experts: int
+    max_rows_per_expert: int
+    full_moe: Timing
+    grouped_fc2_scatter: Timing
+    phase2_vs_full_speedup: float
+    scatter_correctness: Correctness
+    promotion_candidate: bool
+
+
+def _summarize(values: list[float]) -> Timing:
+    ordered = sorted(values)
+    p90_idx = min(len(ordered) - 1, math.ceil(0.90 * len(ordered)) - 1)
+    return Timing(
+        median_us=statistics.median(ordered),
+        min_us=ordered[0],
+        p90_us=ordered[p90_idx],
+    )
+
+
+def _routing_plan(
+    *,
+    tokens: int,
+    topk: int,
+    active_experts: int,
+    seed: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    token_slots = torch.arange(tokens, dtype=torch.int32, device=device)[:, None]
+    topk_slots = torch.arange(topk, dtype=torch.int32, device=device)[None, :]
+    topk_ids = (token_slots * topk + topk_slots + int(seed)) % int(active_experts)
+    logits = torch.randn(tokens, topk, dtype=torch.float32, device=device)
+    topk_weights = torch.softmax(logits, dim=-1).contiguous()
+
+    row_counts = torch.zeros(active_experts, dtype=torch.int32, device=device)
+    counts = torch.bincount(topk_ids.reshape(-1).to(torch.int64), minlength=active_experts)
+    row_counts.copy_(counts.to(torch.int32))
+    max_rows = int(counts.max().item())
+    token_map = torch.full((active_experts, max_rows), 0, dtype=torch.int32, device=device)
+    token_weights = torch.zeros((active_experts, max_rows), dtype=torch.float32, device=device)
+
+    ids_cpu = topk_ids.detach().cpu().reshape(-1).tolist()
+    weights_cpu = topk_weights.detach().cpu().reshape(-1).tolist()
+    write_rows = [0 for _ in range(active_experts)]
+    token_map_cpu = torch.zeros((active_experts, max_rows), dtype=torch.int32)
+    token_weights_cpu = torch.zeros((active_experts, max_rows), dtype=torch.float32)
+    for pair_idx, expert_idx in enumerate(ids_cpu):
+        row = write_rows[int(expert_idx)]
+        write_rows[int(expert_idx)] += 1
+        token_map_cpu[int(expert_idx), row] = pair_idx // topk
+        token_weights_cpu[int(expert_idx), row] = float(weights_cpu[pair_idx])
+    token_map.copy_(token_map_cpu.to(device=device, non_blocking=True))
+    token_weights.copy_(token_weights_cpu.to(device=device, non_blocking=True))
+    return row_counts, token_map, token_weights, topk_weights
+
+
+class RoutedScatterBench:
+    def __init__(
+        self,
+        *,
+        tokens: int,
+        hidden: int,
+        active_experts: int,
+        max_rows: int,
+        threads: int,
+    ):
+        if hidden % 8 != 0:
+            raise ValueError("hidden must be divisible by 8")
+        self.tokens = int(tokens)
+        self.hidden = int(hidden)
+        self.active_experts = int(active_experts)
+        self.max_rows = int(max_rows)
+        self.threads = int(threads)
+        self.vectors_per_row = hidden // 8
+        self.total_vectors = active_experts * max_rows * self.vectors_per_row
+
+    @cute.jit
+    def __call__(
+        self,
+        down: cute.Tensor,
+        row_counts: cute.Tensor,
+        token_map: cute.Tensor,
+        token_weights: cute.Tensor,
+        output: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        grid_x = cute.ceil_div(self.total_vectors, self.threads)
+        self.kernel(down, row_counts, token_map, token_weights, output).launch(
+            grid=(grid_x, 1, 1),
+            block=[self.threads, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        down: cute.Tensor,
+        row_counts: cute.Tensor,
+        token_map: cute.Tensor,
+        token_weights: cute.Tensor,
+        output: cute.Tensor,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim_x, _, _ = cute.arch.grid_dim()
+        idx = Int32(bidx) * Int32(self.threads) + Int32(tidx)
+        stride = Int32(gdim_x) * Int32(self.threads)
+        vectors_per_row = Int32(self.vectors_per_row)
+        vectors_per_expert = Int32(self.max_rows * self.vectors_per_row)
+
+        while idx < Int32(self.total_vectors):
+            expert_idx = idx // vectors_per_expert
+            expert_rem = idx - expert_idx * vectors_per_expert
+            row = expert_rem // vectors_per_row
+            vector_col = expert_rem - row * vectors_per_row
+            col = vector_col * Int32(8)
+
+            if row < row_counts[expert_idx]:
+                token = token_map[expert_idx, row]
+                route_weight = token_weights[expert_idx, row].to(cutlass.Float32)
+                v0 = route_weight * cutlass.Float32(down[row, col, expert_idx])
+                v1 = route_weight * cutlass.Float32(down[row, col + Int32(1), expert_idx])
+                v2 = route_weight * cutlass.Float32(down[row, col + Int32(2), expert_idx])
+                v3 = route_weight * cutlass.Float32(down[row, col + Int32(3), expert_idx])
+                v4 = route_weight * cutlass.Float32(down[row, col + Int32(4), expert_idx])
+                v5 = route_weight * cutlass.Float32(down[row, col + Int32(5), expert_idx])
+                v6 = route_weight * cutlass.Float32(down[row, col + Int32(6), expert_idx])
+                v7 = route_weight * cutlass.Float32(down[row, col + Int32(7), expert_idx])
+                scatter_add_v4_bf16x2(
+                    get_ptr_as_int64(output, token * Int32(self.hidden) + col),
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                    v4,
+                    v5,
+                    v6,
+                    v7,
+                )
+            idx += stride
+
+
+def _compile_scatter(
+    *,
+    tokens: int,
+    hidden: int,
+    active_experts: int,
+    max_rows: int,
+    threads: int,
+    down: torch.Tensor,
+    row_counts: torch.Tensor,
+    token_map: torch.Tensor,
+    token_weights: torch.Tensor,
+    output: torch.Tensor,
+):
+    bench = RoutedScatterBench(
+        tokens=tokens,
+        hidden=hidden,
+        active_experts=active_experts,
+        max_rows=max_rows,
+        threads=threads,
+    )
+    return cute.compile(
+        bench,
+        _to_cute_tensor(down, cutlass.BFloat16),
+        _to_cute_tensor(row_counts, cutlass.Int32),
+        _to_cute_tensor(token_map, cutlass.Int32),
+        _to_cute_tensor(token_weights, cutlass.Float32),
+        _to_cute_tensor(output, cutlass.BFloat16),
+        current_cuda_stream(),
+    )
+
+
+def _scatter_correctness(
+    down: torch.Tensor,
+    row_counts: torch.Tensor,
+    token_map: torch.Tensor,
+    token_weights: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    threshold: float,
+) -> Correctness:
+    ref = torch.zeros_like(output, dtype=torch.float32)
+    active_experts = row_counts.numel()
+    for expert_idx in range(active_experts):
+        rows = int(row_counts[expert_idx].item())
+        if rows <= 0:
+            continue
+        tokens = token_map[expert_idx, :rows].to(torch.long)
+        weights = token_weights[expert_idx, :rows].float().unsqueeze(1)
+        ref.index_add_(0, tokens, down[:rows, :, expert_idx].float() * weights)
+    ref_bf16 = ref.to(torch.bfloat16)
+    got = output
+    diff = (ref_bf16.float() - got.float()).abs()
+    ref_f = ref_bf16.float().reshape(-1)
+    got_f = got.float().reshape(-1)
+    finite = bool(torch.isfinite(ref_f).all().item() and torch.isfinite(got_f).all().item())
+    cosine = float(F.cosine_similarity(ref_f, got_f, dim=0).item())
+    max_abs = float(diff.max().item())
+    mean_abs = float(diff.mean().item())
+    rmse = float(diff.square().mean().sqrt().item())
+    return Correctness(
+        max_abs=max_abs,
+        mean_abs=mean_abs,
+        rmse=rmse,
+        cosine=cosine,
+        finite=finite,
+        passed=finite and max_abs <= threshold and cosine >= 0.999,
+    )
+
+
+def _time_graph(fn, *, warmup: int, iters: int, l2_flush) -> Timing:
+    graph = capture_cuda_graph(fn, warmup=warmup)
+    stats = bench_cuda_graph(graph, replays=iters, l2_flush=l2_flush)
+    return _summarize(stats["replay_us"])
+
+
+def _benchmark_full_moe(tokens: int, *, args: argparse.Namespace, device: torch.device, l2_flush) -> Timing:
+    shape = DSv4MoEShape(
+        tokens=tokens,
+        experts=DSV4_EXPERTS,
+        hidden=DSV4_HIDDEN,
+        intermediate_tp=DSV4_INTERMEDIATE_TP,
+        topk=DSV4_TOPK,
+    )
+    case = make_case(shape, args=args, device=device)
+    output = torch.empty_like(case.x)
+    workspace = allocate_tp_moe_workspace_pool()
+
+    def launch():
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_env("B12X_DSV4_SILU_DIRECT", "1"))
+            stack.enter_context(_env("B12X_MOE_DIRECT_MAX_M", str(args.direct_max_m)))
+            stack.enter_context(_env("B12X_STATIC_VECTOR_SCATTER", "1"))
+            stack.enter_context(_env("B12X_STATIC_VECTOR_SCATTER_WIDTH16", "1"))
+            stack.enter_context(_env("B12X_DSV4_EXACT_MAX_ROWS_PER_EXPERT", "token"))
+            return b12x_moe_fp4(
+                *case.args(),
+                workspace=workspace,
+                output=output,
+                input_scales_are_reciprocal=True,
+                input_scales_static=False,
+                activation="silu",
+                quant_mode="nvfp4",
+            )
+
+    clear_tp_moe_caches()
+    launch()
+    torch.cuda.synchronize()
+    return _time_graph(launch, warmup=args.warmup, iters=args.iters, l2_flush=l2_flush)
+
+
+def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.device, l2_flush) -> Row:
+    torch.manual_seed(int(args.seed) + tokens)
+    row_counts, token_map, token_weights, _ = _routing_plan(
+        tokens=tokens,
+        topk=DSV4_TOPK,
+        active_experts=args.active_experts,
+        seed=args.seed,
+        device=device,
+    )
+    max_rows = int(row_counts.max().item())
+
+    activated_source = (
+        torch.randn(args.active_experts, max_rows, DSV4_INTERMEDIATE_TP, dtype=torch.float32, device=device)
+        * float(args.activation_scale)
+    ).to(torch.bfloat16)
+    w2_source = (
+        torch.randn(args.active_experts, DSV4_HIDDEN, DSV4_INTERMEDIATE_TP, dtype=torch.float32, device=device)
+        * float(args.weight_scale)
+    ).to(torch.bfloat16)
+    global_scale = torch.ones(args.active_experts, dtype=torch.float32, device=device)
+    activated_fp4, activated_sf = quantize_grouped_nvfp4_torch(activated_source, row_counts, global_scale)
+    w2_row_counts = torch.full((args.active_experts,), DSV4_HIDDEN, dtype=torch.int32, device=device)
+    w2_fp4, w2_sf = quantize_grouped_nvfp4_torch(w2_source, w2_row_counts, global_scale)
+    alpha = torch.ones(1, dtype=torch.float32, device=device)
+
+    down_out = torch.empty((max_rows, DSV4_HIDDEN, args.active_experts), dtype=torch.bfloat16, device=device)
+    scatter_out = torch.empty((tokens, DSV4_HIDDEN), dtype=torch.bfloat16, device=device)
+    scatter_compiled = _compile_scatter(
+        tokens=tokens,
+        hidden=DSV4_HIDDEN,
+        active_experts=args.active_experts,
+        max_rows=max_rows,
+        threads=args.scatter_threads,
+        down=down_out,
+        row_counts=row_counts,
+        token_map=token_map,
+        token_weights=token_weights,
+        output=scatter_out,
+    )
+
+    def phase2_launch():
+        dense_gemm(
+            (activated_fp4, activated_sf),
+            (w2_fp4, w2_sf),
+            out=down_out,
+            alpha=alpha,
+            ab_dtype="float4_e2m1fn",
+            sf_dtype="float8_e4m3fn",
+            c_dtype="bfloat16",
+            sf_vec_size=16,
+            mma_tiler_mn=tuple(args.fc2_tile_mn),
+        )
+        scatter_out.zero_()
+        scatter_compiled(
+            _to_cute_tensor(down_out, cutlass.BFloat16),
+            _to_cute_tensor(row_counts, cutlass.Int32),
+            _to_cute_tensor(token_map, cutlass.Int32),
+            _to_cute_tensor(token_weights, cutlass.Float32),
+            _to_cute_tensor(scatter_out, cutlass.BFloat16),
+            current_cuda_stream(),
+        )
+
+    # Warm compile/cache before measuring either graph.
+    phase2_launch()
+    torch.cuda.synchronize()
+    scatter_correctness = _scatter_correctness(
+        down_out,
+        row_counts,
+        token_map,
+        token_weights,
+        scatter_out,
+        threshold=args.max_abs_threshold,
+    )
+    phase2 = _time_graph(phase2_launch, warmup=args.warmup, iters=args.iters, l2_flush=l2_flush)
+    full_moe = _benchmark_full_moe(tokens, args=args, device=device, l2_flush=l2_flush)
+    speedup = full_moe.median_us / phase2.median_us
+    promotion_candidate = bool(
+        scatter_correctness.passed
+        and speedup >= float(args.min_phase2_vs_full_speedup)
+    )
+    return Row(
+        tokens=tokens,
+        active_experts=args.active_experts,
+        max_rows_per_expert=max_rows,
+        full_moe=full_moe,
+        grouped_fc2_scatter=phase2,
+        phase2_vs_full_speedup=speedup,
+        scatter_correctness=scatter_correctness,
+        promotion_candidate=promotion_candidate,
+    )
+
+
+def write_tsv(path: pathlib.Path, rows: list[Row]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    headers = (
+        "tokens",
+        "active_experts",
+        "max_rows_per_expert",
+        "full_moe_median_us",
+        "phase2_median_us",
+        "phase2_vs_full_speedup",
+        "max_abs",
+        "rmse",
+        "cosine",
+        "promotion_candidate",
+    )
+    lines = ["\t".join(headers)]
+    for row in rows:
+        lines.append(
+            "\t".join(
+                (
+                    str(row.tokens),
+                    str(row.active_experts),
+                    str(row.max_rows_per_expert),
+                    f"{row.full_moe.median_us:.3f}",
+                    f"{row.grouped_fc2_scatter.median_us:.3f}",
+                    f"{row.phase2_vs_full_speedup:.6f}",
+                    f"{row.scatter_correctness.max_abs:.8f}",
+                    f"{row.scatter_correctness.rmse:.8f}",
+                    f"{row.scatter_correctness.cosine:.10f}",
+                    str(row.promotion_candidate),
+                )
+            )
+        )
+    path.write_text("\n".join(lines) + "\n")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batch-sizes", type=int, nargs="+", default=[40, 48, 56, 64])
+    parser.add_argument("--active-experts", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=20260512)
+    parser.add_argument("--activation-scale", type=float, default=0.5)
+    parser.add_argument("--weight-scale", type=float, default=0.25)
+    parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--iters", type=int, default=20)
+    parser.add_argument("--direct-max-m", type=int, default=8)
+    parser.add_argument("--scatter-threads", type=int, default=256)
+    parser.add_argument("--fc2-tile-mn", type=int, nargs=2, default=[64, 128])
+    parser.add_argument("--max-abs-threshold", type=float, default=512.0)
+    parser.add_argument("--min-phase2-vs-full-speedup", type=float, default=1.15)
+    parser.add_argument("--flush-l2", action="store_true", dest="flush_l2", default=False)
+    parser.add_argument("--no-flush-l2", action="store_false", dest="flush_l2")
+    parser.add_argument("--l2-flush-bytes", type=int, default=0)
+    parser.add_argument("--output", type=pathlib.Path, default=None)
+    parser.add_argument("--tsv-output", type=pathlib.Path, default=None)
+    # Compatibility fields consumed by benchmark_dsv4_moe.make_case.
+    parser.add_argument("--experts", type=int, default=DSV4_EXPERTS)
+    parser.add_argument("--hidden", type=int, default=DSV4_HIDDEN)
+    parser.add_argument("--intermediate-tp", type=int, default=DSV4_INTERMEDIATE_TP)
+    parser.add_argument("--topk", type=int, default=DSV4_TOPK)
+    parser.add_argument("--routing-pattern", default="active_pool")
+    parser.add_argument("--routing-active-experts", type=int, default=16)
+    parser.add_argument("--routing-tile-tokens", type=int, default=4)
+    parser.add_argument("--routing-hash-stride", type=int, default=131)
+    parser.add_argument("--routing-hash-delta", type=int, default=17)
+    parser.add_argument("--block-scale", type=float, default=0.25)
+    parser.add_argument("--alpha", type=float, default=1.0)
+    return parser.parse_args()
+
+
+def print_row(row: Row) -> None:
+    print(
+        f"M={row.tokens:>2} "
+        f"full={row.full_moe.median_us:8.1f}us "
+        f"phase2={row.grouped_fc2_scatter.median_us:8.1f}us "
+        f"speedup={row.phase2_vs_full_speedup:5.3f}x "
+        f"maxR={row.max_rows_per_expert:>2} "
+        f"max_abs={row.scatter_correctness.max_abs:.6f} "
+        f"cos={row.scatter_correctness.cosine:.6f} "
+        f"promote={row.promotion_candidate}"
+    )
+
+
+def main() -> int:
+    args = parse_args()
+    if args.routing_active_experts != args.active_experts:
+        args.routing_active_experts = args.active_experts
+    device = require_sm120()
+    torch.set_grad_enabled(False)
+    l2_flush = make_l2_flush_fn(args.flush_l2, args.l2_flush_bytes)
+    rows = [benchmark_shape(tokens, args=args, device=device, l2_flush=l2_flush) for tokens in args.batch_sizes]
+    for row in rows:
+        print_row(row)
+    payload = {
+        "benchmark": "dsv4_moe_fc2_grouped_dense_phase2_gate",
+        "args": {
+            key: str(value) if isinstance(value, pathlib.Path) else value
+            for key, value in vars(args).items()
+        },
+        "notes": (
+            "This measures grouped dense FP4 FC2 plus one routed scatter. It excludes "
+            "FC1 activation materialization, so it must beat the full fused MoE "
+            "incumbent by a large margin before any production split is justified."
+        ),
+        "rows": [asdict(row) for row in rows],
+    }
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    else:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    if args.tsv_output is not None:
+        write_tsv(args.tsv_output, rows)
+    return 0 if all(row.scatter_correctness.passed for row in rows) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
