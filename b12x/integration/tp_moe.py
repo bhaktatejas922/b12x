@@ -3272,7 +3272,6 @@ def _launch_exact_relu2_bs1_nemotron(
         resolved.row_counts, resolved.active_expert_count, resolved.weight_expert_ids, resolved.global_to_local_expert,
         launcher.input_gs, launcher.weights.w1_alpha, launcher.weights.w2_alpha, launcher.down_input_scale,
         scatter_output, resolved.token_map, resolved.token_weights,
-        launcher.mac,
         current_cuda_stream(),
     )
     return scatter_output
@@ -3473,7 +3472,6 @@ def _launch_dynamic(
         workspace.physical_tiles_capacity * _dynamic_tile_m(quant_mode),
         workspace.task_capacity,
         workspace.physical_tiles_capacity,
-        mac,
         stream,
     )
 
@@ -3586,7 +3584,6 @@ def _launch_compact_static(
             workspace.row_counts, workspace.active_expert_count, workspace.weight_expert_ids, workspace.global_to_local_expert,
             input_gs, weights.w1_alpha, weights.w2_alpha, down_input_scale,
             scatter_output, workspace.token_map, workspace.token_weights,
-            mac,
             stream,
         )
         return
@@ -3628,7 +3625,6 @@ def _launch_compact_static(
         workspace.row_counts, workspace.active_expert_count, workspace.weight_expert_ids, workspace.global_to_local_expert,
         input_gs, weights.w1_alpha, weights.w2_alpha, down_input_scale,
         scatter_output, workspace.token_map, workspace.token_weights,
-        mac,
         stream,
     )
 
