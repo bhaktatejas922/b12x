@@ -65,6 +65,7 @@ class MoEStaticKernelSilu(MoEStaticKernelBackend):
         vectorized_scatter_width16: bool = False,
         assume_hot_routes: bool = False,
         skip_fc2: bool = False,
+        skip_activation_quant: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -83,6 +84,7 @@ class MoEStaticKernelSilu(MoEStaticKernelBackend):
             vectorized_scatter_width16=vectorized_scatter_width16,
             assume_hot_routes=assume_hot_routes,
             skip_fc2=skip_fc2,
+            skip_activation_quant=skip_activation_quant,
         )
 
 

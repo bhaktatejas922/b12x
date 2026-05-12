@@ -456,6 +456,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         vectorized_scatter_width16: bool = False,
         assume_hot_routes: bool = False,
         skip_fc2: bool = False,
+        skip_activation_quant: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -475,6 +476,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         self.vectorized_scatter_width16 = vectorized_scatter_width16
         self.assume_hot_routes = assume_hot_routes
         self.skip_fc2 = skip_fc2
+        self.skip_activation_quant = skip_activation_quant
 
     @cute.jit
     def _resident_grid_barrier(
@@ -1468,6 +1470,9 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                 MmaNPerEpiN = self.epi_tile[1] // mma_tile_n
                 fc2_k_chunks = self.tile_shape_mnk[1] // self.tile_shape_mnk[2]
                 MmaNPerFc2K = MmaNPerEpiN // fc2_k_chunks
+                fc2_k_chunks_to_run = (
+                    0 if cutlass.const_expr(self.skip_activation_quant) else fc2_k_chunks
+                )
                 fc1_m_tiles = cute.size(tCrA_tile, mode=[1])
                 fc1_n_tiles = cute.size(tCrB, mode=[1])
                 fc2_m_tiles = fc1_m_tiles
@@ -1709,7 +1714,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                 if cutlass.const_expr(self.dynamic_down_scale):
                     fc2_down_alpha_value = down_alpha_value
 
-                for fc2_k_chunk in cutlass.range_constexpr(fc2_k_chunks):
+                for fc2_k_chunk in cutlass.range_constexpr(fc2_k_chunks_to_run):
                     fc2_k_col_base = Int32(fc2_k_chunk * self.tile_shape_mnk[2])
 
                     # Materialize and quantize one 128-wide FC2 reduction chunk
