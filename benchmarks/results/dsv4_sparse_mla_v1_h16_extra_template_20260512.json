@@ -1,0 +1,144 @@
+{
+  "timestamp_utc": "2026-05-12T22:47:23Z",
+  "benchmark": "dsv4_sparse_mla",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cuda_capability": [
+    12,
+    0
+  ],
+  "env": {
+    "B12X_MLA_DSV4_ENABLE_KERNEL": "1",
+    "B12X_MLA_FORCE_REFERENCE": null
+  },
+  "calls_per_graph": 43,
+  "results": [
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "extra_mode": "cr4",
+      "extra_pages": 4612,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 43,
+      "correct": true,
+      "v1": {
+        "mean_us": 853.5996547965116,
+        "median_us": 853.5996547965116,
+        "p90_us": 853.5996547965116,
+        "graph_total_us": 36704.78515625,
+        "capture_wall_s": 0.013597698000012315,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.0028238296508789062
+      },
+      "b12x": {
+        "mean_us": 199.3894710097202,
+        "median_us": 199.3894710097202,
+        "p90_us": 199.3894710097202,
+        "graph_total_us": 8573.747253417969,
+        "capture_wall_s": 0.010793178998937947,
+        "out_cos_ref": 0.9999952912330627,
+        "out_cos_v1": 0.9999952912330627,
+        "lse_max_abs_ref": 3.4809112548828125e-05
+      },
+      "speedup_median": 4.281066851092145
+    },
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "extra_mode": "cr128",
+      "extra_pages": 4612,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 43,
+      "correct": true,
+      "v1": {
+        "mean_us": 600.8996298146802,
+        "median_us": 600.8996298146802,
+        "p90_us": 600.8996298146802,
+        "graph_total_us": 25838.68408203125,
+        "capture_wall_s": 0.003971459000240429,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.0032930374145507812
+      },
+      "b12x": {
+        "mean_us": 153.62477857013081,
+        "median_us": 153.62477857013081,
+        "p90_us": 153.62477857013081,
+        "graph_total_us": 6605.865478515625,
+        "capture_wall_s": 0.011105829000371159,
+        "out_cos_ref": 0.9999954104423523,
+        "out_cos_v1": 0.9999954104423523,
+        "lse_max_abs_ref": 5.0067901611328125e-05
+      },
+      "speedup_median": 3.911475970267161
+    },
+    {
+      "rows": 64,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "extra_mode": "cr4",
+      "extra_pages": 4612,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 43,
+      "correct": true,
+      "v1": {
+        "mean_us": 1697.7290663608285,
+        "median_us": 1697.7290663608285,
+        "p90_us": 1697.7290663608285,
+        "graph_total_us": 73002.34985351562,
+        "capture_wall_s": 0.009982998999475967,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.0029425621032714844
+      },
+      "b12x": {
+        "mean_us": 231.6184642703034,
+        "median_us": 231.6184642703034,
+        "p90_us": 231.6184642703034,
+        "graph_total_us": 9959.593963623047,
+        "capture_wall_s": 0.01101299900074082,
+        "out_cos_ref": 0.9999953508377075,
+        "out_cos_v1": 0.9999954104423523,
+        "lse_max_abs_ref": 4.6253204345703125e-05
+      },
+      "speedup_median": 7.329852012055241
+    },
+    {
+      "rows": 64,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "extra_mode": "cr128",
+      "extra_pages": 4612,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 43,
+      "correct": true,
+      "v1": {
+        "mean_us": 1193.9605003179506,
+        "median_us": 1193.9605003179506,
+        "p90_us": 1193.9605003179506,
+        "graph_total_us": 51340.301513671875,
+        "capture_wall_s": 0.004152019999310141,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.004158973693847656
+      },
+      "b12x": {
+        "mean_us": 174.4539127793423,
+        "median_us": 174.4539127793423,
+        "p90_us": 174.4539127793423,
+        "graph_total_us": 7501.518249511719,
+        "capture_wall_s": 0.010850198999833083,
+        "out_cos_ref": 0.9999954700469971,
+        "out_cos_v1": 0.9999954700469971,
+        "lse_max_abs_ref": 5.8650970458984375e-05
+      },
+      "speedup_median": 6.843988084280628
+    }
+  ]
+}

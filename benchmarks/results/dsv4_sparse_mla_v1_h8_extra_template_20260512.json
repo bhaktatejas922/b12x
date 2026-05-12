@@ -1,0 +1,144 @@
+{
+  "timestamp_utc": "2026-05-12T22:48:42Z",
+  "benchmark": "dsv4_sparse_mla",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cuda_capability": [
+    12,
+    0
+  ],
+  "env": {
+    "B12X_MLA_DSV4_ENABLE_KERNEL": "1",
+    "B12X_MLA_FORCE_REFERENCE": null
+  },
+  "calls_per_graph": 43,
+  "results": [
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "extra_mode": "cr4",
+      "extra_pages": 4612,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 43,
+      "correct": true,
+      "v1": {
+        "mean_us": 460.581757301508,
+        "median_us": 460.581757301508,
+        "p90_us": 460.581757301508,
+        "graph_total_us": 19805.015563964844,
+        "capture_wall_s": 0.01352606900036335,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.0028238296508789062
+      },
+      "b12x": {
+        "mean_us": 199.23668794853742,
+        "median_us": 199.23668794853742,
+        "p90_us": 199.23668794853742,
+        "graph_total_us": 8567.17758178711,
+        "capture_wall_s": 0.010844839000128559,
+        "out_cos_ref": 0.9999952912330627,
+        "out_cos_v1": 0.9999952912330627,
+        "lse_max_abs_ref": 3.4809112548828125e-05
+      },
+      "speedup_median": 2.3117316496471556
+    },
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "extra_mode": "cr128",
+      "extra_pages": 4612,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 43,
+      "correct": true,
+      "v1": {
+        "mean_us": 323.7907941951308,
+        "median_us": 323.7907941951308,
+        "p90_us": 323.7907941951308,
+        "graph_total_us": 13923.004150390625,
+        "capture_wall_s": 0.0037575200003630016,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.0032930374145507812
+      },
+      "b12x": {
+        "mean_us": 153.40074051258176,
+        "median_us": 153.40074051258176,
+        "p90_us": 153.40074051258176,
+        "graph_total_us": 6596.231842041016,
+        "capture_wall_s": 0.010906448998866836,
+        "out_cos_ref": 0.9999954104423523,
+        "out_cos_v1": 0.9999954104423523,
+        "lse_max_abs_ref": 5.0067901611328125e-05
+      },
+      "speedup_median": 2.1107511809473554
+    },
+    {
+      "rows": 64,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "extra_mode": "cr4",
+      "extra_pages": 4612,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 43,
+      "correct": true,
+      "v1": {
+        "mean_us": 1373.3490699945494,
+        "median_us": 1373.3490699945494,
+        "p90_us": 1373.3490699945494,
+        "graph_total_us": 59054.010009765625,
+        "capture_wall_s": 0.010332928999559954,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.0029425621032714844
+      },
+      "b12x": {
+        "mean_us": 231.6376619560774,
+        "median_us": 231.6376619560774,
+        "p90_us": 231.6376619560774,
+        "graph_total_us": 9960.419464111328,
+        "capture_wall_s": 0.011569108999538003,
+        "out_cos_ref": 0.9999953508377075,
+        "out_cos_v1": 0.9999954104423523,
+        "lse_max_abs_ref": 4.6253204345703125e-05
+      },
+      "speedup_median": 5.928867777360663
+    },
+    {
+      "rows": 64,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "extra_mode": "cr128",
+      "extra_pages": 4612,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 43,
+      "correct": true,
+      "v1": {
+        "mean_us": 966.4702659429506,
+        "median_us": 966.4702659429506,
+        "p90_us": 966.4702659429506,
+        "graph_total_us": 41558.221435546875,
+        "capture_wall_s": 0.004155800001171883,
+        "out_cos_ref": 1.0,
+        "lse_max_abs_ref": 0.004158973693847656
+      },
+      "b12x": {
+        "mean_us": 174.48751760083576,
+        "median_us": 174.48751760083576,
+        "p90_us": 174.48751760083576,
+        "graph_total_us": 7502.9632568359375,
+        "capture_wall_s": 0.011008809000486508,
+        "out_cos_ref": 0.9999954700469971,
+        "out_cos_v1": 0.9999954700469971,
+        "lse_max_abs_ref": 5.8650970458984375e-05
+      },
+      "speedup_median": 5.53890776390025
+    }
+  ]
+}

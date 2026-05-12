@@ -1,0 +1,80 @@
+{
+  "timestamp_utc": "2026-05-12T22:45:58Z",
+  "benchmark": "dsv4_sparse_mla",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cuda_capability": [
+    12,
+    0
+  ],
+  "env": {
+    "B12X_MLA_DSV4_ENABLE_KERNEL": "1",
+    "B12X_MLA_FORCE_REFERENCE": null
+  },
+  "calls_per_graph": 43,
+  "results": [
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "extra_mode": "none",
+      "extra_pages": 0,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 43,
+      "correct": true,
+      "v1": {
+        "mean_us": 97.983222783998,
+        "median_us": 97.983222783998,
+        "p90_us": 97.983222783998,
+        "graph_total_us": 4213.278579711914,
+        "capture_wall_s": 0.007631379001395544,
+        "out_cos_ref": 0.9999999403953552,
+        "lse_max_abs_ref": 0.008434772491455078
+      },
+      "b12x": {
+        "mean_us": 50.972317540368365,
+        "median_us": 50.972317540368365,
+        "p90_us": 50.972317540368365,
+        "graph_total_us": 2191.80965423584,
+        "capture_wall_s": 0.007129500001610722,
+        "out_cos_ref": 0.9999947547912598,
+        "out_cos_v1": 0.999994695186615,
+        "lse_max_abs_ref": 8.20159912109375e-05
+      },
+      "speedup_median": 1.922283064849829
+    },
+    {
+      "rows": 64,
+      "heads": 64,
+      "width": 128,
+      "pages": 462,
+      "extra_mode": "none",
+      "extra_pages": 0,
+      "graph": true,
+      "sink": true,
+      "calls_per_graph": 43,
+      "correct": true,
+      "v1": {
+        "mean_us": 289.69898667446404,
+        "median_us": 289.69898667446404,
+        "p90_us": 289.69898667446404,
+        "graph_total_us": 12457.056427001953,
+        "capture_wall_s": 0.0055462700001953635,
+        "out_cos_ref": 0.9999998211860657,
+        "lse_max_abs_ref": 0.008649826049804688
+      },
+      "b12x": {
+        "mean_us": 62.017862186875455,
+        "median_us": 62.017862186875455,
+        "p90_us": 62.017862186875455,
+        "graph_total_us": 2666.7680740356445,
+        "capture_wall_s": 0.007373299000391853,
+        "out_cos_ref": 0.9999948740005493,
+        "out_cos_v1": 0.9999948143959045,
+        "lse_max_abs_ref": 0.00011396408081054688
+      },
+      "speedup_median": 4.671218524133063
+    }
+  ]
+}
