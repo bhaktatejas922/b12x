@@ -1,0 +1,171 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      40,
+      48,
+      56,
+      64
+    ],
+    "block_scale": 0.25,
+    "candidate_static_exact_mma_m_tiles": false,
+    "candidate_static_mma_regs": null,
+    "candidate_static_share_gated_smem": false,
+    "candidate_static_vector_output_zero": false,
+    "candidate_tile_mn": null,
+    "direct_max_m": 8,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 20,
+    "l2_flush_bytes": 0,
+    "output": "benchmarks/results/dsv4_moe_vector_zero_incumbent_noflush_20260512.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "active_pool",
+    "routing_tile_tokens": 4,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_vector_zero_incumbent_noflush_20260512.tsv",
+    "warmup": 3
+  },
+  "benchmark": "dsv4_moe_static_activation_only_skip_fc2",
+  "notes": "Activation-only uses B12X_STATIC_SKIP_FC2=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC2=1. Output is intentionally invalid; fc1_only additionally uses B12X_STATIC_SKIP_ACTIVATION_QUANT=1 with B12X_BENCHMARK_UNSAFE_SKIP_ACTIVATION_QUANT=1. route_input_only also uses B12X_STATIC_SKIP_FC1=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC1=1. gate_fc1_only uses B12X_STATIC_SKIP_UP_FC1=1 with B12X_BENCHMARK_UNSAFE_SKIP_UP_FC1=1 to estimate the up-FC1 budget. This is a phase-budget diagnostic only.",
+  "rows": [
+    {
+      "activation_only": {
+        "median_us": 36.43200173974037,
+        "min_us": 36.41600161790848,
+        "p90_us": 38.336001336574554
+      },
+      "activation_quant_median_us": 3.584001213312149,
+      "active_experts": 16,
+      "fc1_compute_median_us": 20.512000657618046,
+      "fc1_only": {
+        "median_us": 32.84800052642822,
+        "min_us": 31.168000772595406,
+        "p90_us": 35.13599932193756
+      },
+      "full_moe": {
+        "median_us": 61.02399900555611,
+        "min_us": 60.03199890255928,
+        "p90_us": 61.055999249219894
+      },
+      "full_vs_activation_speedup": 1.675010872075979,
+      "gate_fc1_only": {
+        "median_us": 22.47999981045723,
+        "min_us": 21.407999098300934,
+        "p90_us": 24.159999564290047
+      },
+      "route_input_only": {
+        "median_us": 12.335999868810177,
+        "min_us": 10.879999957978725,
+        "p90_us": 12.992000207304955
+      },
+      "tokens": 40,
+      "up_fc1_median_us": 10.368000715970993
+    },
+    {
+      "activation_only": {
+        "median_us": 38.43200020492077,
+        "min_us": 36.41600161790848,
+        "p90_us": 38.59199956059456
+      },
+      "activation_quant_median_us": 4.944000393152237,
+      "active_experts": 16,
+      "fc1_compute_median_us": 21.647999994456768,
+      "fc1_only": {
+        "median_us": 33.48799981176853,
+        "min_us": 31.520001590251923,
+        "p90_us": 34.40000116825104
+      },
+      "full_moe": {
+        "median_us": 65.11999666690826,
+        "min_us": 63.040003180503845,
+        "p90_us": 65.21599739789963
+      },
+      "full_vs_activation_speedup": 1.6944212198086532,
+      "gate_fc1_only": {
+        "median_us": 23.359999991953373,
+        "min_us": 22.08000048995018,
+        "p90_us": 24.86399933695793
+      },
+      "route_input_only": {
+        "median_us": 11.839999817311764,
+        "min_us": 10.879999957978725,
+        "p90_us": 13.024000450968742
+      },
+      "tokens": 48,
+      "up_fc1_median_us": 10.127999819815159
+    },
+    {
+      "activation_only": {
+        "median_us": 38.495998829603195,
+        "min_us": 37.11999952793121,
+        "p90_us": 38.495998829603195
+      },
+      "activation_quant_median_us": 4.1119977831840515,
+      "active_experts": 16,
+      "fc1_compute_median_us": 21.760001312941313,
+      "fc1_only": {
+        "median_us": 34.384001046419144,
+        "min_us": 32.32000023126602,
+        "p90_us": 35.711999982595444
+      },
+      "full_moe": {
+        "median_us": 65.11999666690826,
+        "min_us": 64.19199705123901,
+        "p90_us": 65.15199691057205
+      },
+      "full_vs_activation_speedup": 1.6916042873741821,
+      "gate_fc1_only": {
+        "median_us": 23.295999504625797,
+        "min_us": 22.08000048995018,
+        "p90_us": 24.159999564290047
+      },
+      "route_input_only": {
+        "median_us": 12.62399973347783,
+        "min_us": 10.944000445306301,
+        "p90_us": 12.927999719977379
+      },
+      "tokens": 56,
+      "up_fc1_median_us": 11.088001541793346
+    },
+    {
+      "activation_only": {
+        "median_us": 39.53600116074085,
+        "min_us": 38.43199834227562,
+        "p90_us": 40.54399952292442
+      },
+      "activation_quant_median_us": 4.784001037478447,
+      "active_experts": 16,
+      "fc1_compute_median_us": 21.67999977245927,
+      "fc1_only": {
+        "median_us": 34.752000123262405,
+        "min_us": 33.31200033426285,
+        "p90_us": 36.51199862360954
+      },
+      "full_moe": {
+        "median_us": 67.1359971165657,
+        "min_us": 66.39999896287918,
+        "p90_us": 67.90400296449661
+      },
+      "full_vs_activation_speedup": 1.698097813271808,
+      "gate_fc1_only": {
+        "median_us": 25.071999989449978,
+        "min_us": 23.423999547958374,
+        "p90_us": 26.240000501275063
+      },
+      "route_input_only": {
+        "median_us": 13.072000350803137,
+        "min_us": 12.703999876976013,
+        "p90_us": 14.751999638974667
+      },
+      "tokens": 64,
+      "up_fc1_median_us": 9.680000133812428
+    }
+  ]
+}

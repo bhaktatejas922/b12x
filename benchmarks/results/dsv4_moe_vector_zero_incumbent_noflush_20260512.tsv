@@ -1,0 +1,5 @@
+tokens	active_experts	full_moe_median_us	activation_only_median_us	fc1_only_median_us	gate_fc1_only_median_us	route_input_only_median_us	activation_quant_median_us	up_fc1_median_us	fc1_compute_median_us	full_vs_activation_speedup
+40	16	61.024	36.432	32.848	22.480	12.336	3.584	10.368	20.512	1.675011
+48	16	65.120	38.432	33.488	23.360	11.840	4.944	10.128	21.648	1.694421
+56	16	65.120	38.496	34.384	23.296	12.624	4.112	11.088	21.760	1.691604
+64	16	67.136	39.536	34.752	25.072	13.072	4.784	9.680	21.680	1.698098
