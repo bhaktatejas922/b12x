@@ -1,0 +1,2 @@
+tokens	active_experts	full_moe_median_us	activation_only_median_us	fc1_only_median_us	route_input_only_median_us	activation_quant_median_us	fc1_compute_median_us	full_vs_activation_speedup
+64	16	663.136	466.496	460.384	16.352	6.112	444.032	1.421526

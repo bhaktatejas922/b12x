@@ -1,0 +1,62 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "alpha": 1.0,
+    "batch_sizes": [
+      64
+    ],
+    "block_scale": 0.25,
+    "candidate_static_exact_mma_m_tiles": false,
+    "candidate_static_mma_regs": null,
+    "candidate_static_share_gated_smem": false,
+    "candidate_tile_mn": null,
+    "direct_max_m": 8,
+    "experts": 256,
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 20,
+    "l2_flush_bytes": 0,
+    "output": "benchmarks/results/dsv4_moe_static_route_input_random_m64_noflush_20260512.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "random",
+    "routing_tile_tokens": 4,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_static_route_input_random_m64_noflush_20260512.tsv",
+    "warmup": 3
+  },
+  "benchmark": "dsv4_moe_static_activation_only_skip_fc2",
+  "notes": "Activation-only uses B12X_STATIC_SKIP_FC2=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC2=1. Output is intentionally invalid; fc1_only additionally uses B12X_STATIC_SKIP_ACTIVATION_QUANT=1 with B12X_BENCHMARK_UNSAFE_SKIP_ACTIVATION_QUANT=1. route_input_only also uses B12X_STATIC_SKIP_FC1=1 with B12X_BENCHMARK_UNSAFE_SKIP_FC1=1. This is a phase-budget diagnostic only.",
+  "rows": [
+    {
+      "activation_only": {
+        "median_us": 378.464013338089,
+        "min_us": 376.3839900493622,
+        "p90_us": 380.47999143600464
+      },
+      "activation_quant_median_us": 2.5760233402252197,
+      "active_experts": 16,
+      "fc1_compute_median_us": 358.8319905102253,
+      "fc1_only": {
+        "median_us": 375.88798999786377,
+        "min_us": 372.3199963569641,
+        "p90_us": 378.4320056438446
+      },
+      "full_moe": {
+        "median_us": 537.1840000152588,
+        "min_us": 532.0640206336975,
+        "p90_us": 539.2000079154968
+      },
+      "full_vs_activation_speedup": 1.4193793361679075,
+      "route_input_only": {
+        "median_us": 17.055999487638474,
+        "min_us": 15.968000516295433,
+        "p90_us": 18.079999834299088
+      },
+      "tokens": 64
+    }
+  ]
+}
