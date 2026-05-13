@@ -459,6 +459,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         skip_activation_quant: bool = False,
         skip_fc1: bool = False,
         skip_up_fc1: bool = False,
+        scatter_last_slice_only: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -481,6 +482,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         self.skip_activation_quant = skip_activation_quant
         self.skip_fc1 = skip_fc1
         self.skip_up_fc1 = skip_up_fc1
+        self.scatter_last_slice_only = scatter_last_slice_only
 
     @cute.jit
     def _resident_grid_barrier(
@@ -1927,6 +1929,9 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                                 warp_epi_rows = Int32(64)
                             if warp_epi_rows < Int32(0):
                                 warp_epi_rows = Int32(0)
+                            if cutlass.const_expr(self.scatter_last_slice_only):
+                                if intermediate_slice != gate_tile_cnt - Int32(1):
+                                    warp_epi_rows = Int32(0)
 
                             for scatter_n_chunk in cutlass.range_constexpr(scatter_n_chunks):
                                 chunk_n_base = warp_n_base + Int32(scatter_n_chunk * 128)

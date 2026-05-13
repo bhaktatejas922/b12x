@@ -2374,6 +2374,11 @@ def _get_static_kernel(
         and _env_flag("B12X_STATIC_SKIP_UP_FC1", default=False)
         and _env_flag("B12X_BENCHMARK_UNSAFE_SKIP_UP_FC1", default=False)
     )
+    scatter_last_slice_only = (
+        quant_mode != "w4a16"
+        and _env_flag("B12X_STATIC_SCATTER_LAST_SLICE_ONLY", default=False)
+        and _env_flag("B12X_BENCHMARK_UNSAFE_SCATTER_LAST_SLICE_ONLY", default=False)
+    )
     force_share_gated_smem = quant_mode != "w4a16" and _env_flag(
         "B12X_STATIC_SHARE_GATED_SMEM",
         default=False,
@@ -2399,6 +2404,7 @@ def _get_static_kernel(
         dynamic_down_scale, vectorized_scatter, vectorized_scatter_width16,
         assume_hot_routes, force_share_gated_smem, mma_register_requirement,
         exact_mma_m_tiles, skip_fc2, skip_activation_quant, skip_fc1, skip_up_fc1,
+        scatter_last_slice_only,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -2436,6 +2442,7 @@ def _get_static_kernel(
         skip_activation_quant=skip_activation_quant,
         skip_fc1=skip_fc1,
         skip_up_fc1=skip_up_fc1,
+        scatter_last_slice_only=scatter_last_slice_only,
     )
     kernel = activation_spec.make_static_kernel(
         **kernel_kwargs,

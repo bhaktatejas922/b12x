@@ -68,6 +68,7 @@ class MoEStaticKernelSilu(MoEStaticKernelBackend):
         skip_activation_quant: bool = False,
         skip_fc1: bool = False,
         skip_up_fc1: bool = False,
+        scatter_last_slice_only: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -89,6 +90,7 @@ class MoEStaticKernelSilu(MoEStaticKernelBackend):
             skip_activation_quant=skip_activation_quant,
             skip_fc1=skip_fc1,
             skip_up_fc1=skip_up_fc1,
+            scatter_last_slice_only=scatter_last_slice_only,
         )
 
 
