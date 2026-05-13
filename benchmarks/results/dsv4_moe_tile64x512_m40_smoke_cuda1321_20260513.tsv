@@ -1,0 +1,29 @@
+tokens	experts	hidden	intermediate_tp	topk	active_experts	max_routes_per_expert	mean_routes_per_active_expert	generic_median_us	direct_median_us	speedup	max_abs	rmse	cosine	generic_norm	direct_norm	direct_hits	micro_hits	micro_rejects	passed	error
+40	256	4096	512	6	0	0	0.000	nan	nan	nan	nan	nan	nan	nan	nan	0	0	0	False	DSLCudaRuntimeError: DSLCudaRuntimeError: CUDA_ERROR_INVALID_VALUE (error code: 1) 
+[91m⚠️ Invalid parameter passed to CUDA operation.[0m
+
+[93mThis is likely a bug - please report it with:[0m 
+
+[0m
+[1mError Code:[0m 1
+
+[94m🔍 Additional Context:[0m 
+- [1mError name: CUDA_ERROR_INVALID_VALUE
+- Error code: 1
+- CUDA_TOOLKIT_PATH: not set
+- Target SM ARCH: not set[0m
+
+[94m📊 GPU Information:[0m
+[1m- CUDA devices available: 1 (current: <CUdevice 0>)
+- Architecture: [94mBlackwell[0m ([92msm_120a[0m)
+- Compatible SM archs: [92msm_120a[0m
+- Total Memory: [94m94.97 GB[0m
+
+[1mCompatibility Check:[0m
+[91m❌ Error: Target SM ARCH unknown is not compatible
+💡 Please use one of SM ARCHs: [92msm_120a[0m
+
+[92m💡 Suggestions:[0m
+ [92m1. Your GPU model[0m
+ [92m2. SM ARCH setting[0m
+ [92m3. Steps to reproduce[0m
