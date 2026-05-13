@@ -1,0 +1,73 @@
+{
+  "timestamp_utc": "2026-05-13T00:02:15Z",
+  "benchmark": "dsv4_sparse_mla_graph_replay_mutation",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cuda_capability": [
+    12,
+    0
+  ],
+  "env": {
+    "B12X_MLA_DSV4_ENABLE_KERNEL": "1",
+    "B12X_MLA_FORCE_REFERENCE": null
+  },
+  "calls_per_graph": 1,
+  "results": [
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 508,
+      "extra_mode": "none",
+      "extra_pages": 0,
+      "sink": true,
+      "calls_per_graph": 1,
+      "passed": true,
+      "out_a_cos_ref": 0.9999949932098389,
+      "out_b_cos_ref": 0.9999949932098389,
+      "out_b_cos_a_ref": 0.9998306035995483,
+      "out_a2_cos_ref": 0.9999949932098389,
+      "lse_a_max_abs": 8.916854858398438e-05,
+      "lse_b_max_abs": 8.678436279296875e-05,
+      "lse_a2_max_abs": 8.916854858398438e-05,
+      "out_b_vs_a_max_abs": 0.0015869140625
+    },
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 508,
+      "extra_mode": "cr4",
+      "extra_pages": 5074,
+      "sink": true,
+      "calls_per_graph": 1,
+      "passed": true,
+      "out_a_cos_ref": 0.9999952912330627,
+      "out_b_cos_ref": 0.9999953508377075,
+      "out_b_cos_a_ref": 0.9996718168258667,
+      "out_a2_cos_ref": 0.9999952912330627,
+      "lse_a_max_abs": 4.1484832763671875e-05,
+      "lse_b_max_abs": 3.528594970703125e-05,
+      "lse_a2_max_abs": 4.1484832763671875e-05,
+      "out_b_vs_a_max_abs": 0.0009765625
+    },
+    {
+      "rows": 16,
+      "heads": 64,
+      "width": 128,
+      "pages": 508,
+      "extra_mode": "cr128",
+      "extra_pages": 5074,
+      "sink": true,
+      "calls_per_graph": 1,
+      "passed": true,
+      "out_a_cos_ref": 0.9999954700469971,
+      "out_b_cos_ref": 0.9999953508377075,
+      "out_b_cos_a_ref": 0.9997373223304749,
+      "out_a2_cos_ref": 0.9999954700469971,
+      "lse_a_max_abs": 4.57763671875e-05,
+      "lse_b_max_abs": 4.1961669921875e-05,
+      "lse_a2_max_abs": 4.57763671875e-05,
+      "out_b_vs_a_max_abs": 0.0009765625
+    }
+  ]
+}
