@@ -600,6 +600,7 @@ def main() -> None:
         "env": {
             "B12X_MLA_DSV4_ENABLE_KERNEL": os.environ.get("B12X_MLA_DSV4_ENABLE_KERNEL"),
             "B12X_MLA_FORCE_REFERENCE": os.environ.get("B12X_MLA_FORCE_REFERENCE"),
+            "DSV4_SPARSE_DECODE_HEADS_PER_CTA": os.environ.get("DSV4_SPARSE_DECODE_HEADS_PER_CTA"),
         },
         "calls_per_graph": args.calls_per_graph,
         "results": results,
