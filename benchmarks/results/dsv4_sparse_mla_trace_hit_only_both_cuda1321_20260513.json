@@ -1,0 +1,98 @@
+{
+  "b12x_speedup_vs_v1": 3.2795815209594323,
+  "backend": "both",
+  "backend_results": {
+    "b12x": {
+      "capture_wall_s": 0.016123748999234522,
+      "graph_total": {
+        "mean_us": 3858.2079887390137,
+        "median_us": 3860.5120182037354,
+        "p90_us": 3861.0239028930664
+      },
+      "per_call_median_us": 53.61822247505188
+    },
+    "v1": {
+      "capture_wall_s": 0.0012910200020996854,
+      "graph_total": {
+        "mean_us": 12660.63346862793,
+        "median_us": 12660.863876342773,
+        "p90_us": 12666.624069213867
+      },
+      "per_call_median_us": 175.84533161587186
+    }
+  },
+  "capturing_only": false,
+  "correctness": {
+    "12:none": {
+      "lse_max_abs_v1": 0.0090179443359375,
+      "out_cos_v1": 0.9999949336051941
+    },
+    "16:none": {
+      "lse_max_abs_v1": 0.008819580078125,
+      "out_cos_v1": 0.9999948740005493
+    },
+    "20:none": {
+      "lse_max_abs_v1": 0.00949716567993164,
+      "out_cos_v1": 0.9999948740005493
+    },
+    "24:none": {
+      "lse_max_abs_v1": 0.00960683822631836,
+      "out_cos_v1": 0.9999949336051941
+    },
+    "28:none": {
+      "lse_max_abs_v1": 0.010699748992919922,
+      "out_cos_v1": 0.9999949336051941
+    },
+    "32:none": {
+      "lse_max_abs_v1": 0.009503364562988281,
+      "out_cos_v1": 0.9999950528144836
+    },
+    "40:none": {
+      "lse_max_abs_v1": 0.009725093841552734,
+      "out_cos_v1": 0.9999948740005493
+    },
+    "48:none": {
+      "lse_max_abs_v1": 0.010828495025634766,
+      "out_cos_v1": 0.9999949336051941
+    },
+    "4:none": {
+      "lse_max_abs_v1": 0.008295536041259766,
+      "out_cos_v1": 0.9999949932098389
+    },
+    "56:none": {
+      "lse_max_abs_v1": 0.009579658508300781,
+      "out_cos_v1": 0.9999948740005493
+    },
+    "64:none": {
+      "lse_max_abs_v1": 0.010045528411865234,
+      "out_cos_v1": 0.9999949932098389
+    },
+    "8:none": {
+      "lse_max_abs_v1": 0.00953531265258789,
+      "out_cos_v1": 0.9999948740005493
+    }
+  },
+  "include_compress_ratio_rejects": false,
+  "max_calls": null,
+  "selected_len": 72,
+  "selected_mode_counts": {
+    "none": 72
+  },
+  "sequence_len": 72,
+  "start_index": 0,
+  "trace_path": "/workspace/dsv4-bench/notes/mla-counter-diag-traces-20260512/mla_counter_diag_20260512",
+  "unique_cases": [
+    "64:none",
+    "56:none",
+    "48:none",
+    "40:none",
+    "32:none",
+    "28:none",
+    "24:none",
+    "20:none",
+    "16:none",
+    "12:none",
+    "8:none",
+    "4:none"
+  ]
+}

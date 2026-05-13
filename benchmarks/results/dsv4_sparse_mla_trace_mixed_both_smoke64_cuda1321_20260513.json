@@ -1,0 +1,55 @@
+{
+  "b12x_speedup_vs_v1": 5.6894630897953995,
+  "backend": "both",
+  "backend_results": {
+    "b12x": {
+      "capture_wall_s": 0.023178557999926852,
+      "graph_total": {
+        "mean_us": 12609.802881876627,
+        "median_us": 12614.656448364258,
+        "p90_us": 12617.280006408691
+      },
+      "per_call_median_us": 197.10400700569153
+    },
+    "v1": {
+      "capture_wall_s": 0.001280170999962138,
+      "graph_total": {
+        "mean_us": 71771.1664835612,
+        "median_us": 71770.62225341797,
+        "p90_us": 71778.36608886719
+      },
+      "per_call_median_us": 1121.4159727096558
+    }
+  },
+  "capturing_only": false,
+  "correctness": {
+    "64:cr128": {
+      "lse_max_abs_v1": 0.004107952117919922,
+      "out_cos_v1": 0.9999954104423523
+    },
+    "64:cr4": {
+      "lse_max_abs_v1": 0.0032591819763183594,
+      "out_cos_v1": 0.9999952912330627
+    },
+    "64:none": {
+      "lse_max_abs_v1": 0.010828495025634766,
+      "out_cos_v1": 0.9999948740005493
+    }
+  },
+  "include_compress_ratio_rejects": true,
+  "max_calls": 64,
+  "selected_len": 64,
+  "selected_mode_counts": {
+    "cr128": 29,
+    "cr4": 31,
+    "none": 4
+  },
+  "sequence_len": 1712,
+  "start_index": 0,
+  "trace_path": "/workspace/dsv4-bench/notes/mla-counter-diag-traces-20260512/mla_counter_diag_20260512",
+  "unique_cases": [
+    "64:cr128",
+    "64:cr4",
+    "64:none"
+  ]
+}

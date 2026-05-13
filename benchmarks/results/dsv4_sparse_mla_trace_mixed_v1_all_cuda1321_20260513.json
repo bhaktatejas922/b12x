@@ -1,0 +1,78 @@
+{
+  "backend": "v1",
+  "backend_results": {
+    "v1": {
+      "capture_wall_s": 0.028609597000468057,
+      "graph_total": {
+        "mean_us": 1135040.6087239583,
+        "median_us": 1134927.6123046875,
+        "p90_us": 1135340.087890625
+      },
+      "per_call_median_us": 662.9250071873174
+    }
+  },
+  "capture_wall_s": 0.028609597000468057,
+  "capturing_only": false,
+  "correctness": {},
+  "graph_total": {
+    "mean_us": 1135040.6087239583,
+    "median_us": 1134927.6123046875,
+    "p90_us": 1135340.087890625
+  },
+  "include_compress_ratio_rejects": true,
+  "max_calls": null,
+  "per_call_median_us": 662.9250071873174,
+  "selected_len": 1712,
+  "selected_mode_counts": {
+    "cr128": 800,
+    "cr4": 840,
+    "none": 72
+  },
+  "sequence_len": 1712,
+  "start_index": 0,
+  "trace_path": "/workspace/dsv4-bench/notes/mla-counter-diag-traces-20260512/mla_counter_diag_20260512",
+  "unique_cases": [
+    "64:cr128",
+    "64:cr4",
+    "64:none",
+    "56:cr128",
+    "56:cr4",
+    "56:none",
+    "48:cr128",
+    "48:cr4",
+    "48:none",
+    "40:cr128",
+    "40:cr4",
+    "40:none",
+    "32:cr128",
+    "32:cr4",
+    "32:none",
+    "28:cr128",
+    "28:cr4",
+    "28:none",
+    "24:cr128",
+    "24:cr4",
+    "24:none",
+    "20:cr128",
+    "20:cr4",
+    "20:none",
+    "16:cr128",
+    "16:cr4",
+    "16:none",
+    "15:cr128",
+    "15:cr4",
+    "12:cr128",
+    "12:cr4",
+    "12:none",
+    "8:cr128",
+    "8:cr4",
+    "8:none",
+    "6:cr128",
+    "6:cr4",
+    "4:cr128",
+    "4:cr4",
+    "4:none",
+    "1:cr128",
+    "1:cr4"
+  ]
+}

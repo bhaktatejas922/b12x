@@ -56,15 +56,23 @@ def _mode_name(compress_ratio: int) -> str:
     raise ValueError(f"unsupported {compress_ratio=}")
 
 
-def _load_sequence(path: Path, *, capturing_only: bool) -> list[SequenceItem]:
+def _load_sequence(
+    path: Path,
+    *,
+    capturing_only: bool,
+    include_compress_ratio_rejects: bool,
+) -> list[SequenceItem]:
     files = _trace_files(path)
     if not files:
         raise FileNotFoundError(f"no JSONL trace files under {path}")
     sequence: list[SequenceItem] = []
+    allowed_reasons = {"hit"}
+    if include_compress_ratio_rejects:
+        allowed_reasons.add("reject_compress_ratio")
     with files[0].open() as handle:
         for line_no, line in enumerate(handle, start=1):
             event = json.loads(line)
-            if event.get("reason") != "hit":
+            if event.get("reason") not in allowed_reasons:
                 continue
             if capturing_only and not bool(event.get("capturing", False)):
                 continue
@@ -229,6 +237,15 @@ def main() -> None:
     parser.add_argument("--iters", type=int, default=5)
     parser.add_argument("--seed", type=int, default=20260512)
     parser.add_argument("--all-hits", action="store_true")
+    parser.add_argument(
+        "--include-compress-ratio-rejects",
+        action="store_true",
+        help=(
+            "Replay TARGET_VERIFY reject_compress_ratio records as V1 sparse "
+            "decode CR4/CR128 calls. This models production sparse-decode "
+            "traffic better than the B12X hit-only trace."
+        ),
+    )
     parser.add_argument("--check-correctness", action="store_true")
     parser.add_argument("--start-index", type=int, default=0)
     parser.add_argument("--max-calls", type=int)
@@ -236,15 +253,25 @@ def main() -> None:
     parser.add_argument("--output-json", type=Path)
     args = parser.parse_args()
 
-    sequence = _load_sequence(args.trace_path, capturing_only=not args.all_hits)
+    sequence = _load_sequence(
+        args.trace_path,
+        capturing_only=not args.all_hits,
+        include_compress_ratio_rejects=args.include_compress_ratio_rejects,
+    )
     selected_sequence = sequence[args.start_index :]
     if args.max_calls is not None:
         selected_sequence = selected_sequence[: args.max_calls]
     if not selected_sequence:
         raise ValueError("selected trace slice is empty")
     unique_items = sorted(set(selected_sequence), key=lambda item: (-item[0], item[1]))
+    mode_counts = {
+        mode: sum(1 for _, item_mode in selected_sequence if item_mode == mode)
+        for mode in sorted({mode for _, mode in selected_sequence})
+    }
     print(
-        f"loaded sequence_len={len(sequence)} unique_cases={len(unique_items)}",
+        "loaded "
+        f"sequence_len={len(sequence)} selected_len={len(selected_sequence)} "
+        f"unique_cases={len(unique_items)} mode_counts={mode_counts}",
         file=sys.stderr,
         flush=True,
     )
@@ -292,9 +319,12 @@ def main() -> None:
         "trace_path": str(args.trace_path),
         "backend": args.backend,
         "capturing_only": not args.all_hits,
+        "include_compress_ratio_rejects": args.include_compress_ratio_rejects,
         "sequence_len": len(sequence),
+        "selected_len": len(selected_sequence),
         "start_index": args.start_index,
         "max_calls": args.max_calls,
+        "selected_mode_counts": mode_counts,
         "unique_cases": [f"{rows}:{mode}" for rows, mode in unique_items],
         "backend_results": backend_results,
         "correctness": correctness,

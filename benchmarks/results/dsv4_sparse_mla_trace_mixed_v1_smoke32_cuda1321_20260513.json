@@ -1,0 +1,39 @@
+{
+  "backend": "v1",
+  "backend_results": {
+    "v1": {
+      "capture_wall_s": 0.0083753600010823,
+      "graph_total": {
+        "mean_us": 35703.60438028971,
+        "median_us": 35700.286865234375,
+        "p90_us": 35712.44812011719
+      },
+      "per_call_median_us": 1115.6339645385742
+    }
+  },
+  "capture_wall_s": 0.0083753600010823,
+  "capturing_only": false,
+  "correctness": {},
+  "graph_total": {
+    "mean_us": 35703.60438028971,
+    "median_us": 35700.286865234375,
+    "p90_us": 35712.44812011719
+  },
+  "include_compress_ratio_rejects": true,
+  "max_calls": 32,
+  "per_call_median_us": 1115.6339645385742,
+  "selected_len": 32,
+  "selected_mode_counts": {
+    "cr128": 15,
+    "cr4": 15,
+    "none": 2
+  },
+  "sequence_len": 1712,
+  "start_index": 0,
+  "trace_path": "/workspace/dsv4-bench/notes/mla-counter-diag-traces-20260512/mla_counter_diag_20260512",
+  "unique_cases": [
+    "64:cr128",
+    "64:cr4",
+    "64:none"
+  ]
+}
