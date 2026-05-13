@@ -460,6 +460,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         skip_fc1: bool = False,
         skip_up_fc1: bool = False,
         scatter_last_slice_only: bool = False,
+        export_activation: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -483,6 +484,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         self.skip_fc1 = skip_fc1
         self.skip_up_fc1 = skip_up_fc1
         self.scatter_last_slice_only = scatter_last_slice_only
+        self.export_activation = export_activation
 
     @cute.jit
     def _resident_grid_barrier(
@@ -516,6 +518,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         sfa_ptr: cute.Pointer,
         packed_a_storage: cute.Tensor,  # flat uint8 backing packed_a
         scale_storage: cute.Tensor,     # flat uint8 backing sfa_ptr
+        activation_packed_export: cute.Tensor,
+        activation_scale_storage_export: cute.Tensor,
         barrier_count: cute.Tensor,     # [1] int32 (host-zeroed)
         barrier_epoch: cute.Tensor,     # [1] int32 (host-zeroed)
         b_w13: cute.Tensor,            # [w1_n, K, E] — gated packs [up, gate], relu2 is single FC1
@@ -592,6 +596,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         self.kernel(
             a_input, topk_ids, topk_weights,
             packed_a_storage, scale_storage,
+            activation_packed_export, activation_scale_storage_export,
             barrier_count, barrier_epoch,
             tma_a, gA, tma_sfa, gSFA,
             tma_b_w13, gB_w13, tma_sfb_w13, gSFB_w13,
@@ -617,6 +622,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         topk_weights: cute.Tensor,
         packed_a_storage: cute.Tensor,
         scale_storage: cute.Tensor,
+        activation_packed_export: cute.Tensor,
+        activation_scale_storage_export: cute.Tensor,
         barrier_count: cute.Tensor,
         barrier_epoch: cute.Tensor,
         tma_a: cute.CopyAtom, mA: cute.Tensor,
@@ -857,6 +864,13 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         total_pairs = Int32(topk_ids.shape[0])
         num_topk = total_pairs // num_tokens
         expert_scale_stride = Int32(scale_storage.shape[0]) // num_experts
+        activation_export_experts = Int32(activation_packed_export.shape[2])
+        activation_export_scale_stride = (
+            Int32(activation_scale_storage_export.shape[0]) // activation_export_experts
+        )
+        activation_export_cols = Int32(self.output_tile_count_n * self.tile_shape_mnk[1])
+        activation_export_bytes_per_row = activation_export_cols // Int32(2)
+        activation_export_num_k_tiles = (activation_export_cols + Int32(63)) // Int32(64)
         num_global_experts = Int32(global_to_local_expert.shape[0])
         flat_tid = Int32(bidz) * Int32(self.threads_per_cta) + Int32(tidx)
         flat_stride = Int32(gdim_z) * Int32(self.threads_per_cta)
@@ -1819,6 +1833,40 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                                 + inner_k_idx
                             )
                             st_shared_u8(sfa_base_addr + sf_raw_idx, scale_byte)
+                            if cutlass.const_expr(self.export_activation):
+                                actual_row = tile_m_base + rows_offset + local_row
+                                export_row = token_map[local_expert_idx, actual_row].to(Int32)
+                                export_expert_idx = weight_expert_idx
+                                activation_sf_idx = (
+                                    intermediate_slice
+                                    * Int32(self.tile_shape_mnk[1] // 16)
+                                    + Int32(fc2_k_chunk * (self.tile_shape_mnk[2] // 16))
+                                    + sf_block
+                                )
+                                if (
+                                    export_expert_idx < activation_export_experts
+                                    and export_row < Int32(activation_packed_export.shape[0])
+                                ):
+                                    for byte_idx in cutlass.range_constexpr(8):
+                                        byte_val = Uint8(
+                                            (packed64 >> Uint64(byte_idx * 8)) & Uint64(0xFF)
+                                        )
+                                        activation_packed_export[
+                                            export_row,
+                                            activation_sf_idx * Int32(8) + Int32(byte_idx),
+                                            export_expert_idx,
+                                        ] = byte_val
+                                    activation_scale_offset = (
+                                        export_expert_idx * activation_export_scale_stride
+                                        + (export_row // Int32(32 * 4))
+                                        * activation_export_num_k_tiles
+                                        * Int32(32 * 4 * 4)
+                                        + (activation_sf_idx // Int32(4)) * Int32(32 * 4 * 4)
+                                        + (export_row % Int32(32)) * Int32(4 * 4)
+                                        + ((export_row % Int32(32 * 4)) // Int32(32)) * Int32(4)
+                                        + (activation_sf_idx % Int32(4))
+                                    )
+                                    activation_scale_storage_export[activation_scale_offset] = scale_byte
                             quant_idx += Int32(self.num_mma_warps * self.num_threads_per_warp)
 
                     cute.arch.fence_proxy("async.shared", space="cta")

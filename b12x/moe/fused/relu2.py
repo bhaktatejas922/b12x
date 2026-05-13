@@ -69,6 +69,7 @@ class MoEStaticKernelRelu2(MoEStaticKernelBackend):
         skip_fc1: bool = False,
         skip_up_fc1: bool = False,
         scatter_last_slice_only: bool = False,
+        export_activation: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -91,6 +92,7 @@ class MoEStaticKernelRelu2(MoEStaticKernelBackend):
             skip_fc1=skip_fc1,
             skip_up_fc1=skip_up_fc1,
             scatter_last_slice_only=scatter_last_slice_only,
+            export_activation=export_activation,
         )
 
 

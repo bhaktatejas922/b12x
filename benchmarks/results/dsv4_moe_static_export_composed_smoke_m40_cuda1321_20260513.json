@@ -1,0 +1,115 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "active_experts": 16,
+    "alpha": 1.0,
+    "batch_sizes": [
+      40
+    ],
+    "block_scale": 0.25,
+    "direct_max_m": 8,
+    "experts": 256,
+    "fc2_tile_mn": [
+      64,
+      128
+    ],
+    "flush_l2": false,
+    "hidden": 4096,
+    "include_static_export_composed": true,
+    "intermediate_tp": 512,
+    "iters": 5,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 2048.0,
+    "min_composed_vs_full_speedup": 1.1,
+    "min_phase2_vs_full_speedup": 1.15,
+    "output": "benchmarks/results/dsv4_moe_static_export_composed_smoke_m40_cuda1321_20260513.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "active_pool",
+    "routing_tile_tokens": 4,
+    "scatter_threads": 256,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_static_export_composed_smoke_m40_cuda1321_20260513.tsv",
+    "warmup": 1,
+    "weight_scale": 0.25
+  },
+  "benchmark": "dsv4_moe_fc2_grouped_dense_phase2_gate",
+  "notes": "This measures grouped dense FP4 FC2 plus either one routed atomic scatter or a token-output-owned route reduction. It still writes the FC2 down_out tensor to global memory, so owner_phase2 is a stepping-stone gate for a fused FC2+route-reduce kernel rather than a production candidate by itself. It excludes FC1 activation materialization, so it must beat the full fused MoE incumbent by a large margin before any production split is justified. With --include-static-export-composed, it additionally times the benchmark-only static FC1+SiLU activation export followed by dense FC2 and owner reduction against the same full MoE case.",
+  "rows": [
+    {
+      "active_experts": 16,
+      "composed_correctness": {
+        "cosine": 0.005671144928783178,
+        "finite": true,
+        "max_abs": 21056.0,
+        "mean_abs": 2838.017333984375,
+        "passed": false,
+        "rmse": 3611.620361328125
+      },
+      "composed_export_owner": {
+        "median_us": 53.727999329566956,
+        "min_us": 52.83199995756149,
+        "p90_us": 57.920001447200775
+      },
+      "composed_promotion_candidate": false,
+      "composed_vs_full_speedup": 1.1357951118044722,
+      "dense_plus_owner_us": 19.807999953627586,
+      "dense_plus_scatter_us": 23.296000435948372,
+      "full_moe": {
+        "median_us": 61.02399900555611,
+        "min_us": 59.808000922203064,
+        "p90_us": 64.64000046253204
+      },
+      "grouped_fc2_only": {
+        "median_us": 10.304000228643417,
+        "min_us": 9.952000342309475,
+        "p90_us": 10.912000201642513
+      },
+      "grouped_fc2_owner": {
+        "median_us": 17.023999243974686,
+        "min_us": 16.00000075995922,
+        "p90_us": 18.49599927663803
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 20.160000771284103,
+        "min_us": 19.071999937295914,
+        "p90_us": 26.048000901937485
+      },
+      "max_rows_per_expert": 15,
+      "owner_correctness": {
+        "cosine": 1.0,
+        "finite": true,
+        "max_abs": 0.0078125,
+        "mean_abs": 1.1196939198043765e-07,
+        "passed": true,
+        "rmse": 2.7541320378077216e-05
+      },
+      "owner_phase2_vs_atomic_phase2_speedup": 1.1842106242115433,
+      "owner_phase2_vs_full_speedup": 3.5845865669404544,
+      "owner_promotion_candidate": true,
+      "phase2_vs_full_speedup": 3.0269839618497767,
+      "promotion_candidate": true,
+      "routed_owner_only": {
+        "median_us": 9.503999724984169,
+        "min_us": 8.448000065982342,
+        "p90_us": 10.944000445306301
+      },
+      "routed_scatter_only": {
+        "median_us": 12.992000207304955,
+        "min_us": 11.96799986064434,
+        "p90_us": 13.535999692976475
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999918937683105,
+        "finite": true,
+        "max_abs": 0.125,
+        "mean_abs": 0.0036701790522783995,
+        "passed": true,
+        "rmse": 0.00661630230024457
+      },
+      "tokens": 40
+    }
+  ]
+}

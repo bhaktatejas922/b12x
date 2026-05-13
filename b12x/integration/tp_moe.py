@@ -2379,6 +2379,16 @@ def _get_static_kernel(
         and _env_flag("B12X_STATIC_SCATTER_LAST_SLICE_ONLY", default=False)
         and _env_flag("B12X_BENCHMARK_UNSAFE_SCATTER_LAST_SLICE_ONLY", default=False)
     )
+    export_activation = (
+        quant_mode != "w4a16"
+        and _env_flag("B12X_STATIC_EXPORT_ACTIVATION", default=False)
+        and _env_flag("B12X_BENCHMARK_UNSAFE_EXPORT_ACTIVATION", default=False)
+    )
+    export_activation_experts = state_E
+    if export_activation:
+        export_activation_experts = int(os.environ.get("B12X_STATIC_EXPORT_EXPERTS", str(state_E)))
+        if export_activation_experts <= 0 or export_activation_experts > state_E:
+            raise ValueError("B12X_STATIC_EXPORT_EXPERTS must be in [1, state_E]")
     force_share_gated_smem = quant_mode != "w4a16" and _env_flag(
         "B12X_STATIC_SHARE_GATED_SMEM",
         default=False,
@@ -2405,6 +2415,7 @@ def _get_static_kernel(
         assume_hot_routes, force_share_gated_smem, mma_register_requirement,
         exact_mma_m_tiles, skip_fc2, skip_activation_quant, skip_fc1, skip_up_fc1,
         scatter_last_slice_only,
+        export_activation, export_activation_experts,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -2443,6 +2454,7 @@ def _get_static_kernel(
         skip_fc1=skip_fc1,
         skip_up_fc1=skip_up_fc1,
         scatter_last_slice_only=scatter_last_slice_only,
+        export_activation=export_activation,
     )
     kernel = activation_spec.make_static_kernel(
         **kernel_kwargs,
@@ -2451,6 +2463,7 @@ def _get_static_kernel(
 
     rows_pad_k = align_up(max_rows, 128)
     cols_pad_k = align_up(k // _NVFP4_BLOCK_SIZE, 4)
+    activation_cols_pad_k = align_up(n // _NVFP4_BLOCK_SIZE, 4)
 
     a_input_fake = cute.runtime.make_fake_compact_tensor(
         a_dtype, (m, k), stride_order=(1, 0), assumed_align=16,
@@ -2475,6 +2488,17 @@ def _get_static_kernel(
     )
     scale_storage_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Uint8, (state_E * rows_pad_k * cols_pad_k,), assumed_align=16,
+    )
+    activation_packed_export_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Uint8,
+        (max_rows, n // 2, export_activation_experts),
+        stride_order=(2, 1, 0),
+        assumed_align=16,
+    )
+    activation_scale_storage_export_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Uint8,
+        (export_activation_experts * rows_pad_k * activation_cols_pad_k,),
+        assumed_align=16,
     )
     barrier_count_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32, (1,), assumed_align=4,
@@ -2533,6 +2557,7 @@ def _get_static_kernel(
         a_input_fake, topk_ids_fake, topk_weights_fake,
         packed_a_fake, sfa_fake,
         packed_a_storage_fake, scale_storage_fake,
+        activation_packed_export_fake, activation_scale_storage_export_fake,
         barrier_count_fake, barrier_epoch_fake,
         b_w13_fake, sfb_w13_fake,
         b_down_fake, sfb_down_fake,
@@ -3344,6 +3369,7 @@ def _launch_exact_relu2_bs1_nemotron(
         a, flat_ids, flat_weights,
         resolved.packed_a_view, resolved.sfa_ptr,
         resolved.packed_a_flat, resolved.scale_flat,
+        resolved.packed_a_view, resolved.scale_flat,
         resolved.barrier_count, resolved.barrier_epoch,
         launcher.weights.w13_fp4, launcher.weights.sfb_w13_ptr,
         launcher.weights.down_fp4, launcher.weights.sfb_down_ptr,
@@ -3375,6 +3401,7 @@ def _launch_exact_silu_dsv4_decode(
     fast_math: bool,
     flat_ids: torch.Tensor | None = None,
     flat_weights: torch.Tensor | None = None,
+    activation_export: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Exact DSv4 SiLU decode dispatch over the compact NVFP4 microkernel.
 
@@ -3475,6 +3502,7 @@ def _launch_exact_silu_dsv4_decode(
         share_input_across_experts=(a1_gscale.numel() == 1),
         share_expert_scales=(a1_gscale.numel() == 1 and a2_gscale.numel() == 1),
         activation="silu",
+        activation_export=activation_export,
     )
     return scatter_output
 
@@ -3577,6 +3605,7 @@ def _launch_compact_static(
     share_expert_scales: bool = False,
     activation: str = "silu",
     quant_mode: str = "nvfp4",
+    activation_export: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     global _MICRO_DIRECT_LAUNCH_HITS
     global _MICRO_DIRECT_LAUNCH_REJECTS
@@ -3586,9 +3615,13 @@ def _launch_compact_static(
     quant_mode = _normalize_quant_mode(quant_mode)
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     micro_cls = activation_spec.micro_kernel_cls
-    use_micro_direct = quant_mode in {"nvfp4", "w4a16"} and micro_cls.is_supported(
-        m=m, k=k, n=n, num_topk=num_topk,
-        weight_E=weight_E,
+    use_micro_direct = (
+        activation_export is None
+        and quant_mode in {"nvfp4", "w4a16"}
+        and micro_cls.is_supported(
+            m=m, k=k, n=n, num_topk=num_topk,
+            weight_E=weight_E,
+        )
     )
     use_w4a16_micro_compact = False
     if use_micro_direct:
@@ -3693,10 +3726,49 @@ def _launch_compact_static(
     )
     launch_ids = flat_ids
     _prepare_workspace_for_launch(workspace)
+    activation_packed_export = workspace.packed_a_view
+    activation_scale_storage_export = workspace.scale_flat
+    if activation_export is not None:
+        activation_packed_export, activation_scale_storage_export = activation_export
+        expected_packed_shape = (workspace.max_rows, n // 2)
+        if activation_packed_export.dtype != torch.uint8:
+            raise ValueError(
+                "activation_export packed tensor must have dtype torch.uint8, "
+                f"got {activation_packed_export.dtype}"
+            )
+        if activation_packed_export.device != a.device:
+            raise ValueError(
+                "activation_export packed tensor must be on the input device, "
+                f"got {activation_packed_export.device} vs {a.device}"
+            )
+        if (
+            activation_packed_export.ndim != 3
+            or tuple(activation_packed_export.shape[:2]) != expected_packed_shape
+        ):
+            raise ValueError(
+                "activation_export packed tensor must have shape "
+                f"({workspace.max_rows}, {n // 2}, export_experts), got "
+                f"{tuple(activation_packed_export.shape)}"
+            )
+        if not activation_packed_export.is_contiguous():
+            raise ValueError("activation_export packed tensor must be contiguous")
+        if activation_scale_storage_export.dtype != torch.uint8:
+            raise ValueError(
+                "activation_export scale tensor must have dtype torch.uint8, "
+                f"got {activation_scale_storage_export.dtype}"
+            )
+        if activation_scale_storage_export.device != a.device:
+            raise ValueError(
+                "activation_export scale tensor must be on the input device, "
+                f"got {activation_scale_storage_export.device} vs {a.device}"
+            )
+        if not activation_scale_storage_export.is_contiguous():
+            raise ValueError("activation_export scale tensor must be contiguous")
     compiled(
         a, launch_ids, flat_weights,
         workspace.packed_a_view, workspace.sfa_ptr,
         workspace.packed_a_flat, workspace.scale_flat,
+        activation_packed_export, activation_scale_storage_export,
         workspace.barrier_count, workspace.barrier_epoch,
         weights.w13_fp4, weights.sfb_w13_ptr,
         weights.down_fp4, weights.sfb_down_ptr,
@@ -3729,6 +3801,7 @@ def b12x_moe_fp4(
     fast_math: bool | None = None,
     activation: str = "silu",
     quant_mode: str | None = None,
+    activation_export: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """MoE with shape-selected fused static or dynamic kernels.
 
@@ -3739,6 +3812,14 @@ def b12x_moe_fp4(
     _assert_reciprocal_input_scale_contract(input_scales_are_reciprocal)
     quant_mode_arg = quant_mode
     quant_mode = _normalize_quant_mode(quant_mode_arg)
+    if activation_export is not None:
+        if quant_mode != "nvfp4":
+            raise ValueError("activation_export is only supported for nvfp4 static MoE")
+        if not _env_flag("B12X_BENCHMARK_UNSAFE_EXPORT_ACTIVATION", default=False):
+            raise ValueError(
+                "activation_export is benchmark-only; set "
+                "B12X_BENCHMARK_UNSAFE_EXPORT_ACTIVATION=1 explicitly"
+            )
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     m, k = a.shape
     E = w1_fp4.shape[0]
@@ -3804,6 +3885,7 @@ def b12x_moe_fp4(
             input_scales_are_reciprocal=input_scales_are_reciprocal,
             input_scales_static=effective_input_scales_static,
             fast_math=fast_math,
+            activation_export=activation_export,
         )
     if _is_exact_relu2_bs1_nemotron_case(
         activation=activation,
@@ -3864,6 +3946,8 @@ def b12x_moe_fp4(
         quant_mode=quant_mode,
     )
     if impl == "dynamic" and m > plan.max_tokens_per_launch:
+        if activation_export is not None:
+            raise ValueError("activation_export cannot be used with chunked dynamic MoE launches")
         if not workspace_policy.can_chunk:
             raise ValueError(
                 "chunked requests require a TPMoEWorkspacePool; "
@@ -3895,6 +3979,8 @@ def b12x_moe_fp4(
                 quant_mode=quant_mode,
             )
         return chunk_output
+    if activation_export is not None and impl != "static":
+        raise ValueError("activation_export requires the static compact MoE backend")
 
     s = _resolve_workspace(
         workspace,
@@ -4013,6 +4099,7 @@ def b12x_moe_fp4(
             ),
             activation=activation,
             quant_mode=quant_mode,
+            activation_export=activation_export,
         )
     return scatter_output
 
