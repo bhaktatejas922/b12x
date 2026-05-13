@@ -1,0 +1,275 @@
+{
+  "args": {
+    "activation_scale": 0.5,
+    "active_experts": 16,
+    "alpha": 1.0,
+    "batch_sizes": [
+      40,
+      48,
+      56,
+      64
+    ],
+    "block_scale": 0.25,
+    "direct_max_m": 8,
+    "experts": 256,
+    "fc2_tile_mn": [
+      64,
+      128
+    ],
+    "flush_l2": false,
+    "hidden": 4096,
+    "intermediate_tp": 512,
+    "iters": 30,
+    "l2_flush_bytes": 0,
+    "max_abs_threshold": 512.0,
+    "min_phase2_vs_full_speedup": 1.15,
+    "output": "benchmarks/results/dsv4_moe_fc2_grouped_dense_active16_m40_m64_cuda1321_20260513.json",
+    "routing_active_experts": 16,
+    "routing_hash_delta": 17,
+    "routing_hash_stride": 131,
+    "routing_pattern": "active_pool",
+    "routing_tile_tokens": 4,
+    "scatter_threads": 256,
+    "seed": 20260512,
+    "topk": 6,
+    "tsv_output": "benchmarks/results/dsv4_moe_fc2_grouped_dense_active16_m40_m64_cuda1321_20260513.tsv",
+    "warmup": 5,
+    "weight_scale": 0.25
+  },
+  "benchmark": "dsv4_moe_fc2_grouped_dense_phase2_gate",
+  "notes": "This measures grouped dense FP4 FC2 plus either one routed atomic scatter or a token-output-owned route reduction. It still writes the FC2 down_out tensor to global memory, so owner_phase2 is a stepping-stone gate for a fused FC2+route-reduce kernel rather than a production candidate by itself. It excludes FC1 activation materialization, so it must beat the full fused MoE incumbent by a large margin before any production split is justified.",
+  "rows": [
+    {
+      "active_experts": 16,
+      "dense_plus_owner_us": 18.52799952030182,
+      "dense_plus_scatter_us": 22.27199962362647,
+      "full_moe": {
+        "median_us": 60.99199876189232,
+        "min_us": 60.19200012087822,
+        "p90_us": 61.02399900555611
+      },
+      "grouped_fc2_only": {
+        "median_us": 9.343999903649092,
+        "min_us": 8.48000030964613,
+        "p90_us": 10.688000358641148
+      },
+      "grouped_fc2_owner": {
+        "median_us": 17.583999782800674,
+        "min_us": 15.936000272631645,
+        "p90_us": 18.079999834299088
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 20.06400004029274,
+        "min_us": 18.94400082528591,
+        "p90_us": 20.22399939596653
+      },
+      "max_rows_per_expert": 15,
+      "owner_correctness": {
+        "cosine": 1.0,
+        "finite": true,
+        "max_abs": 0.015625,
+        "mean_abs": 1.0249514303950491e-07,
+        "passed": true,
+        "rmse": 3.867881605401635e-05
+      },
+      "owner_phase2_vs_atomic_phase2_speedup": 1.1410373230280526,
+      "owner_phase2_vs_full_speedup": 3.4686077977292764,
+      "owner_promotion_candidate": true,
+      "phase2_vs_full_speedup": 3.039872340480838,
+      "promotion_candidate": true,
+      "routed_owner_only": {
+        "median_us": 9.183999616652727,
+        "min_us": 8.00000037997961,
+        "p90_us": 10.015999898314476
+      },
+      "routed_scatter_only": {
+        "median_us": 12.927999719977379,
+        "min_us": 11.839999817311764,
+        "p90_us": 13.151999562978745
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999920725822449,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.00372691685333848,
+        "passed": true,
+        "rmse": 0.006683590821921825
+      },
+      "tokens": 40
+    },
+    {
+      "active_experts": 16,
+      "dense_plus_owner_us": 20.720000378787518,
+      "dense_plus_scatter_us": 25.295999832451344,
+      "full_moe": {
+        "median_us": 64.2399974167347,
+        "min_us": 63.040003180503845,
+        "p90_us": 65.11999666690826
+      },
+      "grouped_fc2_only": {
+        "median_us": 10.096000041812658,
+        "min_us": 8.895999751985073,
+        "p90_us": 10.71999967098236
+      },
+      "grouped_fc2_owner": {
+        "median_us": 18.015999346971512,
+        "min_us": 15.968000516295433,
+        "p90_us": 18.079999834299088
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 22.95999974012375,
+        "min_us": 22.112000733613968,
+        "p90_us": 24.159999564290047
+      },
+      "max_rows_per_expert": 18,
+      "owner_correctness": {
+        "cosine": 1.0,
+        "finite": true,
+        "max_abs": 0.015625,
+        "mean_abs": 8.386776784163885e-08,
+        "passed": true,
+        "rmse": 3.526124419295229e-05
+      },
+      "owner_phase2_vs_atomic_phase2_speedup": 1.2744227671157928,
+      "owner_phase2_vs_full_speedup": 3.565719346428231,
+      "owner_promotion_candidate": true,
+      "phase2_vs_full_speedup": 2.7979093268225124,
+      "promotion_candidate": true,
+      "routed_owner_only": {
+        "median_us": 10.62400033697486,
+        "min_us": 8.25599953532219,
+        "p90_us": 10.944000445306301
+      },
+      "routed_scatter_only": {
+        "median_us": 15.199999790638685,
+        "min_us": 13.919999822974205,
+        "p90_us": 16.00000075995922
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999922513961792,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.003697367385029793,
+        "passed": true,
+        "rmse": 0.006599280517548323
+      },
+      "tokens": 48
+    },
+    {
+      "active_experts": 16,
+      "dense_plus_owner_us": 20.432000048458576,
+      "dense_plus_scatter_us": 26.33600030094385,
+      "full_moe": {
+        "median_us": 65.11999666690826,
+        "min_us": 64.15999680757523,
+        "p90_us": 65.11999666690826
+      },
+      "grouped_fc2_only": {
+        "median_us": 10.367999784648418,
+        "min_us": 8.799999952316284,
+        "p90_us": 10.751999914646149
+      },
+      "grouped_fc2_owner": {
+        "median_us": 18.015999346971512,
+        "min_us": 16.736000776290894,
+        "p90_us": 18.144000321626663
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 24.159999564290047,
+        "min_us": 22.112000733613968,
+        "p90_us": 24.89599958062172
+      },
+      "max_rows_per_expert": 21,
+      "owner_correctness": {
+        "cosine": 1.0,
+        "finite": true,
+        "max_abs": 0.015625,
+        "mean_abs": 9.80113128434823e-08,
+        "passed": true,
+        "rmse": 3.393642691662535e-05
+      },
+      "owner_phase2_vs_atomic_phase2_speedup": 1.3410302198057829,
+      "owner_phase2_vs_full_speedup": 3.6145647772714273,
+      "owner_promotion_candidate": true,
+      "phase2_vs_full_speedup": 2.695364149060648,
+      "promotion_candidate": true,
+      "routed_owner_only": {
+        "median_us": 10.064000263810158,
+        "min_us": 8.352000266313553,
+        "p90_us": 10.847999714314938
+      },
+      "routed_scatter_only": {
+        "median_us": 15.968000516295433,
+        "min_us": 14.720000326633453,
+        "p90_us": 16.672000288963318
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999924302101135,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.003568782936781645,
+        "passed": true,
+        "rmse": 0.006385480985045433
+      },
+      "tokens": 56
+    },
+    {
+      "active_experts": 16,
+      "dense_plus_owner_us": 20.97600046545267,
+      "dense_plus_scatter_us": 28.70399970561266,
+      "full_moe": {
+        "median_us": 67.1359971165657,
+        "min_us": 66.39999896287918,
+        "p90_us": 67.16799736022949
+      },
+      "grouped_fc2_only": {
+        "median_us": 10.688000358641148,
+        "min_us": 9.664000011980534,
+        "p90_us": 10.975999757647514
+      },
+      "grouped_fc2_owner": {
+        "median_us": 18.015999346971512,
+        "min_us": 17.27999933063984,
+        "p90_us": 18.912000581622124
+      },
+      "grouped_fc2_scatter": {
+        "median_us": 26.208000257611275,
+        "min_us": 25.119999423623085,
+        "p90_us": 26.944000273942947
+      },
+      "max_rows_per_expert": 24,
+      "owner_correctness": {
+        "cosine": 0.9999998807907104,
+        "finite": true,
+        "max_abs": 0.015625,
+        "mean_abs": 1.6764012400471984e-07,
+        "passed": true,
+        "rmse": 4.6422490413533524e-05
+      },
+      "owner_phase2_vs_atomic_phase2_speedup": 1.4547069942038402,
+      "owner_phase2_vs_full_speedup": 3.7264653391459666,
+      "owner_promotion_candidate": true,
+      "phase2_vs_full_speedup": 2.5616604264595964,
+      "promotion_candidate": true,
+      "routed_owner_only": {
+        "median_us": 10.288000106811523,
+        "min_us": 8.832000195980072,
+        "p90_us": 10.944000445306301
+      },
+      "routed_scatter_only": {
+        "median_us": 18.015999346971512,
+        "min_us": 16.863999888300896,
+        "p90_us": 18.751999363303185
+      },
+      "scatter_correctness": {
+        "cosine": 0.9999924898147583,
+        "finite": true,
+        "max_abs": 0.0625,
+        "mean_abs": 0.003618769347667694,
+        "passed": true,
+        "rmse": 0.00653490424156189
+      },
+      "tokens": 64
+    }
+  ]
+}
