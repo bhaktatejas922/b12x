@@ -2492,7 +2492,7 @@ def _get_static_kernel(
     activation_packed_export_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Uint8,
         (max_rows, n // 2, export_activation_experts),
-        stride_order=(2, 1, 0),
+        stride_order=(1, 0, 2),
         assumed_align=16,
     )
     activation_scale_storage_export_fake = cute.runtime.make_fake_compact_tensor(
@@ -3750,8 +3750,6 @@ def _launch_compact_static(
                 f"({workspace.max_rows}, {n // 2}, export_experts), got "
                 f"{tuple(activation_packed_export.shape)}"
             )
-        if not activation_packed_export.is_contiguous():
-            raise ValueError("activation_export packed tensor must be contiguous")
         if activation_scale_storage_export.dtype != torch.uint8:
             raise ValueError(
                 "activation_export scale tensor must have dtype torch.uint8, "

@@ -1,0 +1,22 @@
+{
+  "a_stride": [
+    256,
+    1,
+    3840
+  ],
+  "benchmark": "dense_gemm_grouped_vs_per_group_layoutfix",
+  "cos_max": 1.0000001192092896,
+  "cos_min": 0.9999998807907104,
+  "groups": 16,
+  "k": 512,
+  "m": 15,
+  "max_abs": 0.0,
+  "mean_abs_max": 0.0,
+  "n": 4096,
+  "out_stride": [
+    4096,
+    1,
+    61440
+  ],
+  "passed": true
+}

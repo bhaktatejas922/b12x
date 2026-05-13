@@ -116,11 +116,17 @@ def _fp4_encode_nibbles(values: torch.Tensor) -> torch.Tensor:
 
 
 def pack_grouped_fp4_values(values: torch.Tensor) -> torch.Tensor:
-    """Pack grouped FP4 values `[G, R, C]` into uint8 `[R, C/2, G]`."""
+    """Pack grouped FP4 values `[G, R, C]` into uint8 `[R, C/2, G]`.
+
+    The returned logical view keeps expert/group as the slowest physical
+    dimension, matching the B12X dense GEMM wrapper's compact `[M, K, L]`
+    layout. Do not call `.contiguous()` before passing it to `dense_gemm` for
+    `G > 1`; that would move the group axis fastest and change the ABI.
+    """
     nibbles = _fp4_encode_nibbles(values)
     packed = nibbles.view(values.shape[0], values.shape[1], values.shape[2] // 2, 2)
     packed = packed[..., 0] | (packed[..., 1] << 4)
-    return packed.permute(1, 2, 0).contiguous()
+    return packed.contiguous().permute(1, 2, 0)
 
 
 def quantize_grouped_nvfp4_torch(

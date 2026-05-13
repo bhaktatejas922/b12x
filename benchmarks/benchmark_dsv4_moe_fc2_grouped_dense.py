@@ -61,6 +61,28 @@ def _to_cute_tensor(x: torch.Tensor, dtype) -> cute.Tensor:
     return tensor
 
 
+def _empty_grouped_view(
+    rows: int,
+    cols: int,
+    groups: int,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    return torch.empty((groups, rows, cols), dtype=dtype, device=device).permute(1, 2, 0)
+
+
+def _zeros_grouped_view(
+    rows: int,
+    cols: int,
+    groups: int,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    return torch.zeros((groups, rows, cols), dtype=dtype, device=device).permute(1, 2, 0)
+
+
 @contextlib.contextmanager
 def _env(name: str, value: str):
     old = os.environ.get(name)
@@ -115,6 +137,7 @@ class Row:
     composed_vs_full_speedup: float | None = None
     composed_correctness: Correctness | None = None
     composed_promotion_candidate: bool = False
+    static_export_debug: dict[str, object] | None = None
 
 
 def _summarize(values: list[float]) -> Timing:
@@ -536,6 +559,219 @@ def _output_correctness(
     )
 
 
+def _make_local_input_source(
+    x: torch.Tensor,
+    row_counts: torch.Tensor,
+    token_map: torch.Tensor,
+) -> torch.Tensor:
+    active_experts = int(row_counts.numel())
+    max_rows = int(row_counts.max().item()) if active_experts else 0
+    source = torch.zeros(
+        (active_experts, max_rows, x.shape[1]),
+        dtype=x.dtype,
+        device=x.device,
+    )
+    for expert_idx in range(active_experts):
+        rows = int(row_counts[expert_idx].item())
+        if rows <= 0:
+            continue
+        tokens = token_map[expert_idx, :rows].to(torch.long)
+        source[expert_idx, :rows] = x.index_select(0, tokens)
+    return source
+
+
+def _make_token_major_export(
+    local_packed: torch.Tensor,
+    row_counts: torch.Tensor,
+    token_map: torch.Tensor,
+    *,
+    tokens: int,
+) -> torch.Tensor:
+    export = _zeros_grouped_view(
+        tokens,
+        local_packed.shape[1],
+        local_packed.shape[2],
+        dtype=local_packed.dtype,
+        device=local_packed.device,
+    )
+    for expert_idx in range(int(row_counts.numel())):
+        rows = int(row_counts[expert_idx].item())
+        if rows <= 0:
+            continue
+        token_idx = token_map[expert_idx, :rows].to(torch.long)
+        export[token_idx, :, expert_idx] = local_packed[:rows, :, expert_idx]
+    return export
+
+
+def _packed_export_mismatch(
+    ref: torch.Tensor,
+    got: torch.Tensor,
+    route_experts: torch.Tensor,
+) -> dict[str, object]:
+    if ref.shape != got.shape:
+        return {
+            "shape_match": False,
+            "ref_shape": list(ref.shape),
+            "got_shape": list(got.shape),
+        }
+    tokens, packed_cols, _ = ref.shape
+    total = 0
+    mismatches = 0
+    first_mismatch: dict[str, int] | None = None
+    for token_idx in range(tokens):
+        experts = route_experts[token_idx].detach().cpu().tolist()
+        for expert_idx_raw in experts:
+            expert_idx = int(expert_idx_raw)
+            ref_row = ref[token_idx, :, expert_idx]
+            got_row = got[token_idx, :, expert_idx]
+            neq = ref_row != got_row
+            count = int(neq.sum().item())
+            if count and first_mismatch is None:
+                col = int(torch.nonzero(neq, as_tuple=False)[0].item())
+                first_mismatch = {
+                    "token": token_idx,
+                    "expert": expert_idx,
+                    "packed_col": col,
+                    "ref_byte": int(ref_row[col].item()),
+                    "got_byte": int(got_row[col].item()),
+                }
+            mismatches += count
+            total += packed_cols
+    return {
+        "shape_match": True,
+        "mismatched_bytes": mismatches,
+        "total_compared_bytes": total,
+        "mismatch_rate": (float(mismatches) / float(total)) if total else 0.0,
+        "first_mismatch": first_mismatch,
+    }
+
+
+def _static_export_reference_debug(
+    *,
+    case,
+    args: argparse.Namespace,
+    tokens: int,
+    max_rows: int,
+    row_counts: torch.Tensor,
+    token_map: torch.Tensor,
+    token_weights: torch.Tensor,
+    route_experts: torch.Tensor,
+    active_ids: torch.Tensor,
+    w2_fp4_compact: torch.Tensor,
+    w2_scale_compact: torch.Tensor,
+    activation_packed: torch.Tensor,
+    full_output: torch.Tensor,
+    scatter_compiled,
+    alpha: torch.Tensor,
+) -> dict[str, object]:
+    local_input = _make_local_input_source(case.x, row_counts, token_map)
+    input_gscale = torch.ones(int(row_counts.numel()), dtype=torch.float32, device=case.x.device)
+    input_fp4, input_sf = quantize_grouped_nvfp4_torch(
+        local_input,
+        row_counts,
+        input_gscale,
+    )
+    w13_fp4_compact = case.w1_fp4.index_select(0, active_ids).permute(1, 2, 0)
+    w13_scale_storage = case.w1_blockscale.index_select(0, active_ids).contiguous()
+    w13_scale_compact = as_grouped_scale_view(
+        w13_scale_storage.view(torch.uint8),
+        2 * DSV4_INTERMEDIATE_TP,
+        DSV4_HIDDEN,
+    )
+    fc1_out = _empty_grouped_view(
+        max_rows,
+        2 * DSV4_INTERMEDIATE_TP,
+        args.active_experts,
+        dtype=torch.bfloat16,
+        device=case.x.device,
+    )
+    dense_gemm(
+        (input_fp4, input_sf),
+        (w13_fp4_compact, w13_scale_compact),
+        out=fc1_out,
+        alpha=alpha,
+        ab_dtype="float4_e2m1fn",
+        sf_dtype="float8_e4m3fn",
+        c_dtype="bfloat16",
+        sf_vec_size=16,
+        mma_tiler_mn=tuple(args.fc2_tile_mn),
+    )
+    first_half = fc1_out[:, :DSV4_INTERMEDIATE_TP, :].permute(2, 0, 1).contiguous()
+    second_half = fc1_out[:, DSV4_INTERMEDIATE_TP:, :].permute(2, 0, 1).contiguous()
+
+    def run_activation_reference(up: torch.Tensor, gate: torch.Tensor) -> tuple[Correctness, dict[str, object]]:
+        activated = (F.silu(gate.float()) * up.float()).to(torch.bfloat16)
+        local_activation_fp4, local_activation_sf = quantize_grouped_nvfp4_torch(
+            activated,
+            row_counts,
+            input_gscale,
+        )
+        ref_down_out = _empty_grouped_view(
+            max_rows,
+            DSV4_HIDDEN,
+            args.active_experts,
+            dtype=torch.bfloat16,
+            device=case.x.device,
+        )
+        ref_scatter_out = torch.empty_like(full_output)
+        dense_gemm(
+            (local_activation_fp4, local_activation_sf),
+            (w2_fp4_compact, w2_scale_compact),
+            out=ref_down_out,
+            alpha=alpha,
+            ab_dtype="float4_e2m1fn",
+            sf_dtype="float8_e4m3fn",
+            c_dtype="bfloat16",
+            sf_vec_size=16,
+            mma_tiler_mn=tuple(args.fc2_tile_mn),
+        )
+        ref_scatter_out.zero_()
+        scatter_compiled(
+            _to_cute_tensor(ref_down_out, cutlass.BFloat16),
+            _to_cute_tensor(row_counts, cutlass.Int32),
+            _to_cute_tensor(token_map, cutlass.Int32),
+            _to_cute_tensor(token_weights, cutlass.Float32),
+            _to_cute_tensor(ref_scatter_out, cutlass.BFloat16),
+            current_cuda_stream(),
+        )
+        torch.cuda.synchronize()
+        ref_correctness = _output_correctness(
+            full_output,
+            ref_scatter_out,
+            threshold=args.max_abs_threshold,
+        )
+        ref_export_packed = _make_token_major_export(
+            local_activation_fp4,
+            row_counts,
+            token_map,
+            tokens=tokens,
+        )
+        mismatch = _packed_export_mismatch(
+            ref_export_packed,
+            activation_packed,
+            route_experts,
+        )
+        return ref_correctness, mismatch
+
+    normal_correctness, normal_mismatch = run_activation_reference(
+        up=first_half,
+        gate=second_half,
+    )
+    swapped_correctness, swapped_mismatch = run_activation_reference(
+        up=second_half,
+        gate=first_half,
+    )
+    active_ids_list = [int(x) for x in active_ids.detach().cpu().tolist()]
+    return {
+        "active_ids": active_ids_list,
+        "active_ids_match_compact_axis": active_ids_list == list(range(args.active_experts)),
+        "reference_local_dense_correctness": asdict(normal_correctness),
+        "reference_local_dense_swapped_halves_correctness": asdict(swapped_correctness),
+        "export_packed_vs_reference": normal_mismatch,
+        "export_packed_vs_swapped_reference": swapped_mismatch,
+    }
+
+
 def _time_graph(fn, *, warmup: int, iters: int, l2_flush) -> Timing:
     graph = capture_cuda_graph(fn, warmup=warmup)
     stats = bench_cuda_graph(graph, replays=iters, l2_flush=l2_flush)
@@ -636,7 +872,13 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
     w2_fp4, w2_sf = quantize_grouped_nvfp4_torch(w2_source, w2_row_counts, global_scale)
     alpha = torch.ones(1, dtype=torch.float32, device=device)
 
-    down_out = torch.empty((max_rows, DSV4_HIDDEN, args.active_experts), dtype=torch.bfloat16, device=device)
+    down_out = _empty_grouped_view(
+        max_rows,
+        DSV4_HIDDEN,
+        args.active_experts,
+        dtype=torch.bfloat16,
+        device=device,
+    )
     scatter_out = torch.empty((tokens, DSV4_HIDDEN), dtype=torch.bfloat16, device=device)
     owner_out = torch.empty_like(scatter_out)
     scatter_compiled = _compile_scatter(
@@ -780,12 +1022,15 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
     composed_correctness = None
     composed_speedup = None
     composed_promotion_candidate = False
+    static_export_debug = None
     if args.include_static_export_composed:
         export_max_rows = tokens
         rows_pad = align_up(export_max_rows, 128)
         cols_pad = align_up(DSV4_INTERMEDIATE_TP // 16, 4)
-        activation_packed = torch.empty(
-            (export_max_rows, DSV4_INTERMEDIATE_TP // 2, args.active_experts),
+        activation_packed = _empty_grouped_view(
+            export_max_rows,
+            DSV4_INTERMEDIATE_TP // 2,
+            args.active_experts,
             dtype=torch.uint8,
             device=device,
         )
@@ -819,15 +1064,17 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
             .contiguous()
         )
         composed_route_weights = case.topk_weights.contiguous()
-        w2_fp4_compact = case.w2_fp4.index_select(0, export_expert_ids).permute(1, 2, 0).contiguous()
+        w2_fp4_compact = case.w2_fp4.index_select(0, export_expert_ids).permute(1, 2, 0)
         w2_scale_storage = case.w2_blockscale.index_select(0, export_expert_ids).contiguous()
         w2_scale_compact = as_grouped_scale_view(
             w2_scale_storage.view(torch.uint8),
             DSV4_HIDDEN,
             DSV4_INTERMEDIATE_TP,
         )
-        composed_down_out = torch.empty(
-            (export_max_rows, DSV4_HIDDEN, args.active_experts),
+        composed_down_out = _empty_grouped_view(
+            export_max_rows,
+            DSV4_HIDDEN,
+            args.active_experts,
             dtype=torch.bfloat16,
             device=device,
         )
@@ -907,6 +1154,24 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
             composed_correctness.passed
             and composed_speedup >= float(args.min_composed_vs_full_speedup)
         )
+        if args.debug_static_export_reference:
+            static_export_debug = _static_export_reference_debug(
+                case=case,
+                args=args,
+                tokens=tokens,
+                max_rows=max_rows,
+                row_counts=row_counts,
+                token_map=token_map,
+                token_weights=token_weights,
+                route_experts=composed_route_experts,
+                active_ids=active_ids,
+                w2_fp4_compact=w2_fp4_compact,
+                w2_scale_compact=w2_scale_compact,
+                activation_packed=activation_packed,
+                full_output=full_output,
+                scatter_compiled=scatter_compiled,
+                alpha=alpha,
+            )
     speedup = full_moe.median_us / phase2.median_us
     owner_speedup = full_moe.median_us / phase2_owner.median_us
     owner_vs_atomic_speedup = phase2.median_us / phase2_owner.median_us
@@ -942,6 +1207,7 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
         composed_vs_full_speedup=composed_speedup,
         composed_correctness=composed_correctness,
         composed_promotion_candidate=composed_promotion_candidate,
+        static_export_debug=static_export_debug,
     )
 
 
@@ -1031,6 +1297,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-abs-threshold", type=float, default=512.0)
     parser.add_argument("--min-phase2-vs-full-speedup", type=float, default=1.15)
     parser.add_argument("--include-static-export-composed", action="store_true")
+    parser.add_argument("--debug-static-export-reference", action="store_true")
     parser.add_argument("--min-composed-vs-full-speedup", type=float, default=1.10)
     parser.add_argument("--flush-l2", action="store_true", dest="flush_l2", default=False)
     parser.add_argument("--no-flush-l2", action="store_false", dest="flush_l2")

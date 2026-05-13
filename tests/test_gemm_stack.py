@@ -6,7 +6,7 @@ import sys
 import pytest
 import torch
 
-from b12x.cute.fp4 import quantize_grouped_nvfp4_torch
+from b12x.cute.fp4 import as_grouped_scale_view, quantize_grouped_nvfp4_torch
 from b12x.cute.utils import convert_sf_from_mma_layout, get_num_sm
 from b12x.gemm.dense import _select_default_mma_tiler_mn, dense_gemm
 
@@ -69,6 +69,10 @@ def _run_dense_gemm(
     )
 
 
+def _scale_storage_from_grouped_view(scale: torch.Tensor) -> torch.Tensor:
+    return scale.permute(5, 2, 4, 0, 1, 3).contiguous().view(torch.uint8)
+
+
 @pytest.mark.parametrize("M,N,K", [
     (128, 128, 128),
     (256, 128, 128),
@@ -126,6 +130,63 @@ def test_dense_gemm_matches_flashinfer_cudnn(
     )
 
     torch.testing.assert_close(dense_out[:, :, 0], cudnn_out, rtol=0, atol=0)
+
+
+def test_grouped_dense_gemm_matches_per_group_reference() -> None:
+    require_sm120()
+    torch.manual_seed(20260513)
+
+    groups, m, n, k = 4, 15, 256, 512
+    lhs, lhs_scale = _make_quantized_operand((groups, m, k), dtype=torch.bfloat16)
+    rhs, rhs_scale = _make_quantized_operand((groups, n, k), dtype=torch.bfloat16)
+    packed_lhs, lhs_sf = lhs
+    packed_rhs, rhs_sf = rhs
+    lhs_sf_storage = _scale_storage_from_grouped_view(lhs_sf)
+    rhs_sf_storage = _scale_storage_from_grouped_view(rhs_sf)
+    alpha = (1.0 / (lhs_scale[0] * rhs_scale[0])).view(1)
+
+    grouped_out = torch.empty(
+        (groups, m, n),
+        device="cuda",
+        dtype=torch.bfloat16,
+    ).permute(1, 2, 0)
+    dense_gemm(
+        lhs,
+        rhs,
+        out=grouped_out,
+        alpha=alpha,
+        ab_dtype="float4_e2m1fn",
+        sf_dtype="float8_e4m3fn",
+        c_dtype="bfloat16",
+        sf_vec_size=16,
+        mma_tiler_mn=(64, 128),
+    )
+    torch.cuda.synchronize()
+
+    for group_idx in range(groups):
+        lhs_one = packed_lhs[:, :, group_idx : group_idx + 1].contiguous()
+        rhs_one = packed_rhs[:, :, group_idx : group_idx + 1].contiguous()
+        lhs_sf_one = as_grouped_scale_view(
+            lhs_sf_storage[group_idx : group_idx + 1],
+            m,
+            k,
+        )
+        rhs_sf_one = as_grouped_scale_view(
+            rhs_sf_storage[group_idx : group_idx + 1],
+            n,
+            k,
+        )
+        ref = dense_gemm(
+            (lhs_one, lhs_sf_one),
+            (rhs_one, rhs_sf_one),
+            alpha=alpha,
+            ab_dtype="float4_e2m1fn",
+            sf_dtype="float8_e4m3fn",
+            c_dtype="bfloat16",
+            sf_vec_size=16,
+            mma_tiler_mn=(64, 128),
+        )
+        torch.testing.assert_close(grouped_out[:, :, group_idx], ref[:, :, 0], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
