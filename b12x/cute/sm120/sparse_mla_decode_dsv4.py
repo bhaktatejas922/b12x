@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 import torch
@@ -10,8 +11,101 @@ from b12x.attention.mla.api_dsv4 import sparse_mla_decode_forward_dsv4
 from b12x.cute.sm120.sparse_mla_merge import merge_two_tier_outputs_fused_inplace
 
 
+logger = logging.getLogger(__name__)
+_DEBUG_LOG_COUNT = 0
+
+
 def _fused_merge_enabled() -> bool:
     return os.environ.get("B12X_MLA_DSV4_FUSED_MERGE", "1") in ("1", "true", "yes", "on")
+
+
+def _debug_contract_enabled() -> bool:
+    return os.environ.get("B12X_MLA_DSV4_DEBUG_CONTRACT", "0") in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _debug_contract_max_logs() -> int:
+    raw = os.environ.get("B12X_MLA_DSV4_DEBUG_CONTRACT_MAX", "8")
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 8
+
+
+def _debug_log_tier_contract(
+    *,
+    tier: str,
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table_1: torch.Tensor,
+    active: torch.Tensor | None,
+) -> None:
+    global _DEBUG_LOG_COUNT
+    if not _debug_contract_enabled() or _DEBUG_LOG_COUNT >= _debug_contract_max_logs():
+        return
+
+    payload: dict[str, object] = {
+        "tier": tier,
+        "q_shape": tuple(q.shape),
+        "q_dtype": str(q.dtype),
+        "k_shape": tuple(k_cache.shape),
+        "k_stride": tuple(k_cache.stride()),
+        "k_dtype": str(k_cache.dtype),
+        "indices_shape": tuple(page_table_1.shape),
+        "indices_stride": tuple(page_table_1.stride()),
+        "active_shape": None if active is None else tuple(active.shape),
+    }
+    if active is not None:
+        payload["active_dtype"] = str(active.dtype)
+
+    if q.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        payload["stats"] = "skipped_cuda_graph_capture"
+    else:
+        try:
+            indices_cpu = page_table_1.detach().cpu()
+            active_cpu = (
+                torch.full(
+                    (indices_cpu.shape[0],),
+                    indices_cpu.shape[1],
+                    dtype=torch.int32,
+                )
+                if active is None
+                else active.detach().cpu().to(torch.int32)
+            )
+            active_clamped = active_cpu.clamp(min=0, max=indices_cpu.shape[1])
+            invalid_active = 0
+            valid_active = 0
+            sampled_prefix: list[list[int]] = []
+            for row in range(int(indices_cpu.shape[0])):
+                count = int(active_clamped[row].item())
+                prefix = indices_cpu[row, :count]
+                invalid_active += int((prefix < 0).sum().item())
+                valid_active += int((prefix >= 0).sum().item())
+                if row < 4:
+                    sampled_prefix.append(
+                        [int(x) for x in indices_cpu[row, : min(count, 8)].tolist()]
+                    )
+            payload.update(
+                {
+                    "active_min": int(active_clamped.min().item()) if active_clamped.numel() else 0,
+                    "active_max": int(active_clamped.max().item()) if active_clamped.numel() else 0,
+                    "active_mean": float(active_clamped.float().mean().item())
+                    if active_clamped.numel()
+                    else 0.0,
+                    "invalid_active": invalid_active,
+                    "valid_active": valid_active,
+                    "sampled_active_prefix": sampled_prefix,
+                }
+            )
+        except Exception as exc:  # pragma: no cover - debug-only best effort
+            payload["stats_error"] = repr(exc)
+
+    _DEBUG_LOG_COUNT += 1
+    logger.warning("B12X DSv4 sparse MLA contract: %s", payload)
 
 
 def _merge_two_tier_outputs_inplace(
@@ -77,6 +171,13 @@ def run_dsv4_sparse_mla_decode(
     active = topk_length
     if active is not None:
         active = active.reshape(-1).to(torch.int32).contiguous()
+    _debug_log_tier_contract(
+        tier="main",
+        q=q,
+        k_cache=k_cache,
+        page_table_1=page_table_1,
+        active=active,
+    )
     out, lse = sparse_mla_decode_forward_dsv4(
         q_all=q_all,
         kv_cache=k_cache,
@@ -94,6 +195,13 @@ def run_dsv4_sparse_mla_decode(
         extra_active = extra_topk_length
         if extra_active is not None:
             extra_active = extra_active.reshape(-1).to(torch.int32).contiguous()
+        _debug_log_tier_contract(
+            tier="extra",
+            q=q,
+            k_cache=extra_k_cache,
+            page_table_1=extra_page_table_1,
+            active=extra_active,
+        )
         extra_out, extra_lse = sparse_mla_decode_forward_dsv4(
             q_all=q_all,
             kv_cache=extra_k_cache,

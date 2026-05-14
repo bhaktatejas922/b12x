@@ -1093,8 +1093,10 @@ def _compute_score_tile_scaled(
             token_idx = Int32(sTokenIdx[token_local])
             valid = token_local < tile_tokens
             if valid:
-                valid = valid and token_idx >= Int32(0)
-            if valid:
+                # DSv4 FlashMLA treats active negative sentinel entries as
+                # zero-KV finite-score slots. The staging path already clears
+                # K/V and scales for negative indices, so keep those lanes live
+                # and only mask true positive out-of-range token ids.
                 valid = valid and token_idx < num_kv
             if valid:
                 valid = valid and head_idx < num_heads
@@ -1902,8 +1904,8 @@ def _compute_score_tile_scaled_from_staged_nope(
             token_idx = Int32(sTokenIdx[token_local])
             valid = token_local < tile_tokens
             if valid:
-                valid = valid and token_idx >= Int32(0)
-            if valid:
+                # Active negative sentinel entries intentionally contribute a
+                # finite zero score to match the DSv4 FlashMLA contract.
                 valid = valid and token_idx < num_kv
             if valid:
                 valid = valid and head_idx < num_heads
@@ -2145,8 +2147,8 @@ def _qk_compute_from_staged_data(
             token_idx = Int32(sTokenIdx[token_local])
             valid = token_local < tile_tokens
             if valid:
-                valid = valid and token_idx >= Int32(0)
-            if valid:
+                # Active negative sentinel entries intentionally contribute a
+                # finite zero score to match the DSv4 FlashMLA contract.
                 valid = valid and token_idx < num_kv
             if valid:
                 valid = valid and head_idx < num_heads
