@@ -87,6 +87,13 @@ def _ref_score_stats(
     total_heads = 0
     score_abs_mean_sum = 0.0
     score_abs_max_sum = 0.0
+    proxy_lse_abs_sum = 0.0
+    proxy_lse_signed_sum = 0.0
+    proxy_lse_max_abs = 0.0
+    lse_count = 0
+    alpha_values = [0.80 + 0.025 * i for i in range(17)]
+    alpha_abs_sum = [0.0 for _ in alpha_values]
+    alpha_max_abs = [0.0 for _ in alpha_values]
     _fp8_e4m3_max = float(torch.finfo(torch.float8_e4m3fn).max)
     rows = int(q_f.shape[0])
     heads = int(q_f.shape[1])
@@ -128,6 +135,20 @@ def _ref_score_stats(
         diff = (scores - fast_proxy_scores).abs()
         score_abs_mean_sum += float(diff.mean().item())
         score_abs_max_sum += float(diff.max().item())
+        ref_lse = torch.logsumexp(scores, dim=-1)
+        proxy_lse = torch.logsumexp(fast_proxy_scores, dim=-1)
+        proxy_lse_diff = proxy_lse - ref_lse
+        proxy_lse_abs_sum += float(proxy_lse_diff.abs().sum().item())
+        proxy_lse_signed_sum += float(proxy_lse_diff.sum().item())
+        proxy_lse_max_abs = max(proxy_lse_max_abs, float(proxy_lse_diff.abs().max().item()))
+        lse_count += int(proxy_lse_diff.numel())
+        for alpha_idx, alpha in enumerate(alpha_values):
+            alpha_diff = torch.logsumexp(fast_proxy_scores * alpha, dim=-1) - ref_lse
+            alpha_abs_sum[alpha_idx] += float(alpha_diff.abs().sum().item())
+            alpha_max_abs[alpha_idx] = max(
+                alpha_max_abs[alpha_idx],
+                float(alpha_diff.abs().max().item()),
+            )
         local_k = min(topk_probe, int(scores.shape[-1]))
         if local_k <= 0:
             continue
@@ -141,11 +162,22 @@ def _ref_score_stats(
         total_heads += heads
 
     denom = float(max(total_heads, 1))
+    best_alpha_idx = min(
+        range(len(alpha_values)),
+        key=lambda idx: (alpha_abs_sum[idx] / float(max(lse_count, 1)), alpha_max_abs[idx]),
+    )
     return {
         "score_proxy_argmax_agree": float(argmax_agree) / denom,
         "score_proxy_topk_overlap": overlap_sum / denom,
         "score_proxy_abs_mean": score_abs_mean_sum / float(max(rows, 1)),
         "score_proxy_abs_max_mean": score_abs_max_sum / float(max(rows, 1)),
+        "score_proxy_lse_mean_abs": proxy_lse_abs_sum / float(max(lse_count, 1)),
+        "score_proxy_lse_mean_signed": proxy_lse_signed_sum / float(max(lse_count, 1)),
+        "score_proxy_lse_max_abs": proxy_lse_max_abs,
+        "score_proxy_best_alpha": alpha_values[best_alpha_idx],
+        "score_proxy_best_alpha_lse_mean_abs": alpha_abs_sum[best_alpha_idx]
+        / float(max(lse_count, 1)),
+        "score_proxy_best_alpha_lse_max_abs": alpha_max_abs[best_alpha_idx],
     }
 
 
@@ -257,6 +289,7 @@ def _case_result(
             "out_cos_bf16": _cosine(fast_out, bf16_out),
             "lse_max_abs_ref": float((fast_lse_2d - ref_lse).abs().max().item()),
             "lse_mean_abs_ref": float((fast_lse_2d - ref_lse).abs().mean().item()),
+            "lse_mean_signed_ref": float((fast_lse_2d - ref_lse).mean().item()),
             "lse_max_abs_bf16": float((fast_lse_2d - bf16_lse_2d).abs().max().item()),
             "max_abs_ref": float((fast_out - ref_u).abs().max().item()),
         },
@@ -266,6 +299,7 @@ def _case_result(
             "out_cos_ref_real": _cosine(bf16_out[..., :DSV4_V_REAL_DIM], ref_u[..., :DSV4_V_REAL_DIM]),
             "lse_max_abs_ref": float((bf16_lse_2d - ref_lse).abs().max().item()),
             "lse_mean_abs_ref": float((bf16_lse_2d - ref_lse).abs().mean().item()),
+            "lse_mean_signed_ref": float((bf16_lse_2d - ref_lse).mean().item()),
             "max_abs_ref": float((bf16_out - ref_u).abs().max().item()),
         },
         "speed_ratio_fast_vs_bf16": float(bf16_timing["median_us"] / fast_timing["median_us"]),
@@ -358,9 +392,14 @@ def main() -> None:
                 "rows\theads\twidth\tpages\tmain_page_block\tmain_physical_stride\t"
                 "q_scale\tk_nope_scale\tk_rope_scale\textra_mode\textra_pages\t"
                 "fast_median_us\tbf16_median_us\tspeed_ratio_fast_vs_bf16\t"
-                "fast_cos_ref\tfast_lse_max_abs_ref\tbf16_lse_max_abs_ref\t"
+                "fast_cos_ref\tfast_lse_max_abs_ref\tfast_lse_mean_signed_ref\t"
+                "bf16_lse_max_abs_ref\tbf16_lse_mean_signed_ref\t"
                 "score_proxy_argmax_agree\tscore_proxy_topk_overlap\t"
-                "score_proxy_abs_mean\tscore_proxy_abs_max_mean\n"
+                "score_proxy_abs_mean\tscore_proxy_abs_max_mean\t"
+                "score_proxy_lse_mean_abs\tscore_proxy_lse_mean_signed\t"
+                "score_proxy_lse_max_abs\tscore_proxy_best_alpha\t"
+                "score_proxy_best_alpha_lse_mean_abs\t"
+                "score_proxy_best_alpha_lse_max_abs\n"
             )
             for r in results:
                 f.write(
@@ -371,9 +410,17 @@ def main() -> None:
                     f"{r['fast']['median_us']:.6f}\t{r['bf16_qk']['median_us']:.6f}\t"
                     f"{r['speed_ratio_fast_vs_bf16']:.6f}\t"
                     f"{r['fast']['out_cos_ref']:.9f}\t{r['fast']['lse_max_abs_ref']:.9f}\t"
+                    f"{r['fast']['lse_mean_signed_ref']:.9f}\t"
                     f"{r['bf16_qk']['lse_max_abs_ref']:.9f}\t"
+                    f"{r['bf16_qk']['lse_mean_signed_ref']:.9f}\t"
                     f"{r['score_proxy_argmax_agree']:.9f}\t{r['score_proxy_topk_overlap']:.9f}\t"
-                    f"{r['score_proxy_abs_mean']:.9f}\t{r['score_proxy_abs_max_mean']:.9f}\n"
+                    f"{r['score_proxy_abs_mean']:.9f}\t{r['score_proxy_abs_max_mean']:.9f}\t"
+                    f"{r['score_proxy_lse_mean_abs']:.9f}\t"
+                    f"{r['score_proxy_lse_mean_signed']:.9f}\t"
+                    f"{r['score_proxy_lse_max_abs']:.9f}\t"
+                    f"{r['score_proxy_best_alpha']:.6f}\t"
+                    f"{r['score_proxy_best_alpha_lse_mean_abs']:.9f}\t"
+                    f"{r['score_proxy_best_alpha_lse_max_abs']:.9f}\n"
                 )
 
 
