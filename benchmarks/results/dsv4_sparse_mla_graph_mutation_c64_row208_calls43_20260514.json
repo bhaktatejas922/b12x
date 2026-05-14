@@ -1,0 +1,73 @@
+{
+  "timestamp_utc": "2026-05-14T04:40:49Z",
+  "benchmark": "dsv4_sparse_mla_graph_replay_mutation",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cuda_capability": [
+    12,
+    0
+  ],
+  "env": {
+    "B12X_MLA_DSV4_ENABLE_KERNEL": "1",
+    "B12X_MLA_FORCE_REFERENCE": null
+  },
+  "calls_per_graph": 43,
+  "results": [
+    {
+      "rows": 208,
+      "heads": 64,
+      "width": 128,
+      "pages": 508,
+      "extra_mode": "none",
+      "extra_pages": 0,
+      "sink": true,
+      "calls_per_graph": 43,
+      "passed": true,
+      "out_a_cos_ref": 0.9999948143959045,
+      "out_b_cos_ref": 0.9999948740005493,
+      "out_b_cos_a_ref": 0.9998308420181274,
+      "out_a2_cos_ref": 0.9999948143959045,
+      "lse_a_max_abs": 0.00012683868408203125,
+      "lse_b_max_abs": 0.00010633468627929688,
+      "lse_a2_max_abs": 0.00012683868408203125,
+      "out_b_vs_a_max_abs": 0.0018157958984375
+    },
+    {
+      "rows": 208,
+      "heads": 64,
+      "width": 128,
+      "pages": 508,
+      "extra_mode": "cr4",
+      "extra_pages": 5074,
+      "sink": true,
+      "calls_per_graph": 43,
+      "passed": true,
+      "out_a_cos_ref": 0.9999952912330627,
+      "out_b_cos_ref": 0.9999953508377075,
+      "out_b_cos_a_ref": 0.9996898174285889,
+      "out_a2_cos_ref": 0.9999952912330627,
+      "lse_a_max_abs": 5.1021575927734375e-05,
+      "lse_b_max_abs": 5.2928924560546875e-05,
+      "lse_a2_max_abs": 5.1021575927734375e-05,
+      "out_b_vs_a_max_abs": 0.0010986328125
+    },
+    {
+      "rows": 208,
+      "heads": 64,
+      "width": 128,
+      "pages": 508,
+      "extra_mode": "cr128",
+      "extra_pages": 5074,
+      "sink": true,
+      "calls_per_graph": 43,
+      "passed": true,
+      "out_a_cos_ref": 0.9999955296516418,
+      "out_b_cos_ref": 0.9999954104423523,
+      "out_b_cos_a_ref": 0.9997437000274658,
+      "out_a2_cos_ref": 0.9999955296516418,
+      "lse_a_max_abs": 5.53131103515625e-05,
+      "lse_b_max_abs": 6.103515625e-05,
+      "lse_a2_max_abs": 5.53131103515625e-05,
+      "out_b_vs_a_max_abs": 0.00115966796875
+    }
+  ]
+}

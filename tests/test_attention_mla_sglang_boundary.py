@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 from pathlib import Path
 import random
 import sys
@@ -18,7 +19,12 @@ from .helpers import require_sm120
 from .test_attention_mla_reference import _compare, _make_glm_case, _require_glm_weights
 
 
-_SGLANG_PYTHON_ROOT = Path("/home/luke/projects/sglang/python")
+_SGLANG_PYTHON_ROOT = Path(
+    os.environ.get(
+        "B12X_SGLANG_PYTHON_ROOT",
+        Path(__file__).resolve().parents[2] / "sglang" / "python",
+    )
+)
 
 
 def _import_sglang_nsa_backend():
@@ -27,6 +33,11 @@ def _import_sglang_nsa_backend():
     root = str(_SGLANG_PYTHON_ROOT)
     if root not in sys.path:
         sys.path.insert(0, root)
+    for name, module in list(sys.modules.items()):
+        if name == "sglang" or name.startswith("sglang."):
+            module_file = getattr(module, "__file__", "") or ""
+            if module_file and not module_file.startswith(root):
+                sys.modules.pop(name, None)
     try:
         module = importlib.import_module("sglang.srt.layers.attention.nsa_backend")
     except Exception as exc:  # pragma: no cover - environment-dependent import path
@@ -85,6 +96,16 @@ def _make_fake_backend(
     num_q_heads: int | None = None,
 ):
     backend_cls = nsa_backend_module.NativeSparseAttnBackend
+    required_methods = (
+        "_gather_b12x_extend_kv_rows",
+        "_get_b12x_extend_row_ids",
+    )
+    missing_methods = [name for name in required_methods if not hasattr(backend_cls, name)]
+    if missing_methods:
+        pytest.skip(
+            "sglang NativeSparseAttnBackend no longer exposes legacy B12X MLA hooks: "
+            + ", ".join(missing_methods)
+        )
 
     class _FakeBackend:
         _gather_b12x_extend_kv_rows = backend_cls._gather_b12x_extend_kv_rows

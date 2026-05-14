@@ -23,6 +23,7 @@ Mirror of Track A's prewarm-before-graph-capture pattern: see
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import sys
@@ -52,6 +53,7 @@ _ENV_PREWARM_MAIN_PAGES = "B12X_MLA_DECODE_CUTE_PREWARM_MAIN_PAGES"
 _ENV_PREWARM_EXTRA_PAGES = "B12X_MLA_DECODE_CUTE_PREWARM_EXTRA_PAGES"
 _ENV_PREWARM_ROWS = "B12X_MLA_DECODE_CUTE_PREWARM_ROWS"
 _ENV_PREWARM_HEADS = "B12X_MLA_DECODE_CUTE_PREWARM_HEADS"
+_ENV_PREWARM_LOCK_PATH = "B12X_MLA_DECODE_CUTE_PREWARM_LOCK_PATH"
 _ENV_PREFILL_PREWARM_ROWS = "B12X_MLA_DSV4_PREFILL_PREWARM_ROWS"
 _ENV_PREFILL_PREWARM_HEADS = "B12X_MLA_DSV4_PREFILL_PREWARM_HEADS"
 _ENV_VERBOSE_PRIMARY = "B12X_MLA_DSV4_CUTE_VERBOSE"
@@ -454,7 +456,8 @@ def _prewarm_dsv4_sparse_mla_decode() -> None:
 
     if not torch.cuda.is_available():
         return
-    device = torch.device("cuda", torch.cuda.current_device())
+    device_index = int(torch.cuda.current_device())
+    device = torch.device("cuda", device_index)
     sm_scale = _DSV4_HEAD_DIM ** -0.5
     main_pages = _prewarm_page_count(_ENV_PREWARM_MAIN_PAGES, 508)
     main_cache = _make_live_cache_view(
@@ -470,27 +473,28 @@ def _prewarm_dsv4_sparse_mla_decode() -> None:
         main_idx = torch.zeros((rows, 128), dtype=torch.int32, device=device)
         main_len = torch.full((rows,), 128, dtype=torch.int32, device=device)
 
-        out, lse = run_dsv4_sparse_mla_decode(
-            q=q,
-            k_cache=main_cache,
-            indices=main_idx,
-            topk_length=main_len,
-            attn_sink=sink,
-            sm_scale=sm_scale,
-            v_head_dim=_DSV4_V_HEAD_DIM,
-        )
-        torch.cuda.synchronize()
-        if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
-            raise RuntimeError(
-                "DSv4 sparse MLA main-tier prewarm produced non-finite output "
-                f"for rows={rows}, heads={heads}"
+        with _prewarm_interprocess_lock(device_index, f"main-r{rows}-h{heads}"):
+            out, lse = run_dsv4_sparse_mla_decode(
+                q=q,
+                k_cache=main_cache,
+                indices=main_idx,
+                topk_length=main_len,
+                attn_sink=sink,
+                sm_scale=sm_scale,
+                v_head_dim=_DSV4_V_HEAD_DIM,
             )
+            torch.cuda.synchronize()
+            if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
+                raise RuntimeError(
+                    "DSv4 sparse MLA main-tier prewarm produced non-finite output "
+                    f"for rows={rows}, heads={heads}"
+                )
         del q, main_idx, main_len, out, lse, sink
 
     # Extra-tier integration is opt-in because its graph-captured merge path is
     # not production-stable yet.
     if _allow_extra_tier():
-        extra_pages = _prewarm_page_count(_ENV_PREWARM_EXTRA_PAGES, 5074)
+        extra_pages = _prewarm_page_count(_ENV_PREWARM_EXTRA_PAGES, 5071)
         for extra_page_block, extra_physical_stride, extra_width in (
             (64, 37440, 512),
             (2, 1728, 320),
@@ -512,29 +516,95 @@ def _prewarm_dsv4_sparse_mla_decode() -> None:
                 main_len = torch.full((rows,), 128, dtype=torch.int32, device=device)
                 extra_idx = torch.zeros((rows, extra_width), dtype=torch.int32, device=device)
                 extra_len = torch.full((rows,), extra_width, dtype=torch.int32, device=device)
-                out, lse = run_dsv4_sparse_mla_decode(
-                    q=q,
-                    k_cache=main_cache,
-                    indices=main_idx,
-                    topk_length=main_len,
-                    attn_sink=sink,
-                    sm_scale=sm_scale,
-                    v_head_dim=_DSV4_V_HEAD_DIM,
-                    extra_k_cache=extra_cache,
-                    extra_indices=extra_idx,
-                    extra_topk_length=extra_len,
+                lock_key = (
+                    f"extra-pb{extra_page_block}-w{extra_width}-r{rows}-h{heads}"
                 )
-                torch.cuda.synchronize()
-                if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
-                    raise RuntimeError(
-                        "DSv4 sparse MLA extra-tier prewarm produced non-finite "
-                        f"output for rows={rows}, heads={heads}, "
-                        f"extra_page_block={extra_page_block}"
+                with _prewarm_interprocess_lock(device_index, lock_key):
+                    out, lse = run_dsv4_sparse_mla_decode(
+                        q=q,
+                        k_cache=main_cache,
+                        indices=main_idx,
+                        topk_length=main_len,
+                        attn_sink=sink,
+                        sm_scale=sm_scale,
+                        v_head_dim=_DSV4_V_HEAD_DIM,
+                        extra_k_cache=extra_cache,
+                        extra_indices=extra_idx,
+                        extra_topk_length=extra_len,
                     )
+                    torch.cuda.synchronize()
+                    if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
+                        raise RuntimeError(
+                            "DSv4 sparse MLA extra-tier prewarm produced non-finite "
+                            f"output for rows={rows}, heads={heads}, "
+                            f"extra_page_block={extra_page_block}"
+                        )
                 del q, main_idx, main_len, extra_idx, extra_len, out, lse, sink
             del extra_cache
     del main_cache
     torch.cuda.empty_cache()
+
+
+def _lock_path_for_prewarm_shape(base_path: str, shape_key: str | None) -> str:
+    if not shape_key:
+        return base_path
+    safe_key = "".join(ch if ch.isalnum() or ch in "._=-" else "_" for ch in shape_key)
+    return f"{base_path}.{safe_key}.lock"
+
+
+@contextmanager
+def _prewarm_interprocess_lock(device_index: int, shape_key: str | None = None):
+    """Serialize same-shape CuTe DSL prewarm across scheduler processes.
+
+    Each TP rank enters graph capture in its own process. Without a shared
+    lock all ranks can build the same expensive sparse-MLA CuTe shape at the
+    same time. Locking by shape avoids that stampede while still allowing
+    different ranks to pipeline different prewarm shapes.
+    """
+
+    base_path = os.environ.get(
+        _ENV_PREWARM_LOCK_PATH,
+        "/root/.cache/b12x/dsv4_sparse_mla_decode_prewarm.lock",
+    ).strip()
+    if base_path.lower() in ("", "0", "false", "no", "off"):
+        yield
+        return
+    path = _lock_path_for_prewarm_shape(base_path, shape_key)
+
+    lock_file = None
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        lock_file = open(path, "a+", encoding="utf-8")
+        if _verbose():
+            logger.info(
+                "b12x DSv4 cuteDSL sparse MLA prewarm waiting for interprocess lock on cuda:%s (%s=%s).",
+                device_index,
+                _ENV_PREWARM_LOCK_PATH,
+                path,
+            )
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if _verbose():
+            logger.info(
+                "b12x DSv4 cuteDSL sparse MLA prewarm acquired interprocess lock on cuda:%s.",
+                device_index,
+            )
+    except Exception as exc:
+        if lock_file is not None:
+            lock_file.close()
+        logger.warning(
+            "b12x DSv4 cuteDSL sparse MLA prewarm lock unavailable; proceeding without interprocess serialization: %r",
+            exc,
+        )
+        yield
+        return
+
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
 
 
 def _prewarm_current_device_once() -> bool:

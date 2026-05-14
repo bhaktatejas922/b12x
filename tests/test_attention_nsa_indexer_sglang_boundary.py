@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 from pathlib import Path
 import sys
 
@@ -18,7 +19,12 @@ from b12x.integration.nsa_indexer import (
 )
 
 
-_SGLANG_PYTHON_ROOT = Path("/home/luke/projects/sglang/python")
+_SGLANG_PYTHON_ROOT = Path(
+    os.environ.get(
+        "B12X_SGLANG_PYTHON_ROOT",
+        Path(__file__).resolve().parents[2] / "sglang" / "python",
+    )
+)
 
 
 def _import_sglang_nsa_indexer():
@@ -27,6 +33,11 @@ def _import_sglang_nsa_indexer():
     root = str(_SGLANG_PYTHON_ROOT)
     if root not in sys.path:
         sys.path.insert(0, root)
+    for name, module in list(sys.modules.items()):
+        if name == "sglang" or name.startswith("sglang."):
+            module_file = getattr(module, "__file__", "") or ""
+            if module_file and not module_file.startswith(root):
+                sys.modules.pop(name, None)
     try:
         module = importlib.import_module("sglang.srt.layers.attention.nsa.nsa_indexer")
     except Exception as exc:  # pragma: no cover - environment-dependent import path
@@ -330,7 +341,9 @@ def _get_b12x_impl_name(module) -> str:
 def _get_use_b12x_indexer_method(module):
     method = getattr(module.Indexer, "_use_b12x_indexer", None)
     if method is None:
-        method = getattr(module.Indexer, "_use_b12x_mla_indexer")
+        method = getattr(module.Indexer, "_use_b12x_mla_indexer", None)
+    if method is None:
+        pytest.skip("sglang Indexer no longer exposes the legacy B12X indexer hook")
     return method
 
 
