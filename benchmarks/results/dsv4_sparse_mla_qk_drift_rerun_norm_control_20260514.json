@@ -1,0 +1,68 @@
+{
+  "timestamp_utc": "2026-05-14T20:31:13Z",
+  "benchmark": "dsv4_sparse_mla_qk_drift",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cuda_capability": [
+    12,
+    0
+  ],
+  "env": {
+    "B12X_MLA_DSV4_ENABLE_KERNEL": "1",
+    "B12X_MLA_DEBUG_QK_BF16": null
+  },
+  "main_page_block": 256,
+  "main_physical_stride": 149760,
+  "q_scale": 0.06,
+  "k_nope_scale": 0.2,
+  "k_rope_scale": 0.04,
+  "results": [
+    {
+      "rows": 32,
+      "heads": 64,
+      "width": 128,
+      "pages": 508,
+      "main_page_block": 256,
+      "main_physical_stride": 149760,
+      "q_scale": 0.06,
+      "k_nope_scale": 0.2,
+      "k_rope_scale": 0.04,
+      "extra_mode": "none",
+      "extra_pages": 0,
+      "fast": {
+        "mean_us": 190.88799878954887,
+        "median_us": 188.35199624300003,
+        "p90_us": 220.60799598693848,
+        "out_cos_ref": 0.9999949932098389,
+        "out_cos_ref_real": 0.9999949932098389,
+        "out_cos_bf16": 0.9999980926513672,
+        "lse_max_abs_ref": 9.298324584960938e-05,
+        "lse_mean_abs_ref": 2.1265121176838875e-05,
+        "lse_mean_signed_ref": -4.44706529378891e-08,
+        "lse_max_abs_bf16": 9.298324584960938e-05,
+        "max_abs_ref": 0.00048828125
+      },
+      "bf16_qk": {
+        "mean_us": 277.4080000817776,
+        "median_us": 274.6080011129379,
+        "p90_us": 293.2159900665283,
+        "out_cos_ref": 0.9999951124191284,
+        "out_cos_ref_real": 0.9999949932098389,
+        "lse_max_abs_ref": 1.430511474609375e-06,
+        "lse_mean_abs_ref": 2.2887252271175385e-07,
+        "lse_mean_signed_ref": -1.6461126506328583e-07,
+        "max_abs_ref": 0.00048828125
+      },
+      "speed_ratio_fast_vs_bf16": 1.4579511053265173,
+      "score_proxy_argmax_agree": 0.96142578125,
+      "score_proxy_topk_overlap": 0.97186279296875,
+      "score_proxy_abs_mean": 0.00023959721465871553,
+      "score_proxy_abs_max_mean": 0.001222657421749318,
+      "score_proxy_lse_mean_abs": 2.1436717361211777e-05,
+      "score_proxy_lse_mean_signed": 1.234002411365509e-07,
+      "score_proxy_lse_max_abs": 9.34600830078125e-05,
+      "score_proxy_best_alpha": 1.0,
+      "score_proxy_best_alpha_lse_mean_abs": 2.1436717361211777e-05,
+      "score_proxy_best_alpha_lse_max_abs": 9.34600830078125e-05
+    }
+  ]
+}
