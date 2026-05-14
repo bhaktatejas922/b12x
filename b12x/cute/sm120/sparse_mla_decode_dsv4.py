@@ -160,6 +160,7 @@ def run_dsv4_sparse_mla_decode(
     extra_k_cache: torch.Tensor | None = None,
     extra_indices: torch.Tensor | None = None,
     extra_topk_length: torch.Tensor | None = None,
+    qk_bf16: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run DSv4 sparse MLA decode for the live flash_mla wrapper contract."""
     if q.ndim != 4 or q.shape[1] != 1:
@@ -187,6 +188,7 @@ def run_dsv4_sparse_mla_decode(
         v_head_dim=int(v_head_dim),
         attn_sink=None,
         return_lse=True,
+        qk_bf16=bool(qk_bf16),
     )
     if extra_k_cache is not None:
         extra_page_table_1 = extra_indices.reshape(extra_indices.shape[0], -1).to(
@@ -211,6 +213,7 @@ def run_dsv4_sparse_mla_decode(
             v_head_dim=int(v_head_dim),
             attn_sink=None,
             return_lse=True,
+            qk_bf16=bool(qk_bf16),
         )
         if _fused_merge_enabled():
             out, lse = merge_two_tier_outputs_fused_inplace(

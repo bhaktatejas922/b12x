@@ -1,0 +1,2 @@
+rows	heads	width	main_page_block	main_physical_stride	q_scale	k_nope_scale	k_rope_scale	extra_mode	extra_pages	graph	sink	calls_per_graph	correct	v1_median_us	b12x_median_us	speedup_median	v1_capture_wall_s	b12x_capture_wall_s	b12x_cos_ref	b12x_cos_ref_real	b12x_lse_max_abs_ref	b12x_max_abs_ref
+128	64	5	128	74880	40.0	0.2	0.04	none	0	1	0	17	1	91.834826	54.360001	1.689382	0.006207	0.002567	0.999999821	0.999999762	0.000003815	0.003906250

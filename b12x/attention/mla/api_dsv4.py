@@ -30,6 +30,7 @@ def sparse_mla_decode_forward_dsv4(
     attn_sink: torch.Tensor | None = None,
     return_lse: bool = False,
     force_reference: bool = False,
+    qk_bf16: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run DSv4 sparse MLA decode for the exact 512/584 packed-cache contract."""
     if q_all.ndim != 3:
@@ -80,6 +81,7 @@ def sparse_mla_decode_forward_dsv4(
             sm_scale=float(sm_scale),
             output=output,
             lse_output=lse_log2,
+            qk_bf16=bool(qk_bf16),
         )
         lse = lse_log2 * _LN2
         if attn_sink is not None:

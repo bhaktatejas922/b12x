@@ -964,6 +964,7 @@ def _compute_score_tile_scaled(
     token_end: Int32,
     sm_scale_log2: Float32,
     lane: Int32,
+    qk_bf16: bool,
 ):
     lane_group = lane // Int32(4)
     lane_pair_base = Int32(2) * (lane % Int32(4))
@@ -1003,7 +1004,9 @@ def _compute_score_tile_scaled(
 
         frag_tmp = cute.make_rmem_tensor(frag_layout, Float32)
         _zero_score_frag(frag_tmp)
-        if cutlass.const_expr(os.environ.get("B12X_MLA_DEBUG_QK_BF16", "0") == "1"):
+        if cutlass.const_expr(
+            qk_bf16 or os.environ.get("B12X_MLA_DEBUG_QK_BF16", "0") == "1"
+        ):
             _stage_kv_bf16_block(
                 kv_rows_u32,
                 sTokenIdx,
@@ -2452,6 +2455,7 @@ def _run_one_pass_sparse_mla_tile(
     token_start: Int32,
     token_end: Int32,
     sm_scale_log2: Float32,
+    qk_bf16: bool,
     lane: Int32,
     out_tensor: cute.Tensor,
     out_row_idx: Int32,
@@ -2490,7 +2494,9 @@ def _run_one_pass_sparse_mla_tile(
     if token_end - token_start <= Int32(_MLA_TOKEN_TILE):
         # Single-tile path: already single-pass, unchanged
         score_frag = cute.make_rmem_tensor(frag_layout, Float32)
-        if cutlass.const_expr(os.environ.get("B12X_MLA_DEBUG_QK_BF16", "0") == "1"):
+        if cutlass.const_expr(
+            qk_bf16 or os.environ.get("B12X_MLA_DEBUG_QK_BF16", "0") == "1"
+        ):
             _compute_score_tile_scaled(
                 score_frag,
                 q_u32,
@@ -2507,7 +2513,25 @@ def _run_one_pass_sparse_mla_tile(
                 token_end,
                 sm_scale_log2,
                 lane,
+                True,
             )
+            num_kv = _page_major_num_tokens(kv_rows_u32)
+            _pipeline_stage_kv_async(
+                kv_rows_u32,
+                kv_scales,
+                page_table_1,
+                sTokenIdx,
+                sScale,
+                kv_base_addr,
+                kv_base_addr + Int32(_MLA_KV_NOPE_QK_STAGE_BYTES),
+                q_idx,
+                token_start,
+                token_end,
+                num_kv,
+                lane,
+            )
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_threads()
         else:
             _compute_score_tile_scaled_from_staged_nope(
                 score_frag,
@@ -2530,41 +2554,26 @@ def _run_one_pass_sparse_mla_tile(
         _update_softmax_stats_b2(score_frag, m_frag, d_frag, o_rescale_frag)
         p_frag = cute.make_rmem_tensor(p_layout, Uint32)
         _fill_normalized_p_frag_from_scores(p_frag, score_frag, m_frag, d_frag)
-        if cutlass.const_expr(os.environ.get("B12X_MLA_DEBUG_QK_BF16", "0") == "1"):
-            _accumulate_pv_groups_from_p_frag(
-                o_frag0,
-                o_frag1,
-                o_frag2,
-                o_frag3,
-                p_frag,
-                kv_rows_u32,
-                kv_scales,
-                sTokenIdx,
-                sScale,
-                kv_base_addr,
-                lane,
-            )
-        else:
-            _accumulate_pv_groups_from_p_frag_staged(
-                o_frag0,
-                o_frag1,
-                o_frag2,
-                o_frag3,
-                o_frag4,
-                o_frag5,
-                o_frag6,
-                p_frag,
-                sScale,
-                kv_base_addr,
-                lane,
-            )
-            _literal_pv_mma_into_ofrag_bf16(
-                o_frag_rope,
-                p_frag,
-                kv_base_addr + Int32(_MLA_KV_NOPE_QK_STAGE_BYTES),
-                Int32(_MLA_ROPE_VECS),
-                lane,
-            )
+        _accumulate_pv_groups_from_p_frag_staged(
+            o_frag0,
+            o_frag1,
+            o_frag2,
+            o_frag3,
+            o_frag4,
+            o_frag5,
+            o_frag6,
+            p_frag,
+            sScale,
+            kv_base_addr,
+            lane,
+        )
+        _literal_pv_mma_into_ofrag_bf16(
+            o_frag_rope,
+            p_frag,
+            kv_base_addr + Int32(_MLA_KV_NOPE_QK_STAGE_BYTES),
+            Int32(_MLA_ROPE_VECS),
+            lane,
+        )
     else:
         # Multi-tile: serial K/V staging (single buffer, saves ~21KB smem for 2x occupancy)
         num_heads = Int32(q_u32.shape[1])
@@ -2586,33 +2595,55 @@ def _run_one_pass_sparse_mla_tile(
                 token_end,
             )
 
-            # Stage K/V for this tile into kv_stage_a
-            _pipeline_stage_kv_async(
-                kv_rows_u32, kv_scales, page_table_1,
-                sTokenIdx, sScale,
-                kv_base_addr,
-                kv_base_addr + Int32(_MLA_KV_NOPE_QK_STAGE_BYTES),
-                q_idx, token_base, tile_end, num_kv, lane,
-            )
-            cute.arch.cp_async_wait_group(0)
-            cute.arch.sync_threads()
-
-            # Compute QK on current tile (reads q_stage + kv_stage_a)
             score_frag = cute.make_rmem_tensor(frag_layout, Float32)
-            _qk_compute_from_staged_data(
-                score_frag,
-                q_base_addr,
-                kv_base_addr,
-                kv_base_addr + Int32(_MLA_KV_NOPE_QK_STAGE_BYTES),
-                sScale,
-                sTokenIdx,
-                head_tile_start,
-                tile_end - token_base,
-                sm_scale_log2,
-                num_heads,
-                num_kv,
-                lane,
-            )
+            if cutlass.const_expr(
+                qk_bf16 or os.environ.get("B12X_MLA_DEBUG_QK_BF16", "0") == "1"
+            ):
+                _compute_score_tile_scaled(
+                    score_frag,
+                    q_u32,
+                    kv_rows_u32,
+                    kv_scales,
+                    page_table_1,
+                    sTokenIdx,
+                    sScale,
+                    q_base_addr,
+                    kv_base_addr,
+                    q_idx,
+                    head_tile_start,
+                    token_base,
+                    tile_end,
+                    sm_scale_log2,
+                    lane,
+                    True,
+                )
+            else:
+                # Stage K/V for this tile into kv_stage_a
+                _pipeline_stage_kv_async(
+                    kv_rows_u32, kv_scales, page_table_1,
+                    sTokenIdx, sScale,
+                    kv_base_addr,
+                    kv_base_addr + Int32(_MLA_KV_NOPE_QK_STAGE_BYTES),
+                    q_idx, token_base, tile_end, num_kv, lane,
+                )
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_threads()
+
+                # Compute QK on current tile (reads q_stage + kv_stage_a)
+                _qk_compute_from_staged_data(
+                    score_frag,
+                    q_base_addr,
+                    kv_base_addr,
+                    kv_base_addr + Int32(_MLA_KV_NOPE_QK_STAGE_BYTES),
+                    sScale,
+                    sTokenIdx,
+                    head_tile_start,
+                    tile_end - token_base,
+                    sm_scale_log2,
+                    num_heads,
+                    num_kv,
+                    lane,
+                )
 
             # Softmax + O rescale + P norm + PV
             _update_softmax_stats_b2(score_frag, m_frag, d_frag, o_rescale_frag)
@@ -2657,6 +2688,18 @@ def _run_one_pass_sparse_mla_tile(
 
             p_frag = cute.make_rmem_tensor(p_layout, Uint32)
             _fill_normalized_p_frag_from_scores(p_frag, score_frag, m_frag, d_frag)
+            if cutlass.const_expr(
+                qk_bf16 or os.environ.get("B12X_MLA_DEBUG_QK_BF16", "0") == "1"
+            ):
+                _pipeline_stage_kv_async(
+                    kv_rows_u32, kv_scales, page_table_1,
+                    sTokenIdx, sScale,
+                    kv_base_addr,
+                    kv_base_addr + Int32(_MLA_KV_NOPE_QK_STAGE_BYTES),
+                    q_idx, token_base, tile_end, num_kv, lane,
+                )
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_threads()
             _accumulate_pv_groups_from_p_frag_staged(
                 o_frag0, o_frag1, o_frag2, o_frag3, o_frag4, o_frag5, o_frag6,
                 p_frag, sScale, kv_base_addr, lane,
@@ -2723,8 +2766,9 @@ def get_sparse_mla_shared_storage_cls():
 class SparseMLAKernel:
     """Single-pass sparse MLA kernel using MXFP8 MMA for nope and BF16 MMA for rope."""
 
-    def __init__(self, head_tiles: int):
+    def __init__(self, head_tiles: int, *, qk_bf16: bool = False):
         self.head_tiles = int(head_tiles)
+        self.qk_bf16 = bool(qk_bf16)
 
     @cute.jit
     def __call__(
@@ -2792,6 +2836,7 @@ class SparseMLAKernel:
             Int32(0),
             token_end,
             Float32(_DSV4_DEFAULT_SM_SCALE_LOG2),
+            self.qk_bf16,
             lane,
             output,
             q_idx,
@@ -2948,9 +2993,10 @@ def _build_sparse_mla_kernel_for_shape(
     traits: SparseMLATraits,
     head_tiles: int,
     active_sentinel_zero_policy: int,
+    qk_bf16_policy: int,
 ) -> SparseMLAKernel:
     del traits, active_sentinel_zero_policy
-    return SparseMLAKernel(head_tiles)
+    return SparseMLAKernel(head_tiles, qk_bf16=bool(qk_bf16_policy))
 
 
 @lru_cache(maxsize=1)
@@ -3106,6 +3152,7 @@ def run_sparse_mla_kernel(
     output: torch.Tensor,
     lse_output: torch.Tensor | None = None,
     workspace: object | None = None,
+    qk_bf16: bool = False,
 ) -> None:
     traits = select_sparse_mla_traits(
         q_all=q_all,
@@ -3152,10 +3199,12 @@ def run_sparse_mla_kernel(
 
     head_tiles = (int(output.shape[1]) + _MLA_HEADS_PER_TILE - 1) // _MLA_HEADS_PER_TILE
     active_sentinel_zero_policy = _active_sentinel_zero_policy_key()
+    qk_bf16_policy = 1 if qk_bf16 else 0
     kernel = _build_sparse_mla_kernel_for_shape(
         traits,
         head_tiles,
         active_sentinel_zero_policy,
+        qk_bf16_policy,
     )
     lse_arg = (
         None
@@ -3191,5 +3240,6 @@ def run_sparse_mla_kernel(
         head_tiles,
         str(output.dtype),
         (_ENV_ACTIVE_SENTINEL_ZERO, active_sentinel_zero_policy),
+        ("qk_bf16", qk_bf16_policy),
     )
     _run_cached_host_launcher(kernel, cache_key, args)
