@@ -1,0 +1,13 @@
+extra_mode	active_sentinel_zero	main_pattern	pattern	correct	out_cos_v1	out_cos_v1_real	out_max_abs_v1	lse_max_abs_v1
+cr4	1	default	all_invalid_active1	1	0.999995470	0.999995530	0.001953125	0.171461463
+cr4	1	default	first_valid_two_rows	1	0.999995589	0.999995530	0.001953125	0.174375653
+cr4	1	default	first_zero_all_rows	1	0.999996305	0.999996126	0.001953125	0.176801324
+cr4	1	repeated_zero_active	all_invalid_active1	1	0.999999821	0.999999821	0.001953125	0.174870491
+cr4	1	repeated_zero_active	first_valid_two_rows	1	0.999999821	0.999999821	0.003906250	0.179399610
+cr4	1	repeated_zero_active	first_zero_all_rows	1	0.999999821	0.999999881	0.001953125	0.172099233
+cr128	1	default	all_invalid_active1	1	0.999995530	0.999995470	0.001953125	0.163678288
+cr128	1	default	first_valid_two_rows	1	0.999995589	0.999995589	0.001953125	0.178152919
+cr128	1	default	first_zero_all_rows	1	0.999996185	0.999995947	0.001953125	0.175764203
+cr128	1	repeated_zero_active	all_invalid_active1	1	0.999999762	0.999999762	0.001953125	0.164458275
+cr128	1	repeated_zero_active	first_valid_two_rows	1	1.000000000	0.999999881	0.003906250	0.176689863
+cr128	1	repeated_zero_active	first_zero_all_rows	1	0.999999821	0.999999702	0.003906250	0.171500206

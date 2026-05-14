@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Check DSv4 sparse MLA live compressed-tier sentinel semantics.
+"""Check DSv4 sparse MLA compressed-tier sentinel policy.
 
 SGLang can pass compressed-tier metadata with ``extra_topk_length == 1`` while
 the active entry is ``-1``. The legacy DSv4 FlashMLA kernel stages zero K/V for
-that sentinel but still includes a finite zero attention score. B12X must match
-that serving contract because the tier LSE participates in the main/extra/sink
-softmax merge.
+that sentinel and masks the lane. B12X can also opt into the b23 finite
+zero-score policy with ``B12X_MLA_DSV4_ACTIVE_SENTINEL_ZERO=1`` while that
+serving contract is being revalidated.
 """
 
 from __future__ import annotations
@@ -47,7 +47,16 @@ def _max_abs(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a - b).abs().max().item())
 
 
-def _apply_live_pattern(
+def _active_sentinel_zero_policy() -> int:
+    return int(
+        os.environ.get("B12X_MLA_DSV4_ACTIVE_SENTINEL_ZERO", "0")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+
+
+def _apply_main_pattern(
     *,
     case: dict[str, torch.Tensor],
     pattern: str,
@@ -61,6 +70,23 @@ def _apply_live_pattern(
     ).clamp(max=5)
     active.copy_(live_counts)
 
+    if pattern == "default":
+        return
+    if pattern == "repeated_zero_active":
+        indices = case["indices"]
+        indices.fill_(-1)
+        for row in range(int(indices.shape[0])):
+            count = int(active[row].item())
+            indices[row, :count] = 0
+        return
+    raise ValueError(f"unknown main pattern {pattern!r}")
+
+
+def _apply_extra_pattern(
+    *,
+    case: dict[str, torch.Tensor],
+    pattern: str,
+) -> None:
     extra_indices = case.get("extra_indices")
     extra_active = case.get("extra_active")
     if extra_indices is None or extra_active is None:
@@ -80,6 +106,9 @@ def _apply_live_pattern(
             device=extra_indices.device,
         )
         return
+    if pattern == "first_zero_all_rows":
+        extra_indices[:, 0] = 0
+        return
     if pattern == "first_valid_two_rows":
         extra_indices[: min(2, extra_indices.shape[0]), 0] = 0
         return
@@ -89,6 +118,7 @@ def _apply_live_pattern(
 def _check_case(
     *,
     extra_mode: str,
+    main_pattern: str,
     pattern: str,
     rows: int,
     heads: int,
@@ -111,7 +141,8 @@ def _check_case(
         extra_pages=extra_pages,
         seed=seed,
     )
-    _apply_live_pattern(case=case, pattern=pattern)
+    _apply_main_pattern(case=case, pattern=main_pattern)
+    _apply_extra_pattern(case=case, pattern=pattern)
 
     sm_scale = _MLA_HEAD_DIM**-0.5
     v1_out, v1_lse = _run_v1(
@@ -148,6 +179,8 @@ def _check_case(
     correct = out_cos >= 0.999 and out_cos_real >= 0.999 and out_max_abs <= 0.01
     return {
         "extra_mode": extra_mode,
+        "active_sentinel_zero": _active_sentinel_zero_policy(),
+        "main_pattern": main_pattern,
         "pattern": pattern,
         "rows": rows,
         "heads": heads,
@@ -160,6 +193,10 @@ def _check_case(
         "out_max_abs_v1": float(out_max_abs),
         "lse_max_abs_v1": float(lse_max_abs),
         "main_active": [int(x) for x in case["active"].detach().cpu().tolist()],
+        "main_active_prefix": [
+            [int(x) for x in row[:8].detach().cpu().tolist()]
+            for row in case["indices"][: min(4, rows)]
+        ],
         "extra_active": None
         if case.get("extra_active") is None
         else [int(x) for x in case["extra_active"].detach().cpu().tolist()],
@@ -180,6 +217,7 @@ def main() -> None:
     parser.add_argument("--pages", type=int, default=508)
     parser.add_argument("--extra-pages", type=int, default=5071)
     parser.add_argument("--extra-modes", default="cr4,cr128")
+    parser.add_argument("--main-patterns", default="default")
     parser.add_argument(
         "--patterns",
         default="all_invalid_active1,first_valid_two_rows,first_valid_all_rows,all_invalid_active0",
@@ -199,33 +237,39 @@ def main() -> None:
     for mode_idx, extra_mode in enumerate(_parse_list(args.extra_modes)):
         if extra_mode not in ("cr4", "cr128"):
             raise ValueError("--extra-modes supports cr4 and cr128")
-        for pattern_idx, pattern in enumerate(_parse_list(args.patterns)):
-            result = _check_case(
-                extra_mode=extra_mode,
-                pattern=pattern,
-                rows=args.rows,
-                heads=args.heads,
-                width=args.width,
-                pages=args.pages,
-                extra_pages=args.extra_pages,
-                seed=args.seed + mode_idx * 1000 + pattern_idx,
-            )
-            results.append(result)
-            print(
-                "RESULT "
-                f"extra={extra_mode} pattern={pattern} "
-                f"correct={result['correct']} "
-                f"out_cos_v1={result['out_cos_v1']:.9f} "
-                f"out_cos_v1_real={result['out_cos_v1_real']:.9f} "
-                f"out_max_abs_v1={result['out_max_abs_v1']:.6g} "
-                f"lse_max_abs_v1={result['lse_max_abs_v1']:.6g}"
-            )
+        for main_idx, main_pattern in enumerate(_parse_list(args.main_patterns)):
+            for pattern_idx, pattern in enumerate(_parse_list(args.patterns)):
+                result = _check_case(
+                    extra_mode=extra_mode,
+                    main_pattern=main_pattern,
+                    pattern=pattern,
+                    rows=args.rows,
+                    heads=args.heads,
+                    width=args.width,
+                    pages=args.pages,
+                    extra_pages=args.extra_pages,
+                    seed=args.seed
+                    + mode_idx * 1000
+                    + main_idx * 100
+                    + pattern_idx,
+                )
+                results.append(result)
+                print(
+                    "RESULT "
+                    f"extra={extra_mode} main={main_pattern} pattern={pattern} "
+                    f"correct={result['correct']} "
+                    f"out_cos_v1={result['out_cos_v1']:.9f} "
+                    f"out_cos_v1_real={result['out_cos_v1_real']:.9f} "
+                    f"out_max_abs_v1={result['out_max_abs_v1']:.6g} "
+                    f"lse_max_abs_v1={result['lse_max_abs_v1']:.6g}"
+                )
 
     payload = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "benchmark": "dsv4_sparse_mla_live_contract",
         "gpu": torch.cuda.get_device_name(),
         "cuda_capability": list(torch.cuda.get_device_capability()),
+        "active_sentinel_zero": _active_sentinel_zero_policy(),
         "results": results,
     }
     if args.output_json is not None:
@@ -235,12 +279,14 @@ def main() -> None:
         args.output_tsv.parent.mkdir(parents=True, exist_ok=True)
         with args.output_tsv.open("w", encoding="utf-8") as handle:
             handle.write(
-                "extra_mode\tpattern\tcorrect\tout_cos_v1\tout_cos_v1_real\t"
-                "out_max_abs_v1\tlse_max_abs_v1\n"
+                "extra_mode\tactive_sentinel_zero\tmain_pattern\tpattern\tcorrect\t"
+                "out_cos_v1\tout_cos_v1_real\tout_max_abs_v1\tlse_max_abs_v1\n"
             )
             for result in results:
                 handle.write(
-                    f"{result['extra_mode']}\t{result['pattern']}\t"
+                    f"{result['extra_mode']}\t{result['active_sentinel_zero']}\t"
+                    f"{result['main_pattern']}\t"
+                    f"{result['pattern']}\t"
                     f"{int(bool(result['correct']))}\t"
                     f"{result['out_cos_v1']:.9f}\t"
                     f"{result['out_cos_v1_real']:.9f}\t"

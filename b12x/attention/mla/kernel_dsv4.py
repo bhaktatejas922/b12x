@@ -90,8 +90,18 @@ _EAGER_HOST_LAUNCHER_CACHE_SIZE = max(
     32,
     int(os.environ.get("B12X_MLA_EAGER_HOST_LAUNCHER_CACHE_SIZE", "64")),
 )
+_ENV_ACTIVE_SENTINEL_ZERO = "B12X_MLA_DSV4_ACTIVE_SENTINEL_ZERO"
+_ENV_TRUE_VALUES = ("1", "true", "yes", "on")
 _DSV4_DEFAULT_SM_SCALE = _MLA_HEAD_DIM ** -0.5
 _DSV4_DEFAULT_SM_SCALE_LOG2 = _DSV4_DEFAULT_SM_SCALE * attention_utils.LOG2_E
+
+
+def _active_sentinel_zero_enabled() -> bool:
+    return os.environ.get(_ENV_ACTIVE_SENTINEL_ZERO, "0").strip().lower() in _ENV_TRUE_VALUES
+
+
+def _active_sentinel_zero_policy_key() -> int:
+    return 1 if _active_sentinel_zero_enabled() else 0
 
 
 def _torch_to_cutlass_dtype(dtype: torch.dtype) -> type[cutlass.Numeric]:
@@ -1093,10 +1103,14 @@ def _compute_score_tile_scaled(
             token_idx = Int32(sTokenIdx[token_local])
             valid = token_local < tile_tokens
             if valid:
-                # DSv4 FlashMLA treats active negative sentinel entries as
-                # zero-KV finite-score slots. The staging path already clears
-                # K/V and scales for negative indices, so keep those lanes live
-                # and only mask true positive out-of-range token ids.
+                # Default to the legacy 3cf DSv4 contract. The b23 finite
+                # zero-score sentinel policy is retained as an explicit opt-in.
+                if cutlass.const_expr(
+                    os.environ.get(_ENV_ACTIVE_SENTINEL_ZERO, "0").strip().lower()
+                    not in _ENV_TRUE_VALUES
+                ):
+                    valid = valid and token_idx >= Int32(0)
+            if valid:
                 valid = valid and token_idx < num_kv
             if valid:
                 valid = valid and head_idx < num_heads
@@ -1904,8 +1918,14 @@ def _compute_score_tile_scaled_from_staged_nope(
             token_idx = Int32(sTokenIdx[token_local])
             valid = token_local < tile_tokens
             if valid:
-                # Active negative sentinel entries intentionally contribute a
-                # finite zero score to match the DSv4 FlashMLA contract.
+                # Default to the legacy 3cf DSv4 contract. The b23 finite
+                # zero-score sentinel policy is retained as an explicit opt-in.
+                if cutlass.const_expr(
+                    os.environ.get(_ENV_ACTIVE_SENTINEL_ZERO, "0").strip().lower()
+                    not in _ENV_TRUE_VALUES
+                ):
+                    valid = valid and token_idx >= Int32(0)
+            if valid:
                 valid = valid and token_idx < num_kv
             if valid:
                 valid = valid and head_idx < num_heads
@@ -2147,8 +2167,14 @@ def _qk_compute_from_staged_data(
             token_idx = Int32(sTokenIdx[token_local])
             valid = token_local < tile_tokens
             if valid:
-                # Active negative sentinel entries intentionally contribute a
-                # finite zero score to match the DSv4 FlashMLA contract.
+                # Default to the legacy 3cf DSv4 contract. The b23 finite
+                # zero-score sentinel policy is retained as an explicit opt-in.
+                if cutlass.const_expr(
+                    os.environ.get(_ENV_ACTIVE_SENTINEL_ZERO, "0").strip().lower()
+                    not in _ENV_TRUE_VALUES
+                ):
+                    valid = valid and token_idx >= Int32(0)
+            if valid:
                 valid = valid and token_idx < num_kv
             if valid:
                 valid = valid and head_idx < num_heads
@@ -2917,12 +2943,13 @@ class DSv4QKScoreProbe:
                 )
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _build_sparse_mla_kernel_for_shape(
     traits: SparseMLATraits,
     head_tiles: int,
+    active_sentinel_zero_policy: int,
 ) -> SparseMLAKernel:
-    del traits
+    del traits, active_sentinel_zero_policy
     return SparseMLAKernel(head_tiles)
 
 
@@ -2931,8 +2958,9 @@ def _build_page_major_loader_probe() -> DSv4PageMajorLoaderProbe:
     return DSv4PageMajorLoaderProbe()
 
 
-@lru_cache(maxsize=1)
-def _build_qk_score_probe() -> DSv4QKScoreProbe:
+@lru_cache(maxsize=2)
+def _build_qk_score_probe(active_sentinel_zero_policy: int) -> DSv4QKScoreProbe:
+    del active_sentinel_zero_policy
     return DSv4QKScoreProbe()
 
 
@@ -3021,7 +3049,8 @@ def run_qk_score_probe(
         sm_scale_tensor = sm_scale
     else:
         sm_scale_tensor = torch.tensor([sm_scale], dtype=torch.float32, device=q_all.device)
-    kernel = _build_qk_score_probe()
+    active_sentinel_zero_policy = _active_sentinel_zero_policy_key()
+    kernel = _build_qk_score_probe(active_sentinel_zero_policy)
     args = (
         _to_kernel_tensor(q_u32, cutlass.Uint32, assumed_align=16),
         _to_kernel_tensor(kv_pages_u32, cutlass.Uint32, assumed_align=16, mark_dynamic=False),
@@ -3037,6 +3066,7 @@ def run_qk_score_probe(
         _tensor_meta_key(page_table_1),
         _tensor_meta_key(active_token_counts),
         _tensor_meta_key(score_out),
+        (_ENV_ACTIVE_SENTINEL_ZERO, active_sentinel_zero_policy),
     )
     _run_cached_host_launcher(kernel, cache_key, args)
 
@@ -3121,7 +3151,12 @@ def run_sparse_mla_kernel(
             raise ValueError("lse_output must be on the same device as q_all")
 
     head_tiles = (int(output.shape[1]) + _MLA_HEADS_PER_TILE - 1) // _MLA_HEADS_PER_TILE
-    kernel = _build_sparse_mla_kernel_for_shape(traits, head_tiles)
+    active_sentinel_zero_policy = _active_sentinel_zero_policy_key()
+    kernel = _build_sparse_mla_kernel_for_shape(
+        traits,
+        head_tiles,
+        active_sentinel_zero_policy,
+    )
     lse_arg = (
         None
         if lse_output is None
@@ -3155,5 +3190,6 @@ def run_sparse_mla_kernel(
         traits,
         head_tiles,
         str(output.dtype),
+        (_ENV_ACTIVE_SENTINEL_ZERO, active_sentinel_zero_policy),
     )
     _run_cached_host_launcher(kernel, cache_key, args)

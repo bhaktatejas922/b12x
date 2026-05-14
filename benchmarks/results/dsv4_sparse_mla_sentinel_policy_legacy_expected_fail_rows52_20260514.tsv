@@ -1,0 +1,3 @@
+extra_mode	active_sentinel_zero	main_pattern	pattern	correct	out_cos_v1	out_cos_v1_real	out_max_abs_v1	lse_max_abs_v1
+cr4	0	default	all_invalid_active1	0	0.999711752	0.999712348	0.083007812	0.320896566
+cr128	0	default	all_invalid_active1	0	0.999656320	0.999656439	0.083007812	0.320242465
