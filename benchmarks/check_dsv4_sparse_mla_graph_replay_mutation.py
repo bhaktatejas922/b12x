@@ -76,6 +76,8 @@ def _run_case(
     heads: int,
     width: int,
     pages: int,
+    main_page_block: int,
+    main_physical_stride: int,
     extra_mode: str,
     extra_pages: int,
     seed: int,
@@ -87,6 +89,8 @@ def _run_case(
         heads=heads,
         width=width,
         pages=pages,
+        main_page_block=main_page_block,
+        main_physical_stride=main_physical_stride,
         extra_mode=extra_mode,
         extra_pages=extra_pages,
         seed=seed,
@@ -96,6 +100,8 @@ def _run_case(
         heads=heads,
         width=width,
         pages=pages,
+        main_page_block=main_page_block,
+        main_physical_stride=main_physical_stride,
         extra_mode=extra_mode,
         extra_pages=extra_pages,
         seed=seed + 100_003,
@@ -166,17 +172,25 @@ def _run_case(
     out_a2 = graph_out.clone()
     lse_a2 = graph_lse.clone()
 
-    def out_cos(out: torch.Tensor, ref: torch.Tensor) -> float:
+    def out_cos_real(out: torch.Tensor, ref: torch.Tensor) -> float:
         return _cosine(out[..., :DSV4_V_REAL_DIM], ref.unsqueeze(1)[..., :DSV4_V_REAL_DIM])
 
-    out_a_cos_ref = out_cos(out_a, ref_a)
-    out_b_cos_ref = out_cos(out_b, ref_b)
-    out_b_cos_a_ref = out_cos(out_b, ref_a)
-    out_a2_cos_ref = out_cos(out_a2, ref_a)
+    def out_cos_full(out: torch.Tensor, ref: torch.Tensor) -> float:
+        return _cosine(out, ref.unsqueeze(1))
+
+    out_a_cos_ref_real = out_cos_real(out_a, ref_a)
+    out_b_cos_ref_real = out_cos_real(out_b, ref_b)
+    out_b_cos_a_ref_real = out_cos_real(out_b, ref_a)
+    out_a2_cos_ref_real = out_cos_real(out_a2, ref_a)
+    out_a_cos_ref = out_cos_full(out_a, ref_a)
+    out_b_cos_ref = out_cos_full(out_b, ref_b)
+    out_b_cos_a_ref = out_cos_full(out_b, ref_a)
+    out_a2_cos_ref = out_cos_full(out_a2, ref_a)
     lse_a_max_abs = float((lse_a[:, 0] - ref_lse_a).abs().max().item())
     lse_b_max_abs = float((lse_b[:, 0] - ref_lse_b).abs().max().item())
     lse_a2_max_abs = float((lse_a2[:, 0] - ref_lse_a).abs().max().item())
     changed = float((out_b[..., :DSV4_V_REAL_DIM] - out_a[..., :DSV4_V_REAL_DIM]).abs().max().item())
+    max_abs_b_ref = float((out_b - ref_b.unsqueeze(1)).abs().max().item())
     passed = (
         out_a_cos_ref >= 0.999
         and out_b_cos_ref >= 0.999
@@ -192,6 +206,8 @@ def _run_case(
         "heads": heads,
         "width": width,
         "pages": pages,
+        "main_page_block": main_page_block,
+        "main_physical_stride": main_physical_stride,
         "extra_mode": extra_mode,
         "extra_pages": extra_pages if extra_mode != "none" else 0,
         "sink": sink_enabled,
@@ -201,9 +217,14 @@ def _run_case(
         "out_b_cos_ref": out_b_cos_ref,
         "out_b_cos_a_ref": out_b_cos_a_ref,
         "out_a2_cos_ref": out_a2_cos_ref,
+        "out_a_cos_ref_real": out_a_cos_ref_real,
+        "out_b_cos_ref_real": out_b_cos_ref_real,
+        "out_b_cos_a_ref_real": out_b_cos_a_ref_real,
+        "out_a2_cos_ref_real": out_a2_cos_ref_real,
         "lse_a_max_abs": lse_a_max_abs,
         "lse_b_max_abs": lse_b_max_abs,
         "lse_a2_max_abs": lse_a2_max_abs,
+        "out_b_max_abs_ref": max_abs_b_ref,
         "out_b_vs_a_max_abs": changed,
     }
 
@@ -214,6 +235,18 @@ def main() -> int:
     parser.add_argument("--heads", type=int, default=64)
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--pages", type=int, default=508)
+    parser.add_argument(
+        "--main-page-block",
+        type=int,
+        default=256,
+        help="Logical main-tier tokens per page. Use 128 for DSv4 SWA and 256 for full pages.",
+    )
+    parser.add_argument(
+        "--main-physical-stride",
+        type=int,
+        default=149760,
+        help="Physical bytes per main-tier page. DSv4 SWA uses 74880; full pages use 149760.",
+    )
     parser.add_argument("--extra-modes", default="none,cr4,cr128")
     parser.add_argument("--extra-pages", type=int, default=5074)
     parser.add_argument("--sink-modes", default="on")
@@ -261,6 +294,8 @@ def main() -> int:
                     heads=args.heads,
                     width=args.width,
                     pages=args.pages,
+                    main_page_block=args.main_page_block,
+                    main_physical_stride=args.main_physical_stride,
                     extra_mode=extra_mode,
                     extra_pages=args.extra_pages,
                     seed=args.seed + row_idx * 1000 + mode_idx * 100 + sink_idx * 10,
@@ -271,9 +306,12 @@ def main() -> int:
                 print(
                     "RESULT "
                     f"rows={row_count} extra={extra_mode} sink={int(sink_enabled)} "
+                    f"main_page_block={args.main_page_block} "
+                    f"main_stride={args.main_physical_stride} "
                     f"calls_per_graph={args.calls_per_graph} "
                     f"passed={result['passed']} "
                     f"b_cos={result['out_b_cos_ref']:.6f} "
+                    f"b_cos_real={result['out_b_cos_ref_real']:.6f} "
                     f"b_vs_a_cos={result['out_b_cos_a_ref']:.6f} "
                     f"b_lse={result['lse_b_max_abs']:.6g} "
                     f"changed={result['out_b_vs_a_max_abs']:.6g}"
@@ -289,6 +327,8 @@ def main() -> int:
             "B12X_MLA_FORCE_REFERENCE": os.environ.get("B12X_MLA_FORCE_REFERENCE"),
         },
         "calls_per_graph": args.calls_per_graph,
+        "main_page_block": args.main_page_block,
+        "main_physical_stride": args.main_physical_stride,
         "results": results,
     }
     if args.output_json is not None:
@@ -298,20 +338,24 @@ def main() -> int:
         args.output_tsv.parent.mkdir(parents=True, exist_ok=True)
         with args.output_tsv.open("w", encoding="utf-8") as handle:
             handle.write(
-                "rows\theads\twidth\textra_mode\textra_pages\tsink\tpassed\t"
+                "rows\theads\twidth\tmain_page_block\tmain_physical_stride\textra_mode\textra_pages\tsink\tpassed\t"
                 "calls_per_graph\tout_a_cos_ref\tout_b_cos_ref\tout_b_cos_a_ref\tout_a2_cos_ref\t"
-                "lse_a_max_abs\tlse_b_max_abs\tlse_a2_max_abs\tout_b_vs_a_max_abs\n"
+                "out_b_cos_ref_real\tlse_a_max_abs\tlse_b_max_abs\tlse_a2_max_abs\t"
+                "out_b_max_abs_ref\tout_b_vs_a_max_abs\n"
             )
             for result in results:
                 handle.write(
                     f"{result['rows']}\t{result['heads']}\t{result['width']}\t"
+                    f"{result['main_page_block']}\t{result['main_physical_stride']}\t"
                     f"{result['extra_mode']}\t{result['extra_pages']}\t"
                     f"{int(result['sink'])}\t{str(result['passed']).lower()}\t"
                     f"{result['calls_per_graph']}\t"
                     f"{result['out_a_cos_ref']:.10f}\t{result['out_b_cos_ref']:.10f}\t"
                     f"{result['out_b_cos_a_ref']:.10f}\t{result['out_a2_cos_ref']:.10f}\t"
+                    f"{result['out_b_cos_ref_real']:.10f}\t"
                     f"{result['lse_a_max_abs']:.8f}\t{result['lse_b_max_abs']:.8f}\t"
-                    f"{result['lse_a2_max_abs']:.8f}\t{result['out_b_vs_a_max_abs']:.8f}\n"
+                    f"{result['lse_a2_max_abs']:.8f}\t{result['out_b_max_abs_ref']:.8f}\t"
+                    f"{result['out_b_vs_a_max_abs']:.8f}\n"
                 )
     return 0 if all(result["passed"] for result in results) else 1
 

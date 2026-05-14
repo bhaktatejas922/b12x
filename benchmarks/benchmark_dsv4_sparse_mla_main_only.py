@@ -102,11 +102,16 @@ def _with_page_padding(
     )
 
 
-def _with_live_page_padding(raw_pages: torch.Tensor) -> torch.Tensor:
+def _with_live_page_padding(
+    raw_pages: torch.Tensor,
+    *,
+    page_block: int = MAIN_PAGE_BLOCK,
+    physical_stride: int = MAIN_PHYSICAL_STRIDE,
+) -> torch.Tensor:
     return _with_page_padding(
         raw_pages,
-        page_block=MAIN_PAGE_BLOCK,
-        physical_stride=MAIN_PHYSICAL_STRIDE,
+        page_block=page_block,
+        physical_stride=physical_stride,
     )
 
 
@@ -187,13 +192,18 @@ def _make_case(
     heads: int,
     width: int,
     pages: int,
+    main_page_block: int = MAIN_PAGE_BLOCK,
+    main_physical_stride: int = MAIN_PHYSICAL_STRIDE,
+    q_scale: float = 0.06,
+    k_nope_scale: float = 0.20,
+    k_rope_scale: float = 0.04,
     extra_mode: str,
     extra_pages: int,
     seed: int,
 ) -> dict[str, torch.Tensor]:
     device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(seed)
-    tokens = max(pages * MAIN_PAGE_BLOCK, width)
+    tokens = max(pages * main_page_block, width)
     q = torch.randn(
         rows,
         1,
@@ -202,23 +212,25 @@ def _make_case(
         dtype=torch.bfloat16,
         device=device,
         generator=gen,
-    ) * 0.06
+    ) * q_scale
     k_nope = torch.randn(
         tokens,
         448,
         dtype=torch.bfloat16,
         device=device,
         generator=gen,
-    ) * 0.20
+    ) * k_nope_scale
     k_rope = torch.randn(
         tokens,
         64,
         dtype=torch.bfloat16,
         device=device,
         generator=gen,
-    ) * 0.04
+    ) * k_rope_scale
     cache = _with_live_page_padding(
-        pack_mla_kv_pages_reference(k_nope, k_rope, page_block=MAIN_PAGE_BLOCK)
+        pack_mla_kv_pages_reference(k_nope, k_rope, page_block=main_page_block),
+        page_block=main_page_block,
+        physical_stride=main_physical_stride,
     )
     base = torch.arange(width, dtype=torch.int32, device=device)
     if tokens > width:
@@ -348,6 +360,11 @@ def _bench_case(
     heads: int,
     width: int,
     pages: int,
+    main_page_block: int,
+    main_physical_stride: int,
+    q_scale: float,
+    k_nope_scale: float,
+    k_rope_scale: float,
     extra_mode: str,
     extra_pages: int,
     warmup: int,
@@ -362,6 +379,11 @@ def _bench_case(
         heads=heads,
         width=width,
         pages=pages,
+        main_page_block=main_page_block,
+        main_physical_stride=main_physical_stride,
+        q_scale=q_scale,
+        k_nope_scale=k_nope_scale,
+        k_rope_scale=k_rope_scale,
         extra_mode=extra_mode,
         extra_pages=extra_pages,
         seed=seed,
@@ -413,17 +435,25 @@ def _bench_case(
     )
     torch.cuda.synchronize()
 
-    v1_out_cos = _cosine(v1_out[..., :DSV4_V_REAL_DIM], expected.unsqueeze(1)[..., :DSV4_V_REAL_DIM])
-    b12x_out_cos = _cosine(
+    v1_out_cos_real = _cosine(
+        v1_out[..., :DSV4_V_REAL_DIM],
+        expected.unsqueeze(1)[..., :DSV4_V_REAL_DIM],
+    )
+    b12x_out_cos_real = _cosine(
         b12x_out[..., :DSV4_V_REAL_DIM],
         expected.unsqueeze(1)[..., :DSV4_V_REAL_DIM],
     )
+    v1_out_cos = _cosine(v1_out, expected.unsqueeze(1))
+    b12x_out_cos = _cosine(b12x_out, expected.unsqueeze(1))
     v1_lse_max_abs = float((v1_lse[:, 0] - expected_lse).abs().max().item())
     b12x_lse_max_abs = float((b12x_lse[:, 0] - expected_lse).abs().max().item())
-    b12x_vs_v1_cos = _cosine(
+    b12x_vs_v1_cos_real = _cosine(
         b12x_out[..., :DSV4_V_REAL_DIM],
         v1_out[..., :DSV4_V_REAL_DIM],
     )
+    b12x_vs_v1_cos = _cosine(b12x_out, v1_out)
+    b12x_max_abs = float((b12x_out - expected.unsqueeze(1)).abs().max().item())
+    b12x_vs_v1_max_abs = float((b12x_out - v1_out).abs().max().item())
     correct = (
         b12x_out_cos >= 0.999
         and b12x_vs_v1_cos >= 0.999
@@ -469,6 +499,11 @@ def _bench_case(
         "heads": heads,
         "width": width,
         "pages": pages,
+        "main_page_block": main_page_block,
+        "main_physical_stride": main_physical_stride,
+        "q_scale": q_scale,
+        "k_nope_scale": k_nope_scale,
+        "k_rope_scale": k_rope_scale,
         "extra_mode": extra_mode,
         "extra_pages": extra_pages if extra_mode != "none" else 0,
         "graph": graph,
@@ -478,13 +513,18 @@ def _bench_case(
         "v1": {
             **v1_timing,
             "out_cos_ref": v1_out_cos,
+            "out_cos_ref_real": v1_out_cos_real,
             "lse_max_abs_ref": v1_lse_max_abs,
         },
         "b12x": {
             **b12x_timing,
             "out_cos_ref": b12x_out_cos,
+            "out_cos_ref_real": b12x_out_cos_real,
             "out_cos_v1": b12x_vs_v1_cos,
+            "out_cos_v1_real": b12x_vs_v1_cos_real,
             "lse_max_abs_ref": b12x_lse_max_abs,
+            "max_abs_ref": b12x_max_abs,
+            "max_abs_v1": b12x_vs_v1_max_abs,
         },
         "speedup_median": speedup,
     }
@@ -496,6 +536,21 @@ def main() -> None:
     parser.add_argument("--heads", type=int, default=64)
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--pages", type=int, default=462)
+    parser.add_argument(
+        "--main-page-block",
+        type=int,
+        default=MAIN_PAGE_BLOCK,
+        help="Logical main-tier tokens per page. Use 128 for DSv4 SWA and 256 for full pages.",
+    )
+    parser.add_argument(
+        "--main-physical-stride",
+        type=int,
+        default=MAIN_PHYSICAL_STRIDE,
+        help="Physical bytes per main-tier page. DSv4 SWA uses 74880; full pages use 149760.",
+    )
+    parser.add_argument("--q-scale", type=float, default=0.06)
+    parser.add_argument("--k-nope-scale", type=float, default=0.20)
+    parser.add_argument("--k-rope-scale", type=float, default=0.04)
     parser.add_argument(
         "--extra-modes",
         default="none",
@@ -567,6 +622,11 @@ def main() -> None:
                     heads=args.heads,
                     width=args.width,
                     pages=args.pages,
+                    main_page_block=args.main_page_block,
+                    main_physical_stride=args.main_physical_stride,
+                    q_scale=args.q_scale,
+                    k_nope_scale=args.k_nope_scale,
+                    k_rope_scale=args.k_rope_scale,
                     extra_mode=extra_mode,
                     extra_pages=args.extra_pages,
                     warmup=args.warmup,
@@ -580,6 +640,11 @@ def main() -> None:
                 print(
                     "RESULT "
                     f"rows={rows} heads={args.heads} width={args.width} "
+                    f"main_page_block={args.main_page_block} "
+                    f"main_stride={args.main_physical_stride} "
+                    f"q_scale={args.q_scale:g} "
+                    f"k_nope_scale={args.k_nope_scale:g} "
+                    f"k_rope_scale={args.k_rope_scale:g} "
                     f"extra={extra_mode} sink={int(sink_enabled)} "
                     f"calls_per_graph={args.calls_per_graph} "
                     f"v1_median_us={result['v1']['median_us']:.3f} "
@@ -589,6 +654,7 @@ def main() -> None:
                     f"b12x_capture_s={result['b12x'].get('capture_wall_s', 0.0):.3f} "
                     f"correct={result['correct']} "
                     f"b12x_cos_ref={result['b12x']['out_cos_ref']:.6f} "
+                    f"b12x_cos_ref_real={result['b12x']['out_cos_ref_real']:.6f} "
                     f"b12x_lse_max_abs={result['b12x']['lse_max_abs_ref']:.6g}"
                 )
 
@@ -603,6 +669,11 @@ def main() -> None:
             "DSV4_SPARSE_DECODE_HEADS_PER_CTA": os.environ.get("DSV4_SPARSE_DECODE_HEADS_PER_CTA"),
         },
         "calls_per_graph": args.calls_per_graph,
+        "main_page_block": args.main_page_block,
+        "main_physical_stride": args.main_physical_stride,
+        "q_scale": args.q_scale,
+        "k_nope_scale": args.k_nope_scale,
+        "k_rope_scale": args.k_rope_scale,
         "results": results,
     }
     if args.output_json is not None:
@@ -612,14 +683,16 @@ def main() -> None:
         args.output_tsv.parent.mkdir(parents=True, exist_ok=True)
         with args.output_tsv.open("w", encoding="utf-8") as handle:
             handle.write(
-                "rows\theads\twidth\textra_mode\textra_pages\tgraph\tsink\tcalls_per_graph\t"
+                "rows\theads\twidth\tmain_page_block\tmain_physical_stride\tq_scale\tk_nope_scale\tk_rope_scale\textra_mode\textra_pages\tgraph\tsink\tcalls_per_graph\t"
                 "correct\tv1_median_us\tb12x_median_us\tspeedup_median\tv1_capture_wall_s\t"
-                "b12x_capture_wall_s\tb12x_cos_ref\t"
-                "b12x_lse_max_abs_ref\n"
+                "b12x_capture_wall_s\tb12x_cos_ref\tb12x_cos_ref_real\t"
+                "b12x_lse_max_abs_ref\tb12x_max_abs_ref\n"
             )
             for result in results:
                 handle.write(
                     f"{result['rows']}\t{result['heads']}\t{result['width']}\t"
+                    f"{result['main_page_block']}\t{result['main_physical_stride']}\t"
+                    f"{result['q_scale']}\t{result['k_nope_scale']}\t{result['k_rope_scale']}\t"
                     f"{result['extra_mode']}\t{result['extra_pages']}\t"
                     f"{int(bool(result['graph']))}\t{int(bool(result['sink']))}\t"
                     f"{result['calls_per_graph']}\t{int(bool(result['correct']))}\t"
@@ -629,7 +702,9 @@ def main() -> None:
                     f"{result['v1'].get('capture_wall_s', 0.0):.6f}\t"
                     f"{result['b12x'].get('capture_wall_s', 0.0):.6f}\t"
                     f"{result['b12x']['out_cos_ref']:.9f}\t"
-                    f"{result['b12x']['lse_max_abs_ref']:.9f}\n"
+                    f"{result['b12x']['out_cos_ref_real']:.9f}\t"
+                    f"{result['b12x']['lse_max_abs_ref']:.9f}\t"
+                    f"{result['b12x']['max_abs_ref']:.9f}\n"
                 )
     if not all(bool(result["correct"]) for result in results):
         raise SystemExit(1)
