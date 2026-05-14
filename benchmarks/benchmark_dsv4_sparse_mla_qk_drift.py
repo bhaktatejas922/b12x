@@ -87,6 +87,7 @@ def _ref_score_stats(
     total_heads = 0
     score_abs_mean_sum = 0.0
     score_abs_max_sum = 0.0
+    _fp8_e4m3_max = float(torch.finfo(torch.float8_e4m3fn).max)
     rows = int(q_f.shape[0])
     heads = int(q_f.shape[1])
     for row in range(rows):
@@ -104,15 +105,34 @@ def _ref_score_stats(
             continue
         k_sel = torch.cat(chunks, dim=0)
         scores = torch.matmul(q_f[row], k_sel.transpose(0, 1)) * float(sm_scale)
-        quant_scores = torch.matmul(q_f[row].to(torch.bfloat16).to(torch.float32), k_sel.to(torch.bfloat16).to(torch.float32).transpose(0, 1)) * float(sm_scale)
-        diff = (scores - quant_scores).abs()
+
+        # Fast B12X QK proxy: the production MXFP8 path quantizes BF16 Q NoPE
+        # to E4M3 with unit scale, multiplies it by dequantized FP8 K NoPE,
+        # then adds the BF16 RoPE term. This intentionally does not model MMA
+        # rounding exactly; it is a cheap rank/order gate for the acceptance
+        # sensitive part that cosine misses.
+        q_nope = q_f[row, :, :448]
+        q_rope = q_f[row, :, 448:]
+        k_nope = k_sel[:, :448]
+        k_rope = k_sel[:, 448:]
+        q_nope_e4m3 = (
+            q_nope.clamp(min=-_fp8_e4m3_max, max=_fp8_e4m3_max)
+            .to(torch.float8_e4m3fn)
+            .to(torch.float32)
+        )
+        fast_proxy_scores = (
+            torch.matmul(q_nope_e4m3, k_nope.transpose(0, 1))
+            + torch.matmul(q_rope, k_rope.transpose(0, 1))
+        ) * float(sm_scale)
+
+        diff = (scores - fast_proxy_scores).abs()
         score_abs_mean_sum += float(diff.mean().item())
         score_abs_max_sum += float(diff.max().item())
         local_k = min(topk_probe, int(scores.shape[-1]))
         if local_k <= 0:
             continue
         ref_top = torch.topk(scores, k=local_k, dim=-1).indices
-        approx_top = torch.topk(quant_scores, k=local_k, dim=-1).indices
+        approx_top = torch.topk(fast_proxy_scores, k=local_k, dim=-1).indices
         argmax_agree += int((ref_top[:, 0] == approx_top[:, 0]).sum().item())
         for h in range(heads):
             a = set(int(x) for x in ref_top[h].tolist())
@@ -160,6 +180,11 @@ def _case_result(
     warmup: int,
     iters: int,
     topk_probe: int,
+    q_scale: float,
+    k_nope_scale: float,
+    k_rope_scale: float,
+    main_page_block: int,
+    main_physical_stride: int,
     seed: int,
 ) -> dict[str, object]:
     case = _make_case(
@@ -167,11 +192,11 @@ def _case_result(
         heads=heads,
         width=width,
         pages=pages,
-        main_page_block=256,
-        main_physical_stride=149760,
-        q_scale=0.06,
-        k_nope_scale=0.20,
-        k_rope_scale=0.04,
+        main_page_block=main_page_block,
+        main_physical_stride=main_physical_stride,
+        q_scale=q_scale,
+        k_nope_scale=k_nope_scale,
+        k_rope_scale=k_rope_scale,
         extra_mode=extra_mode,
         extra_pages=extra_pages,
         seed=seed,
@@ -218,6 +243,11 @@ def _case_result(
         "heads": heads,
         "width": width,
         "pages": pages,
+        "main_page_block": main_page_block,
+        "main_physical_stride": main_physical_stride,
+        "q_scale": q_scale,
+        "k_nope_scale": k_nope_scale,
+        "k_rope_scale": k_rope_scale,
         "extra_mode": extra_mode,
         "extra_pages": extra_pages if extra_mode != "none" else 0,
         "fast": {
@@ -249,6 +279,11 @@ def main() -> None:
     parser.add_argument("--heads", type=int, default=64)
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--pages", type=int, default=508)
+    parser.add_argument("--main-page-block", type=int, default=256)
+    parser.add_argument("--main-physical-stride", type=int, default=149760)
+    parser.add_argument("--q-scale", type=float, default=0.06)
+    parser.add_argument("--k-nope-scale", type=float, default=0.20)
+    parser.add_argument("--k-rope-scale", type=float, default=0.04)
     parser.add_argument("--extra-mode", choices=("none", "cr4", "cr128"), default="none")
     parser.add_argument("--extra-pages", type=int, default=5074)
     parser.add_argument("--warmup", type=int, default=4)
@@ -277,6 +312,11 @@ def main() -> None:
             warmup=args.warmup,
             iters=args.iters,
             topk_probe=args.topk_probe,
+            q_scale=args.q_scale,
+            k_nope_scale=args.k_nope_scale,
+            k_rope_scale=args.k_rope_scale,
+            main_page_block=args.main_page_block,
+            main_physical_stride=args.main_physical_stride,
             seed=args.seed + idx,
         )
         results.append(result)
@@ -301,6 +341,11 @@ def main() -> None:
             "B12X_MLA_DSV4_ENABLE_KERNEL": os.environ.get("B12X_MLA_DSV4_ENABLE_KERNEL"),
             "B12X_MLA_DEBUG_QK_BF16": os.environ.get("B12X_MLA_DEBUG_QK_BF16"),
         },
+        "main_page_block": args.main_page_block,
+        "main_physical_stride": args.main_physical_stride,
+        "q_scale": args.q_scale,
+        "k_nope_scale": args.k_nope_scale,
+        "k_rope_scale": args.k_rope_scale,
         "results": results,
     }
     if args.output_json is not None:
@@ -310,7 +355,8 @@ def main() -> None:
         args.output_tsv.parent.mkdir(parents=True, exist_ok=True)
         with args.output_tsv.open("w", encoding="utf-8") as f:
             f.write(
-                "rows\theads\twidth\tpages\textra_mode\textra_pages\t"
+                "rows\theads\twidth\tpages\tmain_page_block\tmain_physical_stride\t"
+                "q_scale\tk_nope_scale\tk_rope_scale\textra_mode\textra_pages\t"
                 "fast_median_us\tbf16_median_us\tspeed_ratio_fast_vs_bf16\t"
                 "fast_cos_ref\tfast_lse_max_abs_ref\tbf16_lse_max_abs_ref\t"
                 "score_proxy_argmax_agree\tscore_proxy_topk_overlap\t"
@@ -319,6 +365,8 @@ def main() -> None:
             for r in results:
                 f.write(
                     f"{r['rows']}\t{r['heads']}\t{r['width']}\t{r['pages']}\t"
+                    f"{r['main_page_block']}\t{r['main_physical_stride']}\t"
+                    f"{r['q_scale']}\t{r['k_nope_scale']}\t{r['k_rope_scale']}\t"
                     f"{r['extra_mode']}\t{r['extra_pages']}\t"
                     f"{r['fast']['median_us']:.6f}\t{r['bf16_qk']['median_us']:.6f}\t"
                     f"{r['speed_ratio_fast_vs_bf16']:.6f}\t"
@@ -331,4 +379,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
