@@ -99,6 +99,12 @@ def benchmark_shape(shape: DSv4MoEShape, *, args: argparse.Namespace, device: to
         candidate_exact_max_rows_per_expert=args.candidate_exact_max_rows_per_expert,
         candidate_static_vector_scatter=args.candidate_static_vector_scatter,
         candidate_static_vector_scatter_width16=args.candidate_static_vector_scatter_width16,
+        candidate_static_share_gated_smem=args.candidate_static_share_gated_smem,
+        candidate_static_mma_regs=args.candidate_static_mma_regs,
+        candidate_static_exact_mma_m_tiles=args.candidate_static_exact_mma_m_tiles,
+        candidate_dsv4_small_m_tile=args.candidate_dsv4_small_m_tile,
+        candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
+        candidate_static_scatter_last_slice_only=args.candidate_static_scatter_last_slice_only,
     )
     flashinfer_launch = make_flashinfer_launch(
         case,
@@ -218,6 +224,37 @@ def parse_args() -> argparse.Namespace:
         "--candidate-static-vector-scatter-width16",
         action="store_true",
         help="Set B12X_STATIC_VECTOR_SCATTER_WIDTH16=1 only for the B12X direct leg.",
+    )
+    parser.add_argument(
+        "--candidate-static-share-gated-smem",
+        action="store_true",
+        help="Set B12X_STATIC_SHARE_GATED_SMEM=1 only for the B12X direct leg.",
+    )
+    parser.add_argument(
+        "--candidate-static-mma-regs",
+        type=int,
+        default=None,
+        help="Set B12X_STATIC_MMA_REGS only for the B12X direct leg.",
+    )
+    parser.add_argument(
+        "--candidate-static-exact-mma-m-tiles",
+        action="store_true",
+        help="Set B12X_STATIC_EXACT_MMA_M_TILES=1 only for the B12X direct leg.",
+    )
+    parser.add_argument(
+        "--candidate-dsv4-small-m-tile",
+        action="store_true",
+        help="Set B12X_MOE_DSV4_SMALL_M_TILE=1 only for the B12X direct leg.",
+    )
+    parser.add_argument(
+        "--candidate-dsv4-hot-token-reduce",
+        action="store_true",
+        help="Set B12X_DSV4_HOT_TOKEN_REDUCE=1 only for the B12X direct leg.",
+    )
+    parser.add_argument(
+        "--candidate-static-scatter-last-slice-only",
+        action="store_true",
+        help="Set B12X_STATIC_SCATTER_LAST_SLICE_ONLY=1 only for the B12X direct leg.",
     )
     parser.add_argument(
         "--candidate-quant-mode",
