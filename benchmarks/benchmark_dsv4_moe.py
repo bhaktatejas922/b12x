@@ -76,6 +76,7 @@ class BenchmarkRow:
     direct: Timing
     speedup: float
     direct_hits: int
+    flashinfer_dynamic_hits: int
     micro_hits: int
     micro_rejects: int
     passed: bool
@@ -294,6 +295,9 @@ def make_launch(
     candidate_dsv4_small_m_tile: bool,
     candidate_dsv4_hot_token_reduce: bool,
     candidate_static_scatter_last_slice_only: bool,
+    candidate_dynamic_backend: str | None,
+    tp_size: int,
+    tp_rank: int,
 ) -> Callable[[], torch.Tensor]:
     workspace = allocate_tp_moe_workspace_pool()
     env_value = "0" if (direct and candidate_disable_dsv4_direct) else ("1" if direct else "0")
@@ -345,6 +349,10 @@ def make_launch(
             if direct and candidate_static_scatter_last_slice_only:
                 stack.enter_context(_env("B12X_STATIC_SCATTER_LAST_SLICE_ONLY", "1"))
                 stack.enter_context(_env("B12X_BENCHMARK_UNSAFE_SCATTER_LAST_SLICE_ONLY", "1"))
+            if direct and candidate_dynamic_backend is not None:
+                stack.enter_context(
+                    _env("B12X_DSV4_DYNAMIC_MOE_BACKEND", candidate_dynamic_backend)
+                )
             return b12x_moe_fp4(
                 case.x,
                 a1_gscale,
@@ -363,6 +371,8 @@ def make_launch(
                 input_scales_static=False,
                 activation="silu",
                 quant_mode=quant_mode,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
             )
 
     return launch
@@ -387,6 +397,7 @@ def candidate_changes_backend_plan(args: argparse.Namespace) -> bool:
         or args.candidate_dsv4_small_m_tile
         or args.candidate_dsv4_hot_token_reduce
         or args.candidate_static_scatter_last_slice_only
+        or args.candidate_dynamic_backend is not None
         or args.candidate_quant_mode != "nvfp4"
     )
 
@@ -466,6 +477,9 @@ def benchmark_shape(
         candidate_dsv4_small_m_tile=False,
         candidate_dsv4_hot_token_reduce=False,
         candidate_static_scatter_last_slice_only=False,
+        candidate_dynamic_backend=None,
+        tp_size=args.tp_size,
+        tp_rank=args.tp_rank,
     )
     direct_launch = make_launch(
         case,
@@ -487,6 +501,9 @@ def benchmark_shape(
         candidate_dsv4_small_m_tile=args.candidate_dsv4_small_m_tile,
         candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
         candidate_static_scatter_last_slice_only=args.candidate_static_scatter_last_slice_only,
+        candidate_dynamic_backend=args.candidate_dynamic_backend,
+        tp_size=args.tp_size,
+        tp_rank=args.tp_rank,
     )
 
     generic_launch()
@@ -526,6 +543,10 @@ def benchmark_shape(
     speedup = generic_timing.median_us / direct_timing.median_us
     counters_after_graph = get_tp_moe_debug_counters()
     direct_hits = counters_after_graph["dsv4_silu_direct_hits"] - counters_before_graph["dsv4_silu_direct_hits"]
+    flashinfer_dynamic_hits = (
+        counters_after_graph["flashinfer_dynamic_launch_hits"]
+        - counters_before_graph["flashinfer_dynamic_launch_hits"]
+    )
     micro_hits = counters_after_graph["micro_direct_launch_hits"] - counters_before_graph["micro_direct_launch_hits"]
     micro_rejects = (
         counters_after_graph["micro_direct_launch_rejects"]
@@ -533,6 +554,7 @@ def benchmark_shape(
     )
     candidate_dispatched = (
         direct_hits > 0
+        or flashinfer_dynamic_hits > 0
         or micro_hits > 0
         or args.candidate_tile_mn is not None
         or args.candidate_static_max_active_clusters is not None
@@ -557,6 +579,7 @@ def benchmark_shape(
         direct=direct_timing,
         speedup=speedup,
         direct_hits=direct_hits,
+        flashinfer_dynamic_hits=flashinfer_dynamic_hits,
         micro_hits=micro_hits,
         micro_rejects=micro_rejects,
         passed=passed,
@@ -593,6 +616,9 @@ def profile_direct_eager_shape(
         candidate_dsv4_small_m_tile=args.candidate_dsv4_small_m_tile,
         candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
         candidate_static_scatter_last_slice_only=args.candidate_static_scatter_last_slice_only,
+        candidate_dynamic_backend=args.candidate_dynamic_backend,
+        tp_size=args.tp_size,
+        tp_rank=args.tp_rank,
     )
 
     for _ in range(args.warmup):
@@ -606,6 +632,10 @@ def profile_direct_eager_shape(
     torch.cuda.synchronize()
     counters_after = get_tp_moe_debug_counters()
     direct_hits = counters_after["dsv4_silu_direct_hits"] - counters_before["dsv4_silu_direct_hits"]
+    flashinfer_dynamic_hits = (
+        counters_after["flashinfer_dynamic_launch_hits"]
+        - counters_before["flashinfer_dynamic_launch_hits"]
+    )
     micro_hits = counters_after["micro_direct_launch_hits"] - counters_before["micro_direct_launch_hits"]
     micro_rejects = (
         counters_after["micro_direct_launch_rejects"]
@@ -613,7 +643,8 @@ def profile_direct_eager_shape(
     )
     print(
         f"M={shape.tokens:>2} direct eager profile launches={args.iters} "
-        f"hits={direct_hits} micro={micro_hits}/{micro_rejects}"
+        f"hits={direct_hits} flashinfer={flashinfer_dynamic_hits} "
+        f"micro={micro_hits}/{micro_rejects}"
     )
 
 
@@ -628,6 +659,7 @@ def row_to_dict(row: BenchmarkRow) -> dict[str, object]:
         "direct": asdict(row.direct),
         "speedup": row.speedup,
         "direct_hits": row.direct_hits,
+        "flashinfer_dynamic_hits": row.flashinfer_dynamic_hits,
         "micro_hits": row.micro_hits,
         "micro_rejects": row.micro_rejects,
         "passed": row.passed,
@@ -669,6 +701,7 @@ def write_tsv(path: pathlib.Path, rows: list[BenchmarkRow]) -> None:
         "generic_norm",
         "direct_norm",
         "direct_hits",
+        "flashinfer_dynamic_hits",
         "micro_hits",
         "micro_rejects",
         "passed",
@@ -696,6 +729,7 @@ def write_tsv(path: pathlib.Path, rows: list[BenchmarkRow]) -> None:
                     f"{row.correctness.generic_norm:.8f}",
                     f"{row.correctness.direct_norm:.8f}",
                     str(row.direct_hits),
+                    str(row.flashinfer_dynamic_hits),
                     str(row.micro_hits),
                     str(row.micro_rejects),
                     str(row.passed),
@@ -747,6 +781,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--activation-scale", type=float, default=0.5)
     parser.add_argument("--block-scale", type=float, default=0.25)
     parser.add_argument("--alpha", type=float, default=1.0)
+    parser.add_argument("--tp-size", type=int, default=4)
+    parser.add_argument("--tp-rank", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--cosine-threshold", type=float, default=0.999)
@@ -852,6 +888,12 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--candidate-dynamic-backend",
+        choices=("flashinfer", "flashinfer_cutlass"),
+        default=None,
+        help="Route the candidate large-M dynamic leg through the selected internal b12x dynamic backend.",
+    )
+    parser.add_argument(
         "--candidate-quant-mode",
         choices=("nvfp4", "w4a16"),
         default="nvfp4",
@@ -886,6 +928,7 @@ def print_row(row: BenchmarkRow) -> None:
         f"cos={row.correctness.cosine:.6f} "
         f"norm={row.correctness.direct_norm:.3e} "
         f"hits={row.direct_hits} "
+        f"flashinfer={row.flashinfer_dynamic_hits} "
         f"micro={row.micro_hits}/{row.micro_rejects} "
         f"pass={row.passed}"
     )
@@ -905,7 +948,7 @@ def main() -> int:
     print(
         "DSv4-Flash TP4 MoE graph replay | "
         f"E={args.experts} K={args.hidden} N_tp={args.intermediate_tp} "
-        f"topk={args.topk} route={args.routing_pattern}"
+        f"topk={args.topk} route={args.routing_pattern} tp={args.tp_size}:{args.tp_rank}"
     )
     if args.profile_direct_eager_only:
         for tokens in args.batch_sizes:
@@ -951,6 +994,7 @@ def main() -> int:
                 direct=nan_timing,
                 speedup=float("nan"),
                 direct_hits=0,
+                flashinfer_dynamic_hits=0,
                 micro_hits=0,
                 micro_rejects=0,
                 passed=False,

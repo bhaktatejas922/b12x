@@ -105,6 +105,9 @@ def benchmark_shape(shape: DSv4MoEShape, *, args: argparse.Namespace, device: to
         candidate_dsv4_small_m_tile=args.candidate_dsv4_small_m_tile,
         candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
         candidate_static_scatter_last_slice_only=args.candidate_static_scatter_last_slice_only,
+        candidate_dynamic_backend=None,
+        tp_size=int(args.tp_size),
+        tp_rank=int(args.tp_rank),
     )
     flashinfer_launch = make_flashinfer_launch(
         case,

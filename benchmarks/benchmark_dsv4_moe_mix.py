@@ -88,6 +88,15 @@ def _make_one_launch(
         candidate_exact_max_rows_per_expert=None,
         candidate_static_vector_scatter=static_vector_scatter,
         candidate_static_vector_scatter_width16=static_vector_scatter_width16,
+        candidate_static_share_gated_smem=False,
+        candidate_static_mma_regs=None,
+        candidate_static_exact_mma_m_tiles=False,
+        candidate_dsv4_small_m_tile=False,
+        candidate_dsv4_hot_token_reduce=False,
+        candidate_static_scatter_last_slice_only=False,
+        candidate_dynamic_backend=None,
+        tp_size=4,
+        tp_rank=0,
     )
 
 

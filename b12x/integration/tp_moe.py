@@ -66,6 +66,9 @@ _MICRO_DIRECT_LAUNCH_HITS = 0
 _MICRO_DIRECT_LAUNCH_REJECTS = 0
 _STATIC_COMPACT_LAUNCH_HITS = 0
 _DYNAMIC_LAUNCH_HITS = 0
+_FLASHINFER_DYNAMIC_LAUNCH_HITS = 0
+_FLASHINFER_DYNAMIC_LOGGED = False
+_FLASHINFER_CUTLASS_FUSED_MOE = None
 _SMALL_M_TILE_COMPILE_HITS = 0
 _HOT_ROUTE_STATIC_COMPILE_HITS = 0
 _MOE_FORCE_A16_ENV = "B12X_MOE_FORCE_A16"
@@ -674,6 +677,9 @@ def clear_tp_moe_caches() -> None:
     global _MICRO_DIRECT_LAUNCH_REJECTS
     global _STATIC_COMPACT_LAUNCH_HITS
     global _DYNAMIC_LAUNCH_HITS
+    global _FLASHINFER_DYNAMIC_LAUNCH_HITS
+    global _FLASHINFER_DYNAMIC_LOGGED
+    global _FLASHINFER_CUTLASS_FUSED_MOE
     global _SMALL_M_TILE_COMPILE_HITS
     global _DYNAMIC_DOWN_SCALE_CACHE
     _WEIGHT_CACHE.clear()
@@ -695,6 +701,9 @@ def clear_tp_moe_caches() -> None:
     _MICRO_DIRECT_LAUNCH_REJECTS = 0
     _STATIC_COMPACT_LAUNCH_HITS = 0
     _DYNAMIC_LAUNCH_HITS = 0
+    _FLASHINFER_DYNAMIC_LAUNCH_HITS = 0
+    _FLASHINFER_DYNAMIC_LOGGED = False
+    _FLASHINFER_CUTLASS_FUSED_MOE = None
     _SMALL_M_TILE_COMPILE_HITS = 0
     _DYNAMIC_DOWN_SCALE_CACHE = None
     _LAST_WEIGHTS = (None, None)
@@ -790,6 +799,48 @@ def _dsv4_silu_direct_enabled() -> bool:
     return os.environ.get("B12X_DSV4_SILU_DIRECT", "1") != "0"
 
 
+def _dsv4_dynamic_moe_backend() -> str:
+    return os.environ.get("B12X_DSV4_DYNAMIC_MOE_BACKEND", "b12x").strip().lower()
+
+
+def _get_flashinfer_cutlass_fused_moe():
+    global _FLASHINFER_CUTLASS_FUSED_MOE
+    if _FLASHINFER_CUTLASS_FUSED_MOE is None:
+        from flashinfer.fused_moe import cutlass_fused_moe
+
+        _FLASHINFER_CUTLASS_FUSED_MOE = cutlass_fused_moe
+    return _FLASHINFER_CUTLASS_FUSED_MOE
+
+
+def _should_use_flashinfer_dynamic_moe(
+    *,
+    m: int,
+    k: int,
+    n: int,
+    weight_E: int,
+    num_topk: int,
+    activation: str,
+    quant_mode: str,
+) -> bool:
+    mode = _dsv4_dynamic_moe_backend()
+    if mode in ("", "0", "b12x", "dynamic"):
+        return False
+    if mode not in ("flashinfer", "flashinfer_cutlass", "fi"):
+        raise ValueError(
+            "B12X_DSV4_DYNAMIC_MOE_BACKEND must be one of "
+            "'b12x' or 'flashinfer'"
+        )
+    return (
+        quant_mode == "nvfp4"
+        and activation == "silu"
+        and m > 64
+        and k == 4096
+        and n == 512
+        and num_topk == 6
+        and weight_E > 0
+    )
+
+
 def _dsv4_exact_max_rows_per_expert(num_tokens: int, total_pairs: int) -> int:
     mode = os.environ.get("B12X_DSV4_EXACT_MAX_ROWS_PER_EXPERT", "total_pairs")
     if mode in ("", "0", "total_pairs", "routed_rows"):
@@ -817,6 +868,8 @@ def get_tp_moe_debug_counters() -> dict[str, object]:
         "micro_direct_launch_rejects": int(_MICRO_DIRECT_LAUNCH_REJECTS),
         "static_compact_launch_hits": int(_STATIC_COMPACT_LAUNCH_HITS),
         "dynamic_launch_hits": int(_DYNAMIC_LAUNCH_HITS),
+        "flashinfer_dynamic_launch_hits": int(_FLASHINFER_DYNAMIC_LAUNCH_HITS),
+        "dsv4_dynamic_moe_backend": _dsv4_dynamic_moe_backend(),
         "small_m_tile_compile_hits": int(_SMALL_M_TILE_COMPILE_HITS),
         "static_vector_scatter": bool(_env_flag("B12X_STATIC_VECTOR_SCATTER", default=False)),
         "static_vector_scatter_width16": bool(
@@ -3593,6 +3646,101 @@ def _launch_dynamic(
     )
 
 
+def _launch_flashinfer_dynamic(
+    *,
+    a: torch.Tensor,
+    a1_gscale: torch.Tensor,
+    w1_fp4: torch.Tensor,
+    w1_blockscale: torch.Tensor,
+    w1_alphas: torch.Tensor,
+    a2_gscale: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_blockscale: torch.Tensor,
+    w2_alphas: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    output: torch.Tensor | None,
+    tp_size: int,
+    tp_rank: int,
+    ep_size: int,
+    ep_rank: int,
+) -> torch.Tensor:
+    """Run the FlashInfer CUTLASS FP4 MoE through the b12x dynamic dispatch gate."""
+    global _FLASHINFER_DYNAMIC_LAUNCH_HITS
+    global _FLASHINFER_DYNAMIC_LOGGED
+
+    if output is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise ValueError("FlashInfer dynamic MoE requires caller-owned output during CUDA graph capture")
+        output = torch.empty_like(a)
+    if output.shape != a.shape:
+        raise ValueError(f"output must have shape {tuple(a.shape)}, got {tuple(output.shape)}")
+    if output.dtype != a.dtype:
+        raise ValueError(f"output must have dtype {a.dtype}, got {output.dtype}")
+    if output.device != a.device:
+        raise ValueError(f"output must be on device {a.device}, got {output.device}")
+    if not output.is_contiguous():
+        raise ValueError("output must be contiguous")
+
+    if topk_ids.dtype != torch.int32:
+        if torch.cuda.is_current_stream_capturing():
+            raise ValueError("FlashInfer dynamic MoE requires int32 topk_ids during CUDA graph capture")
+        topk_ids = topk_ids.to(torch.int32)
+    if not topk_ids.is_contiguous():
+        if torch.cuda.is_current_stream_capturing():
+            raise ValueError("FlashInfer dynamic MoE requires contiguous topk_ids during CUDA graph capture")
+        topk_ids = topk_ids.contiguous()
+    if topk_weights.dtype != torch.float32:
+        if torch.cuda.is_current_stream_capturing():
+            raise ValueError("FlashInfer dynamic MoE requires fp32 topk_weights during CUDA graph capture")
+        topk_weights = topk_weights.to(torch.float32)
+    if not topk_weights.is_contiguous():
+        if torch.cuda.is_current_stream_capturing():
+            raise ValueError("FlashInfer dynamic MoE requires contiguous topk_weights during CUDA graph capture")
+        topk_weights = topk_weights.contiguous()
+
+    _FLASHINFER_DYNAMIC_LAUNCH_HITS += 1
+    if not _FLASHINFER_DYNAMIC_LOGGED:
+        _LOGGER.warning(
+            "b12x DSv4 dynamic MoE bridge active: FlashInfer CUTLASS m=%d topk=%d E=%d K=%d N=%d",
+            a.shape[0],
+            topk_ids.shape[1],
+            w1_fp4.shape[0],
+            a.shape[1],
+            w2_fp4.shape[2] * 2,
+        )
+        _FLASHINFER_DYNAMIC_LOGGED = True
+
+    flashinfer_cutlass_fused_moe = _get_flashinfer_cutlass_fused_moe()
+    with record_function("tp_moe.flashinfer_dynamic"):
+        result = flashinfer_cutlass_fused_moe(
+            output=output,
+            input=a,
+            token_selected_experts=topk_ids,
+            token_final_scales=topk_weights,
+            fc1_expert_weights=w1_fp4.view(torch.long),
+            fc2_expert_weights=w2_fp4.view(torch.long),
+            output_dtype=output.dtype,
+            quant_scales=[
+                a1_gscale,
+                w1_blockscale.view(torch.int32),
+                w1_alphas,
+                a2_gscale,
+                w2_blockscale.view(torch.int32),
+                w2_alphas,
+            ],
+            input_sf=None,
+            tp_size=int(tp_size),
+            tp_rank=int(tp_rank),
+            ep_size=int(ep_size),
+            ep_rank=int(ep_rank),
+            tune_max_num_tokens=max(16, int(a.shape[0])),
+        )
+    if isinstance(result, (list, tuple)):
+        return result[0]
+    return result
+
+
 def _launch_compact_static(
     *,
     workspace: TPCompactStaticWorkspace,
@@ -3811,6 +3959,10 @@ def b12x_moe_fp4(
     activation: str = "silu",
     quant_mode: str | None = None,
     activation_export: tuple[torch.Tensor, torch.Tensor] | None = None,
+    tp_size: int = 1,
+    tp_rank: int = 0,
+    ep_size: int = 1,
+    ep_rank: int = 0,
 ) -> torch.Tensor:
     """MoE with shape-selected fused static or dynamic kernels.
 
@@ -3864,6 +4016,35 @@ def b12x_moe_fp4(
         input_scales_static
         or (a1_gscale.numel() == 1 and a2_gscale.numel() == 1)
     )
+    if _should_use_flashinfer_dynamic_moe(
+        m=m,
+        k=k,
+        n=n,
+        weight_E=weight_E,
+        num_topk=num_topk,
+        activation=activation,
+        quant_mode=quant_mode,
+    ):
+        if apply_router_weight_on_input:
+            raise NotImplementedError("apply_router_weight_on_input is not implemented for FlashInfer dynamic MoE")
+        return _launch_flashinfer_dynamic(
+            a=a,
+            a1_gscale=a1_gscale,
+            w1_fp4=w1_fp4,
+            w1_blockscale=w1_blockscale,
+            w1_alphas=w1_alphas,
+            a2_gscale=a2_gscale,
+            w2_fp4=w2_fp4,
+            w2_blockscale=w2_blockscale,
+            w2_alphas=w2_alphas,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            output=output,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+        )
     if (
         _dsv4_silu_direct_enabled()
         and is_exact_silu_dsv4_case(
@@ -3986,6 +4167,10 @@ def b12x_moe_fp4(
                 fast_math=fast_math,
                 activation=activation,
                 quant_mode=quant_mode,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                ep_size=ep_size,
+                ep_rank=ep_rank,
             )
         return chunk_output
     if activation_export is not None and impl != "static":
