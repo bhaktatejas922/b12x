@@ -441,10 +441,11 @@ class MoEMicroKernelBackend:
         num_topk: int,
         weight_E: int,
     ) -> bool:
-        max_m = int(os.environ.get("B12X_MOE_DIRECT_MAX_M", "64"))
+        max_m = int(os.environ.get("B12X_MOE_DIRECT_MAX_M", "8"))
         # Decode and prefill admission can produce arbitrary small M buckets.
-        # The exact DSv4 path must be available for every bucket through M32 so
-        # output does not depend on scheduler wave size.
+        # Wider DSv4 direct buckets are supported for explicit experiments, but
+        # production keeps the old conservative cap until the wider path wins
+        # end-to-end serving benchmarks.
         if not (1 <= m <= 32 or m in (40, 48, 56, 64)) or m > max_m:
             return False
         if k <= 0 or k % (32 * _BLOCK_SIZE) != 0 or k % 128 != 0:

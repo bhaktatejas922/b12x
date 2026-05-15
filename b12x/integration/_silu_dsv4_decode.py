@@ -82,7 +82,7 @@ def _scale_contract_supported(scale: torch.Tensor, weight_experts: int) -> bool:
 
 
 def _direct_m_supported(m: int) -> bool:
-    max_m = int(os.environ.get(_DSV4_DIRECT_MAX_M_ENV, "64"))
+    max_m = int(os.environ.get(_DSV4_DIRECT_MAX_M_ENV, "8"))
     return m in DSV4_BS_SUPPORTED and m <= max_m
 
 

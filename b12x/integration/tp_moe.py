@@ -1200,7 +1200,7 @@ def _tensor_numel(shape: Tuple[int, ...]) -> int:
 
 
 def _direct_micro_workspace_tokens_supported(num_tokens: int) -> bool:
-    max_m = int(os.environ.get("B12X_MOE_DIRECT_MAX_M", "64"))
+    max_m = int(os.environ.get("B12X_MOE_DIRECT_MAX_M", "8"))
     return (1 <= num_tokens <= 32 or num_tokens in (40, 48, 56, 64)) and num_tokens <= max_m
 
 

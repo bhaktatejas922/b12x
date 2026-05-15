@@ -38,12 +38,13 @@ def _case(m: int):
     }
 
 
-def test_dsv4_silu_direct_gate_default_covers_valid_serving_buckets():
+def test_dsv4_silu_direct_gate_default_keeps_production_cap():
     with _env("B12X_DSV4_SILU_DIRECT", "1"), _env("B12X_MOE_DIRECT_MAX_M", None):
         assert is_exact_silu_dsv4_case(**_case(8))
-        assert is_exact_silu_dsv4_case(**_case(16))
-        assert is_exact_silu_dsv4_case(**_case(32))
-        assert is_exact_silu_dsv4_case(**_case(64))
+        assert not is_exact_silu_dsv4_case(**_case(9))
+        assert not is_exact_silu_dsv4_case(**_case(16))
+        assert not is_exact_silu_dsv4_case(**_case(32))
+        assert not is_exact_silu_dsv4_case(**_case(64))
         assert not is_exact_silu_dsv4_case(**_case(33))
 
 
