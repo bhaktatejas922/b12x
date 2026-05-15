@@ -126,6 +126,9 @@ def _ref_score_stats(
 
     correction_acc = _empty_correction_acc()
     tile_correction_acc = _empty_correction_acc()
+    global_union16_sizes: dict[int, list[int]] = {n: [] for n in correction_topk}
+    global_union16_widths: dict[int, list[int]] = {n: [] for n in correction_topk}
+    global_union16_caps: dict[int, list[int]] = {n: [] for n in correction_topk}
     _fp8_e4m3_max = float(torch.finfo(torch.float8_e4m3fn).max)
     rows = int(q_f.shape[0])
     heads = int(q_f.shape[1])
@@ -198,6 +201,26 @@ def _ref_score_stats(
             corrected.scatter_(-1, correction_idx, exact_scores.gather(-1, correction_idx))
         return corrected
 
+    def _record_global_union16(fast_scores: torch.Tensor, n: int) -> None:
+        """Track how many unique tokens a 16-head CTA would need to recompute.
+
+        The numerical proxy corrects top-N independently per head. A production
+        tensor-core exact-score pass would need a common K tile for the 16 heads
+        in one CTA. If the per-head top-N union is large, the apparently cheap
+        global correction is not actually cheap to implement.
+        """
+        correction_k = min(n, int(fast_scores.shape[-1]))
+        if correction_k <= 0:
+            return
+        correction_idx = torch.topk(fast_scores, k=correction_k, dim=-1).indices
+        for head_start in range(0, heads, 16):
+            head_end = min(head_start + 16, heads)
+            head_count = head_end - head_start
+            union_size = int(torch.unique(correction_idx[head_start:head_end]).numel())
+            global_union16_sizes[n].append(union_size)
+            global_union16_widths[n].append(int(fast_scores.shape[-1]))
+            global_union16_caps[n].append(min(int(fast_scores.shape[-1]), correction_k * head_count))
+
     def _apply_tile_correction(fast_scores: torch.Tensor, exact_scores: torch.Tensor, n: int) -> torch.Tensor:
         corrected = fast_scores.clone()
         total_tokens = int(exact_scores.shape[-1])
@@ -235,6 +258,46 @@ def _ref_score_stats(
                 "out_real_max_abs": acc["out_real_max_abs"][n],
                 "out_real_cos": out_real_cos,
             }
+        return finalized
+
+    def _percentile(values: list[int], pct: float) -> float:
+        if not values:
+            return 0.0
+        ordered = sorted(values)
+        idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
+        return float(ordered[idx])
+
+    def _finalize_union16() -> dict[str, dict[str, float]]:
+        finalized: dict[str, dict[str, float]] = {}
+        for n in correction_topk:
+            values = global_union16_sizes[n]
+            widths = global_union16_widths[n]
+            caps = global_union16_caps[n]
+            if values:
+                mean = sum(values) / float(len(values))
+                width_mean = sum(widths) / float(len(widths))
+                cap_mean = sum(caps) / float(len(caps))
+                finalized[str(n)] = {
+                    "mean": mean,
+                    "p50": _percentile(values, 50.0),
+                    "p90": _percentile(values, 90.0),
+                    "max": float(max(values)),
+                    "total_width_mean": width_mean,
+                    "max_possible_mean": cap_mean,
+                    "width_fraction_mean": sum(values) / float(max(sum(widths), 1)),
+                    "head_topn_union_efficiency": sum(values) / float(max(sum(caps), 1)),
+                }
+            else:
+                finalized[str(n)] = {
+                    "mean": 0.0,
+                    "p50": 0.0,
+                    "p90": 0.0,
+                    "max": 0.0,
+                    "total_width_mean": 0.0,
+                    "max_possible_mean": 0.0,
+                    "width_fraction_mean": 0.0,
+                    "head_topn_union_efficiency": 0.0,
+                }
         return finalized
 
     for row in range(rows):
@@ -303,6 +366,7 @@ def _ref_score_stats(
             overlap_sum += float(len(a & b)) / float(local_k)
         total_heads += heads
         for n in correction_topk:
+            _record_global_union16(fast_proxy_scores, n)
             _record_correction(
                 correction_acc,
                 n,
@@ -343,6 +407,7 @@ def _ref_score_stats(
         "score_proxy_best_alpha_lse_max_abs": alpha_max_abs[best_alpha_idx],
         "score_proxy_corrected": _finalize_correction_acc(correction_acc),
         f"score_proxy_tile{correction_tile_size}_corrected": _finalize_correction_acc(tile_correction_acc),
+        "score_proxy_correct_union16": _finalize_union16(),
     }
     for base_key, prefix_base in (
         ("score_proxy_corrected", "score_proxy_correct"),
@@ -353,6 +418,10 @@ def _ref_score_stats(
             metrics = out[base_key][str(n)]
             for metric_name, metric_value in metrics.items():
                 out[f"{prefix}_{metric_name}"] = metric_value
+    for n in correction_topk:
+        union_metrics = out["score_proxy_correct_union16"][str(n)]
+        for metric_name, metric_value in union_metrics.items():
+            out[f"score_proxy_correct_top{n}_union16_{metric_name}"] = metric_value
     return out
 
 
@@ -552,6 +621,8 @@ def main() -> None:
             f"topk_overlap={result['score_proxy_topk_overlap']:.4f} "
             f"correct_top4_lse_max={result.get('score_proxy_correct_top4_lse_max_abs', float('nan')):.6g} "
             f"correct_top8_lse_max={result.get('score_proxy_correct_top8_lse_max_abs', float('nan')):.6g} "
+            f"correct_top8_union16_mean={result.get('score_proxy_correct_top8_union16_mean', float('nan')):.2f} "
+            f"correct_top8_union16_p90={result.get('score_proxy_correct_top8_union16_p90', float('nan')):.2f} "
             f"tile_top8_lse_max={result.get(f'score_proxy_tile{args.correction_tile_size}_correct_top8_lse_max_abs', float('nan')):.6g} "
             f"tile_top8_out_max={result.get(f'score_proxy_tile{args.correction_tile_size}_correct_top8_out_max_abs', float('nan')):.6g}"
         )
@@ -604,6 +675,22 @@ def main() -> None:
                 for prefix in correction_prefixes
                 for metric_name in correction_metric_names
             ]
+            union_metric_names = (
+                "mean",
+                "p50",
+                "p90",
+                "max",
+                "total_width_mean",
+                "max_possible_mean",
+                "width_fraction_mean",
+                "head_topn_union_efficiency",
+            )
+            union_cols = [
+                f"score_proxy_correct_top{n}_union16_{metric_name}"
+                for n in correction_topk
+                for metric_name in union_metric_names
+            ]
+            score_detail_cols = correction_cols + union_cols
             f.write(
                 "rows\theads\twidth\tpages\tmain_page_block\tmain_physical_stride\t"
                 "q_scale\tk_nope_scale\tk_rope_scale\textra_mode\textra_pages\t"
@@ -616,13 +703,13 @@ def main() -> None:
                 "score_proxy_lse_max_abs\tscore_proxy_best_alpha\t"
                 "score_proxy_best_alpha_lse_mean_abs\t"
                 "score_proxy_best_alpha_lse_max_abs\t"
-                f"{chr(9).join(correction_cols)}\n"
+                f"{chr(9).join(score_detail_cols)}\n"
             )
             for r in results:
-                correction_values = []
-                for col in correction_cols:
-                    correction_values.append(f"{r[col]:.9f}")
-                correction_cells = "\t".join(correction_values)
+                score_detail_values = []
+                for col in score_detail_cols:
+                    score_detail_values.append(f"{r[col]:.9f}")
+                score_detail_cells = "\t".join(score_detail_values)
                 f.write(
                     f"{r['rows']}\t{r['heads']}\t{r['width']}\t{r['pages']}\t"
                     f"{r['main_page_block']}\t{r['main_physical_stride']}\t"
@@ -642,7 +729,7 @@ def main() -> None:
                     f"{r['score_proxy_best_alpha']:.6f}\t"
                     f"{r['score_proxy_best_alpha_lse_mean_abs']:.9f}\t"
                     f"{r['score_proxy_best_alpha_lse_max_abs']:.9f}\t"
-                    f"{correction_cells}\n"
+                    f"{score_detail_cells}\n"
                 )
 
 
