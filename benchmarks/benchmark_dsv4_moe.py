@@ -369,7 +369,11 @@ def make_launch(
 
 
 def candidate_changes_backend_plan(args: argparse.Namespace) -> bool:
+    baseline_direct_env = "0"
+    candidate_direct_env = "0" if args.candidate_disable_dsv4_direct else "1"
     return (
+        candidate_direct_env != baseline_direct_env
+        or
         args.candidate_tile_mn is not None
         or args.candidate_static_max_active_clusters is not None
         or args.candidate_disable_dsv4_direct
