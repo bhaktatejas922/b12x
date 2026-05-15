@@ -91,6 +91,7 @@ _EAGER_HOST_LAUNCHER_CACHE_SIZE = max(
     int(os.environ.get("B12X_MLA_EAGER_HOST_LAUNCHER_CACHE_SIZE", "64")),
 )
 _ENV_ACTIVE_SENTINEL_ZERO = "B12X_MLA_DSV4_ACTIVE_SENTINEL_ZERO"
+_ENV_EXTRA_BF16_N16_COST = "B12X_MLA_DEBUG_EXTRA_BF16_N16_QK"
 _ENV_TRUE_VALUES = ("1", "true", "yes", "on")
 _DSV4_DEFAULT_SM_SCALE = _MLA_HEAD_DIM ** -0.5
 _DSV4_DEFAULT_SM_SCALE_LOG2 = _DSV4_DEFAULT_SM_SCALE * attention_utils.LOG2_E
@@ -102,6 +103,10 @@ def _active_sentinel_zero_enabled() -> bool:
 
 def _active_sentinel_zero_policy_key() -> int:
     return 1 if _active_sentinel_zero_enabled() else 0
+
+
+def _extra_bf16_n16_cost_policy_key() -> int:
+    return 1 if os.environ.get(_ENV_EXTRA_BF16_N16_COST, "0").strip().lower() in _ENV_TRUE_VALUES else 0
 
 
 def _torch_to_cutlass_dtype(dtype: torch.dtype) -> type[cutlass.Numeric]:
@@ -1803,6 +1808,7 @@ def _compute_score_tile_scaled_from_staged_nope(
     token_end: Int32,
     sm_scale_log2: Float32,
     lane: Int32,
+    extra_bf16_n16_cost: bool,
 ):
     lane_group = lane // Int32(4)
     lane_pair_base = Int32(2) * (lane % Int32(4))
@@ -1906,6 +1912,53 @@ def _compute_score_tile_scaled_from_staged_nope(
     for mma_kv in cutlass.range_constexpr(_MLA_NUM_MMA_KV):
         for reg_id in cutlass.range_constexpr(8):
             score_frag[0, mma_kv, reg_id] = Float32(score_frag[0, mma_kv, reg_id] + frag_rope[0, mma_kv, reg_id])
+
+    if cutlass.const_expr(extra_bf16_n16_cost):
+        scratch_q_addr = q_base_addr
+        scratch_k_addr = q_base_addr + Int32(_MLA_Q_NOPE_STAGE_BYTES)
+        for block_offset in cutlass.range_constexpr(_MLA_SCALE_GROUPS):
+            group_idx = Int32(block_offset)
+            _stage_q_u32_block(
+                q_u32,
+                q_idx,
+                head_tile_start,
+                group_idx * Int32(_MLA_NOPE_GROUP_Q_U32),
+                Int32(_MLA_NOPE_GROUP_Q_VECS),
+                Int32(_MLA_NOPE_GROUP_Q_VECS),
+                scratch_q_addr,
+                lane,
+            )
+            _stage_kv_bf16_block(
+                kv_rows_u32,
+                sTokenIdx,
+                sScale,
+                Int32(_MLA_NOPE_U32_OFFSET) + group_idx * Int32(_MLA_NOPE_GROUP_KV_U32),
+                Int32(_MLA_NOPE_GROUP_KV_BF16_VECS),
+                Int32(_MLA_NOPE_GROUP_KV_BF16_VECS),
+                scratch_k_addr,
+                num_kv,
+                lane,
+            )
+            cute.arch.sync_threads()
+            frag_tmp = cute.make_rmem_tensor(frag_layout, Float32)
+            _zero_score_frag(frag_tmp)
+            _literal_qk_mma_into_sfrag_bf16(
+                frag_tmp,
+                scratch_q_addr,
+                scratch_k_addr,
+                lane,
+                Int32(0),
+                Int32(1),
+                Int32(1),
+                Int32(_MLA_NOPE_QK_NUM_MMA_D),
+                Int32(_MLA_NOPE_GROUP_Q_VECS),
+                Int32(_MLA_NOPE_GROUP_KV_BF16_VECS),
+            )
+            for reg_id in cutlass.range_constexpr(8):
+                score_frag[0, 0, reg_id] = Float32(
+                    score_frag[0, 0, reg_id] + frag_tmp[0, 0, reg_id] * Float32(1.0e-30)
+                )
+            cute.arch.sync_threads()
 
     for mma_kv in cutlass.range_constexpr(_MLA_NUM_MMA_KV):
         for reg_id in cutlass.range_constexpr(8):
@@ -2456,6 +2509,7 @@ def _run_one_pass_sparse_mla_tile(
     token_end: Int32,
     sm_scale_log2: Float32,
     qk_bf16: bool,
+    extra_bf16_n16_cost: bool,
     lane: Int32,
     out_tensor: cute.Tensor,
     out_row_idx: Int32,
@@ -2550,6 +2604,7 @@ def _run_one_pass_sparse_mla_tile(
                 token_end,
                 sm_scale_log2,
                 lane,
+                extra_bf16_n16_cost,
             )
         _update_softmax_stats_b2(score_frag, m_frag, d_frag, o_rescale_frag)
         p_frag = cute.make_rmem_tensor(p_layout, Uint32)
@@ -2766,9 +2821,10 @@ def get_sparse_mla_shared_storage_cls():
 class SparseMLAKernel:
     """Single-pass sparse MLA kernel using MXFP8 MMA for nope and BF16 MMA for rope."""
 
-    def __init__(self, head_tiles: int, *, qk_bf16: bool = False):
+    def __init__(self, head_tiles: int, *, qk_bf16: bool = False, extra_bf16_n16_cost: bool = False):
         self.head_tiles = int(head_tiles)
         self.qk_bf16 = bool(qk_bf16)
+        self.extra_bf16_n16_cost = bool(extra_bf16_n16_cost)
 
     @cute.jit
     def __call__(
@@ -2837,6 +2893,7 @@ class SparseMLAKernel:
             token_end,
             Float32(_DSV4_DEFAULT_SM_SCALE_LOG2),
             self.qk_bf16,
+            self.extra_bf16_n16_cost,
             lane,
             output,
             q_idx,
@@ -2980,6 +3037,7 @@ class DSv4QKScoreProbe:
             token_end,
             Float32(sm_scale[Int32(0)] * attention_utils.LOG2_E),
             lane,
+            False,
         )
         for mma_kv in cutlass.range_constexpr(_MLA_NUM_MMA_KV):
             for reg_id in cutlass.range_constexpr(8):
@@ -2994,9 +3052,14 @@ def _build_sparse_mla_kernel_for_shape(
     head_tiles: int,
     active_sentinel_zero_policy: int,
     qk_bf16_policy: int,
+    extra_bf16_n16_cost_policy: int,
 ) -> SparseMLAKernel:
     del traits, active_sentinel_zero_policy
-    return SparseMLAKernel(head_tiles, qk_bf16=bool(qk_bf16_policy))
+    return SparseMLAKernel(
+        head_tiles,
+        qk_bf16=bool(qk_bf16_policy),
+        extra_bf16_n16_cost=bool(extra_bf16_n16_cost_policy),
+    )
 
 
 @lru_cache(maxsize=1)
@@ -3200,11 +3263,13 @@ def run_sparse_mla_kernel(
     head_tiles = (int(output.shape[1]) + _MLA_HEADS_PER_TILE - 1) // _MLA_HEADS_PER_TILE
     active_sentinel_zero_policy = _active_sentinel_zero_policy_key()
     qk_bf16_policy = 1 if qk_bf16 else 0
+    extra_bf16_n16_cost_policy = 0 if qk_bf16 else _extra_bf16_n16_cost_policy_key()
     kernel = _build_sparse_mla_kernel_for_shape(
         traits,
         head_tiles,
         active_sentinel_zero_policy,
         qk_bf16_policy,
+        extra_bf16_n16_cost_policy,
     )
     lse_arg = (
         None
@@ -3241,5 +3306,6 @@ def run_sparse_mla_kernel(
         str(output.dtype),
         (_ENV_ACTIVE_SENTINEL_ZERO, active_sentinel_zero_policy),
         ("qk_bf16", qk_bf16_policy),
+        (_ENV_EXTRA_BF16_N16_COST, extra_bf16_n16_cost_policy),
     )
     _run_cached_host_launcher(kernel, cache_key, args)

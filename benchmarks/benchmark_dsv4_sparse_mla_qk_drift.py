@@ -564,6 +564,7 @@ def main() -> None:
         "env": {
             "B12X_MLA_DSV4_ENABLE_KERNEL": os.environ.get("B12X_MLA_DSV4_ENABLE_KERNEL"),
             "B12X_MLA_DEBUG_QK_BF16": os.environ.get("B12X_MLA_DEBUG_QK_BF16"),
+            "B12X_MLA_DEBUG_EXTRA_BF16_N16_QK": os.environ.get("B12X_MLA_DEBUG_EXTRA_BF16_N16_QK"),
         },
         "main_page_block": args.main_page_block,
         "main_physical_stride": args.main_physical_stride,
