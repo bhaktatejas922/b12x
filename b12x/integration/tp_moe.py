@@ -833,7 +833,9 @@ def _should_use_flashinfer_dynamic_moe(
     return (
         quant_mode == "nvfp4"
         and activation == "silu"
-        and m > 64
+        # Proven DSv4 Flash serving buckets. Larger shapes stay on the existing
+        # B12X path until they have full-server coverage.
+        and 40 <= m <= 128
         and k == 4096
         and n == 512
         and num_topk == 6
