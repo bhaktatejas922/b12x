@@ -73,7 +73,11 @@ def _ref_score_stats(
     extra_active: torch.Tensor | None,
     sm_scale: float,
     topk_probe: int,
-) -> dict[str, float]:
+    correction_topk: list[int],
+    correction_tile_size: int,
+    attn_sink: torch.Tensor | None,
+    v_head_dim: int,
+) -> dict[str, object]:
     from b12x.attention.mla.reference_dsv4 import unpack_mla_kv_pages_reference
 
     main_k = unpack_mla_kv_pages_reference(kv_cache).to(torch.float32)
@@ -94,9 +98,145 @@ def _ref_score_stats(
     alpha_values = [0.80 + 0.025 * i for i in range(17)]
     alpha_abs_sum = [0.0 for _ in alpha_values]
     alpha_max_abs = [0.0 for _ in alpha_values]
+    correction_topk = sorted({n for n in correction_topk if n > 0})
+    correction_tile_size = max(1, int(correction_tile_size))
+    real_dim = min(DSV4_V_REAL_DIM, int(v_head_dim))
+
+    def _empty_correction_acc() -> dict[str, dict[int, float]]:
+        return {
+            "argmax_agree": {n: 0.0 for n in correction_topk},
+            "overlap_sum": {n: 0.0 for n in correction_topk},
+            "lse_abs_sum": {n: 0.0 for n in correction_topk},
+            "lse_signed_sum": {n: 0.0 for n in correction_topk},
+            "lse_max_abs": {n: 0.0 for n in correction_topk},
+            "lse_count": {n: 0.0 for n in correction_topk},
+            "out_abs_sum": {n: 0.0 for n in correction_topk},
+            "out_max_abs": {n: 0.0 for n in correction_topk},
+            "out_count": {n: 0.0 for n in correction_topk},
+            "out_dot": {n: 0.0 for n in correction_topk},
+            "out_norm": {n: 0.0 for n in correction_topk},
+            "out_ref_norm": {n: 0.0 for n in correction_topk},
+            "out_real_abs_sum": {n: 0.0 for n in correction_topk},
+            "out_real_max_abs": {n: 0.0 for n in correction_topk},
+            "out_real_count": {n: 0.0 for n in correction_topk},
+            "out_real_dot": {n: 0.0 for n in correction_topk},
+            "out_real_norm": {n: 0.0 for n in correction_topk},
+            "out_real_ref_norm": {n: 0.0 for n in correction_topk},
+        }
+
+    correction_acc = _empty_correction_acc()
+    tile_correction_acc = _empty_correction_acc()
     _fp8_e4m3_max = float(torch.finfo(torch.float8_e4m3fn).max)
     rows = int(q_f.shape[0])
     heads = int(q_f.shape[1])
+    sink_f = None if attn_sink is None else attn_sink.to(torch.float32)
+
+    def _row_output(score_tensor: torch.Tensor, value_tensor: torch.Tensor, raw_lse: torch.Tensor) -> torch.Tensor:
+        probs = torch.exp(score_tensor - raw_lse.unsqueeze(-1))
+        row_out = torch.matmul(probs, value_tensor)
+        if sink_f is not None:
+            sink_scale = 1.0 / (1.0 + torch.exp(sink_f - raw_lse))
+            row_out = row_out * sink_scale.unsqueeze(-1)
+        return row_out
+
+    def _record_correction(
+        acc: dict[str, dict[int, float]],
+        n: int,
+        corrected: torch.Tensor,
+        ref_lse: torch.Tensor,
+        ref_top: torch.Tensor,
+        local_k: int,
+        value_tensor: torch.Tensor,
+        ref_row_out: torch.Tensor,
+    ) -> None:
+        corrected_lse = torch.logsumexp(corrected, dim=-1)
+        corrected_lse_diff = corrected_lse - ref_lse
+        acc["lse_abs_sum"][n] += float(corrected_lse_diff.abs().sum().item())
+        acc["lse_signed_sum"][n] += float(corrected_lse_diff.sum().item())
+        acc["lse_max_abs"][n] = max(
+            acc["lse_max_abs"][n],
+            float(corrected_lse_diff.abs().max().item()),
+        )
+        acc["lse_count"][n] += float(corrected_lse_diff.numel())
+
+        corrected_top = torch.topk(corrected, k=local_k, dim=-1).indices
+        acc["argmax_agree"][n] += float((ref_top[:, 0] == corrected_top[:, 0]).sum().item())
+        for h in range(heads):
+            a = set(int(x) for x in ref_top[h].tolist())
+            b = set(int(x) for x in corrected_top[h].tolist())
+            acc["overlap_sum"][n] += float(len(a & b)) / float(local_k)
+
+        corrected_out = _row_output(corrected, value_tensor, corrected_lse)
+        out_diff = (corrected_out - ref_row_out).abs()
+        acc["out_abs_sum"][n] += float(out_diff.sum().item())
+        acc["out_max_abs"][n] = max(acc["out_max_abs"][n], float(out_diff.max().item()))
+        acc["out_count"][n] += float(out_diff.numel())
+        corrected_flat = corrected_out.reshape(-1)
+        ref_flat = ref_row_out.reshape(-1)
+        acc["out_dot"][n] += float((corrected_flat * ref_flat).sum().item())
+        acc["out_norm"][n] += float((corrected_flat * corrected_flat).sum().item())
+        acc["out_ref_norm"][n] += float((ref_flat * ref_flat).sum().item())
+
+        real_diff = out_diff[:, :real_dim]
+        acc["out_real_abs_sum"][n] += float(real_diff.sum().item())
+        acc["out_real_max_abs"][n] = max(
+            acc["out_real_max_abs"][n],
+            float(real_diff.max().item()),
+        )
+        acc["out_real_count"][n] += float(real_diff.numel())
+        corrected_real = corrected_out[:, :real_dim].reshape(-1)
+        ref_real = ref_row_out[:, :real_dim].reshape(-1)
+        acc["out_real_dot"][n] += float((corrected_real * ref_real).sum().item())
+        acc["out_real_norm"][n] += float((corrected_real * corrected_real).sum().item())
+        acc["out_real_ref_norm"][n] += float((ref_real * ref_real).sum().item())
+
+    def _apply_global_correction(fast_scores: torch.Tensor, exact_scores: torch.Tensor, n: int) -> torch.Tensor:
+        correction_k = min(n, int(exact_scores.shape[-1]))
+        corrected = fast_scores.clone()
+        if correction_k > 0:
+            correction_idx = torch.topk(fast_scores, k=correction_k, dim=-1).indices
+            corrected.scatter_(-1, correction_idx, exact_scores.gather(-1, correction_idx))
+        return corrected
+
+    def _apply_tile_correction(fast_scores: torch.Tensor, exact_scores: torch.Tensor, n: int) -> torch.Tensor:
+        corrected = fast_scores.clone()
+        total_tokens = int(exact_scores.shape[-1])
+        for start in range(0, total_tokens, correction_tile_size):
+            end = min(start + correction_tile_size, total_tokens)
+            correction_k = min(n, end - start)
+            if correction_k <= 0:
+                continue
+            tile_idx = torch.topk(fast_scores[:, start:end], k=correction_k, dim=-1).indices + start
+            corrected.scatter_(-1, tile_idx, exact_scores.gather(-1, tile_idx))
+        return corrected
+
+    def _finalize_correction_acc(acc: dict[str, dict[int, float]]) -> dict[str, dict[str, float]]:
+        finalized: dict[str, dict[str, float]] = {}
+        for n in correction_topk:
+            out_cos = acc["out_dot"][n] / (
+                max(acc["out_norm"][n], 1.0e-30) ** 0.5
+                * max(acc["out_ref_norm"][n], 1.0e-30) ** 0.5
+            )
+            out_real_cos = acc["out_real_dot"][n] / (
+                max(acc["out_real_norm"][n], 1.0e-30) ** 0.5
+                * max(acc["out_real_ref_norm"][n], 1.0e-30) ** 0.5
+            )
+            finalized[str(n)] = {
+                "argmax_agree": acc["argmax_agree"][n] / denom,
+                "topk_overlap": acc["overlap_sum"][n] / denom,
+                "lse_mean_abs": acc["lse_abs_sum"][n] / float(max(acc["lse_count"][n], 1.0)),
+                "lse_mean_signed": acc["lse_signed_sum"][n] / float(max(acc["lse_count"][n], 1.0)),
+                "lse_max_abs": acc["lse_max_abs"][n],
+                "out_mean_abs": acc["out_abs_sum"][n] / float(max(acc["out_count"][n], 1.0)),
+                "out_max_abs": acc["out_max_abs"][n],
+                "out_cos": out_cos,
+                "out_real_mean_abs": acc["out_real_abs_sum"][n]
+                / float(max(acc["out_real_count"][n], 1.0)),
+                "out_real_max_abs": acc["out_real_max_abs"][n],
+                "out_real_cos": out_real_cos,
+            }
+        return finalized
+
     for row in range(rows):
         main_valid = _valid_indices_row(indices, active, row, int(main_k.shape[0]))
         if main_valid.numel() == 0 and extra_k is None:
@@ -111,6 +251,7 @@ def _ref_score_stats(
         if not chunks:
             continue
         k_sel = torch.cat(chunks, dim=0)
+        v_sel = k_sel[:, :v_head_dim]
         scores = torch.matmul(q_f[row], k_sel.transpose(0, 1)) * float(sm_scale)
 
         # Fast B12X QK proxy: the production MXFP8 path quantizes BF16 Q NoPE
@@ -152,6 +293,7 @@ def _ref_score_stats(
         local_k = min(topk_probe, int(scores.shape[-1]))
         if local_k <= 0:
             continue
+        ref_row_out = _row_output(scores, v_sel, ref_lse)
         ref_top = torch.topk(scores, k=local_k, dim=-1).indices
         approx_top = torch.topk(fast_proxy_scores, k=local_k, dim=-1).indices
         argmax_agree += int((ref_top[:, 0] == approx_top[:, 0]).sum().item())
@@ -160,13 +302,34 @@ def _ref_score_stats(
             b = set(int(x) for x in approx_top[h].tolist())
             overlap_sum += float(len(a & b)) / float(local_k)
         total_heads += heads
+        for n in correction_topk:
+            _record_correction(
+                correction_acc,
+                n,
+                _apply_global_correction(fast_proxy_scores, scores, n),
+                ref_lse,
+                ref_top,
+                local_k,
+                v_sel,
+                ref_row_out,
+            )
+            _record_correction(
+                tile_correction_acc,
+                n,
+                _apply_tile_correction(fast_proxy_scores, scores, n),
+                ref_lse,
+                ref_top,
+                local_k,
+                v_sel,
+                ref_row_out,
+            )
 
     denom = float(max(total_heads, 1))
     best_alpha_idx = min(
         range(len(alpha_values)),
         key=lambda idx: (alpha_abs_sum[idx] / float(max(lse_count, 1)), alpha_max_abs[idx]),
     )
-    return {
+    out = {
         "score_proxy_argmax_agree": float(argmax_agree) / denom,
         "score_proxy_topk_overlap": overlap_sum / denom,
         "score_proxy_abs_mean": score_abs_mean_sum / float(max(rows, 1)),
@@ -178,7 +341,19 @@ def _ref_score_stats(
         "score_proxy_best_alpha_lse_mean_abs": alpha_abs_sum[best_alpha_idx]
         / float(max(lse_count, 1)),
         "score_proxy_best_alpha_lse_max_abs": alpha_max_abs[best_alpha_idx],
+        "score_proxy_corrected": _finalize_correction_acc(correction_acc),
+        f"score_proxy_tile{correction_tile_size}_corrected": _finalize_correction_acc(tile_correction_acc),
     }
+    for base_key, prefix_base in (
+        ("score_proxy_corrected", "score_proxy_correct"),
+        (f"score_proxy_tile{correction_tile_size}_corrected", f"score_proxy_tile{correction_tile_size}_correct"),
+    ):
+        for n in correction_topk:
+            prefix = f"{prefix_base}_top{n}"
+            metrics = out[base_key][str(n)]
+            for metric_name, metric_value in metrics.items():
+                out[f"{prefix}_{metric_name}"] = metric_value
+    return out
 
 
 def _run_b12x_qk(case: dict[str, torch.Tensor], sm_scale: float, *, qk_bf16: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -212,6 +387,8 @@ def _case_result(
     warmup: int,
     iters: int,
     topk_probe: int,
+    correction_topk: list[int],
+    correction_tile_size: int,
     q_scale: float,
     k_nope_scale: float,
     k_rope_scale: float,
@@ -265,6 +442,10 @@ def _case_result(
         extra_active=case.get("extra_active"),
         sm_scale=sm_scale,
         topk_probe=topk_probe,
+        correction_topk=correction_topk,
+        correction_tile_size=correction_tile_size,
+        attn_sink=case["sink"],
+        v_head_dim=DSV4_V_HEAD_DIM,
     )
 
     ref_u = ref_out.unsqueeze(1)
@@ -323,10 +504,13 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=4)
     parser.add_argument("--iters", type=int, default=15)
     parser.add_argument("--topk-probe", type=int, default=8)
+    parser.add_argument("--correction-topk", default="1,2,4,8,16")
+    parser.add_argument("--correction-tile-size", type=int, default=32)
     parser.add_argument("--seed", type=int, default=20260514)
     parser.add_argument("--output-json", type=Path)
     parser.add_argument("--output-tsv", type=Path)
     args = parser.parse_args()
+    correction_topk = _parse_int_list(args.correction_topk)
 
     if not torch.cuda.is_available():
         raise SystemExit("CUDA is required")
@@ -346,6 +530,8 @@ def main() -> None:
             warmup=args.warmup,
             iters=args.iters,
             topk_probe=args.topk_probe,
+            correction_topk=correction_topk,
+            correction_tile_size=args.correction_tile_size,
             q_scale=args.q_scale,
             k_nope_scale=args.k_nope_scale,
             k_rope_scale=args.k_rope_scale,
@@ -363,7 +549,11 @@ def main() -> None:
             f"fast_cos_ref={result['fast']['out_cos_ref']:.6f} "
             f"fast_lse_max_abs_ref={result['fast']['lse_max_abs_ref']:.6g} "
             f"argmax_agree={result['score_proxy_argmax_agree']:.4f} "
-            f"topk_overlap={result['score_proxy_topk_overlap']:.4f}"
+            f"topk_overlap={result['score_proxy_topk_overlap']:.4f} "
+            f"correct_top4_lse_max={result.get('score_proxy_correct_top4_lse_max_abs', float('nan')):.6g} "
+            f"correct_top8_lse_max={result.get('score_proxy_correct_top8_lse_max_abs', float('nan')):.6g} "
+            f"tile_top8_lse_max={result.get(f'score_proxy_tile{args.correction_tile_size}_correct_top8_lse_max_abs', float('nan')):.6g} "
+            f"tile_top8_out_max={result.get(f'score_proxy_tile{args.correction_tile_size}_correct_top8_out_max_abs', float('nan')):.6g}"
         )
 
     payload = {
@@ -380,6 +570,8 @@ def main() -> None:
         "q_scale": args.q_scale,
         "k_nope_scale": args.k_nope_scale,
         "k_rope_scale": args.k_rope_scale,
+        "correction_topk": correction_topk,
+        "correction_tile_size": args.correction_tile_size,
         "results": results,
     }
     if args.output_json is not None:
@@ -388,6 +580,29 @@ def main() -> None:
     if args.output_tsv is not None:
         args.output_tsv.parent.mkdir(parents=True, exist_ok=True)
         with args.output_tsv.open("w", encoding="utf-8") as f:
+            correction_metric_names = (
+                "lse_mean_abs",
+                "lse_max_abs",
+                "argmax_agree",
+                "topk_overlap",
+                "out_mean_abs",
+                "out_max_abs",
+                "out_cos",
+                "out_real_mean_abs",
+                "out_real_max_abs",
+                "out_real_cos",
+            )
+            correction_prefixes = [
+                f"score_proxy_correct_top{n}" for n in correction_topk
+            ] + [
+                f"score_proxy_tile{args.correction_tile_size}_correct_top{n}"
+                for n in correction_topk
+            ]
+            correction_cols = [
+                f"{prefix}_{metric_name}"
+                for prefix in correction_prefixes
+                for metric_name in correction_metric_names
+            ]
             f.write(
                 "rows\theads\twidth\tpages\tmain_page_block\tmain_physical_stride\t"
                 "q_scale\tk_nope_scale\tk_rope_scale\textra_mode\textra_pages\t"
@@ -399,9 +614,14 @@ def main() -> None:
                 "score_proxy_lse_mean_abs\tscore_proxy_lse_mean_signed\t"
                 "score_proxy_lse_max_abs\tscore_proxy_best_alpha\t"
                 "score_proxy_best_alpha_lse_mean_abs\t"
-                "score_proxy_best_alpha_lse_max_abs\n"
+                "score_proxy_best_alpha_lse_max_abs\t"
+                f"{chr(9).join(correction_cols)}\n"
             )
             for r in results:
+                correction_values = []
+                for col in correction_cols:
+                    correction_values.append(f"{r[col]:.9f}")
+                correction_cells = "\t".join(correction_values)
                 f.write(
                     f"{r['rows']}\t{r['heads']}\t{r['width']}\t{r['pages']}\t"
                     f"{r['main_page_block']}\t{r['main_physical_stride']}\t"
@@ -420,7 +640,8 @@ def main() -> None:
                     f"{r['score_proxy_lse_max_abs']:.9f}\t"
                     f"{r['score_proxy_best_alpha']:.6f}\t"
                     f"{r['score_proxy_best_alpha_lse_mean_abs']:.9f}\t"
-                    f"{r['score_proxy_best_alpha_lse_max_abs']:.9f}\n"
+                    f"{r['score_proxy_best_alpha_lse_max_abs']:.9f}\t"
+                    f"{correction_cells}\n"
                 )
 
 
