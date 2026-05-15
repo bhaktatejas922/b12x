@@ -1074,6 +1074,17 @@ def select_tp_moe_backend(
 ) -> str:
     """Pick the fused MoE backend from the intrinsic routed workload shape."""
     routed_rows = num_tokens * num_topk
+    if (
+        quant_mode == "nvfp4"
+        and num_topk > 1
+        and num_tokens > 64
+        and not _env_flag("B12X_STATIC_EXACT_MMA_M_TILES", default=False)
+    ):
+        # The compact static NVFP4 SiLU kernel's default MMA-M loop only covers
+        # the first 64 rows of a 128-row tile. DSv4 decode can route more than
+        # 64 tokens to one expert in C16 live buckets, so use the dynamic path
+        # unless the caller explicitly selects the exact static MMA-M variant.
+        return "dynamic"
     if routed_rows <= _get_static_compact_cutover_pairs(quant_mode):
         return "static"
     return "dynamic"
