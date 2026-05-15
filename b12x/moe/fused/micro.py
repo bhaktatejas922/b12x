@@ -441,12 +441,11 @@ class MoEMicroKernelBackend:
         num_topk: int,
         weight_E: int,
     ) -> bool:
-        max_m = int(os.environ.get("B12X_MOE_DIRECT_MAX_M", "8"))
-        # Decode CUDA graph buckets include non-power-of-two M values. The
-        # default production cutoff remains M<=8; measured middle-bucket probes
-        # can explicitly admit M10/M12/M15 through B12X_MOE_DIRECT_MAX_M. Keep
-        # the older M16/M32 experiment hooks available without promoting them.
-        if not (1 <= m <= 8 or m in (10, 12, 15, 16, 32)) or m > max_m:
+        max_m = int(os.environ.get("B12X_MOE_DIRECT_MAX_M", "64"))
+        # Decode and prefill admission can produce arbitrary small M buckets.
+        # The exact DSv4 path must be available for every bucket through M32 so
+        # output does not depend on scheduler wave size.
+        if not (1 <= m <= 32 or m in (40, 48, 56, 64)) or m > max_m:
             return False
         if k <= 0 or k % (32 * _BLOCK_SIZE) != 0 or k % 128 != 0:
             return False

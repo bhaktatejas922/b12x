@@ -50,7 +50,7 @@ DSV4_NUM_EXPERTS = 256
 DSV4_TOP_K = 6
 DSV4_W1_FP4_SHAPE_GLOBAL = (DSV4_NUM_EXPERTS, 2 * DSV4_INTERMEDIATE_N, DSV4_HIDDEN_K // 2)  # (256, 4096, 2048) gated
 DSV4_W2_FP4_SHAPE_GLOBAL = (DSV4_NUM_EXPERTS, DSV4_HIDDEN_K, DSV4_INTERMEDIATE_N // 2)      # (256, 4096, 1024)
-DSV4_BS_SUPPORTED = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 32, 40, 48, 56, 64)
+DSV4_BS_SUPPORTED = (*range(1, 33), 40, 48, 56, 64)
 
 # Legacy TP=4 expert-sharded shapes (each rank owns E/4 experts).
 DSV4_W1_FP4_SHAPE_TP4 = (DSV4_NUM_EXPERTS // 4, 2 * DSV4_INTERMEDIATE_N, DSV4_HIDDEN_K // 2)
@@ -68,6 +68,7 @@ DSV4_W2_FP4_SHAPE_SGLANG_TP4 = (
     DSV4_HIDDEN_K,
     DSV4_INTERMEDIATE_N_TP4 // 2,
 )
+_DSV4_DIRECT_MAX_M_ENV = "B12X_MOE_DIRECT_MAX_M"
 
 _DSV4_WEIGHT_SHAPES = (
     (DSV4_W1_FP4_SHAPE_GLOBAL, DSV4_W2_FP4_SHAPE_GLOBAL),
@@ -78,6 +79,11 @@ _DSV4_WEIGHT_SHAPES = (
 
 def _scale_contract_supported(scale: torch.Tensor, weight_experts: int) -> bool:
     return scale.numel() in (1, weight_experts)
+
+
+def _direct_m_supported(m: int) -> bool:
+    max_m = int(os.environ.get(_DSV4_DIRECT_MAX_M_ENV, "64"))
+    return m in DSV4_BS_SUPPORTED and m <= max_m
 
 
 def is_exact_silu_dsv4_case(
@@ -98,7 +104,7 @@ def is_exact_silu_dsv4_case(
         return False
     if topk_weights.shape != topk_ids.shape:
         return False
-    if a.shape[0] not in DSV4_BS_SUPPORTED:
+    if not _direct_m_supported(a.shape[0]):
         return False
     if topk_ids.shape[0] != a.shape[0]:
         return False
