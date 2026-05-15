@@ -608,7 +608,14 @@ def _packed_export_mismatch(
     got: torch.Tensor,
     route_experts: torch.Tensor,
 ) -> dict[str, object]:
-    if ref.shape != got.shape:
+    compared_got = got
+    if ref.shape != got.shape and (
+        got.ndim == ref.ndim
+        and got.shape[0] >= ref.shape[0]
+        and tuple(got.shape[1:]) == tuple(ref.shape[1:])
+    ):
+        compared_got = got[: ref.shape[0]]
+    if ref.shape != compared_got.shape:
         return {
             "shape_match": False,
             "ref_shape": list(ref.shape),
@@ -623,7 +630,7 @@ def _packed_export_mismatch(
         for expert_idx_raw in experts:
             expert_idx = int(expert_idx_raw)
             ref_row = ref[token_idx, :, expert_idx]
-            got_row = got[token_idx, :, expert_idx]
+            got_row = compared_got[token_idx, :, expert_idx]
             neq = ref_row != got_row
             count = int(neq.sum().item())
             if count and first_mismatch is None:
@@ -1024,7 +1031,12 @@ def benchmark_shape(tokens: int, *, args: argparse.Namespace, device: torch.devi
     composed_promotion_candidate = False
     static_export_debug = None
     if args.include_static_export_composed:
-        export_max_rows = tokens
+        # The current static compact workspace allocates one logical row lane
+        # per routed token/expert pair. The export kernel writes token-indexed
+        # rows into that workspace, so the split benchmark must provide the
+        # full workspace row shape even though the owner reducer only consumes
+        # the first `tokens` rows.
+        export_max_rows = tokens * DSV4_TOPK
         rows_pad = align_up(export_max_rows, 128)
         cols_pad = align_up(DSV4_INTERMEDIATE_TP // 16, 4)
         activation_packed = _empty_grouped_view(
