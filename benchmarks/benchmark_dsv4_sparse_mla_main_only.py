@@ -339,6 +339,7 @@ def _run_b12x(
     extra_indices: torch.Tensor | None,
     extra_active: torch.Tensor | None,
     sm_scale: float,
+    qk_bf16: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return run_dsv4_sparse_mla_decode(
         q=q,
@@ -351,6 +352,7 @@ def _run_b12x(
         extra_k_cache=extra_cache,
         extra_indices=extra_indices,
         extra_topk_length=extra_active,
+        qk_bf16=qk_bf16,
     )
 
 
@@ -372,6 +374,7 @@ def _bench_case(
     graph: bool,
     sink_enabled: bool,
     calls_per_graph: int,
+    b12x_qk_bf16: bool,
     seed: int,
 ) -> dict[str, object]:
     case = _make_case(
@@ -432,6 +435,7 @@ def _bench_case(
         extra_indices=extra_indices,
         extra_active=extra_active,
         sm_scale=sm_scale,
+        qk_bf16=b12x_qk_bf16,
     )
     torch.cuda.synchronize()
 
@@ -488,6 +492,7 @@ def _bench_case(
             extra_indices=extra_indices,
             extra_active=extra_active,
             sm_scale=sm_scale,
+            qk_bf16=b12x_qk_bf16,
         ),
         warmup=warmup,
         iters=iters,
@@ -509,6 +514,7 @@ def _bench_case(
         "graph": graph,
         "sink": sink_enabled,
         "calls_per_graph": calls_per_graph,
+        "b12x_qk_bf16": b12x_qk_bf16,
         "correct": correct,
         "v1": {
             **v1_timing,
@@ -570,6 +576,11 @@ def main() -> None:
         type=int,
         default=1,
         help="Number of MLA calls captured/timed as one unit. Use >1 to model full-model graph node pressure.",
+    )
+    parser.add_argument(
+        "--b12x-qk-bf16",
+        action="store_true",
+        help="Use B12X's accurate BF16-QK path instead of the default fast MXFP8-QK path.",
     )
     parser.add_argument("--seed", type=int, default=1701)
     parser.add_argument("--output-json", type=Path)
@@ -634,6 +645,7 @@ def main() -> None:
                     graph=args.graph,
                     sink_enabled=sink_enabled,
                     calls_per_graph=args.calls_per_graph,
+                    b12x_qk_bf16=args.b12x_qk_bf16,
                     seed=args.seed + seed_offset,
                 )
                 results.append(result)
@@ -647,6 +659,7 @@ def main() -> None:
                     f"k_rope_scale={args.k_rope_scale:g} "
                     f"extra={extra_mode} sink={int(sink_enabled)} "
                     f"calls_per_graph={args.calls_per_graph} "
+                    f"b12x_qk_bf16={int(args.b12x_qk_bf16)} "
                     f"v1_median_us={result['v1']['median_us']:.3f} "
                     f"b12x_median_us={result['b12x']['median_us']:.3f} "
                     f"speedup={result['speedup_median']:.3f} "
@@ -669,6 +682,7 @@ def main() -> None:
             "DSV4_SPARSE_DECODE_HEADS_PER_CTA": os.environ.get("DSV4_SPARSE_DECODE_HEADS_PER_CTA"),
         },
         "calls_per_graph": args.calls_per_graph,
+        "b12x_qk_bf16": args.b12x_qk_bf16,
         "main_page_block": args.main_page_block,
         "main_physical_stride": args.main_physical_stride,
         "q_scale": args.q_scale,
@@ -684,7 +698,7 @@ def main() -> None:
         with args.output_tsv.open("w", encoding="utf-8") as handle:
             handle.write(
                 "rows\theads\twidth\tmain_page_block\tmain_physical_stride\tq_scale\tk_nope_scale\tk_rope_scale\textra_mode\textra_pages\tgraph\tsink\tcalls_per_graph\t"
-                "correct\tv1_median_us\tb12x_median_us\tspeedup_median\tv1_capture_wall_s\t"
+                "b12x_qk_bf16\tcorrect\tv1_median_us\tb12x_median_us\tspeedup_median\tv1_capture_wall_s\t"
                 "b12x_capture_wall_s\tb12x_cos_ref\tb12x_cos_ref_real\t"
                 "b12x_lse_max_abs_ref\tb12x_max_abs_ref\n"
             )
@@ -695,7 +709,8 @@ def main() -> None:
                     f"{result['q_scale']}\t{result['k_nope_scale']}\t{result['k_rope_scale']}\t"
                     f"{result['extra_mode']}\t{result['extra_pages']}\t"
                     f"{int(bool(result['graph']))}\t{int(bool(result['sink']))}\t"
-                    f"{result['calls_per_graph']}\t{int(bool(result['correct']))}\t"
+                    f"{result['calls_per_graph']}\t{int(bool(result['b12x_qk_bf16']))}\t"
+                    f"{int(bool(result['correct']))}\t"
                     f"{result['v1']['median_us']:.6f}\t"
                     f"{result['b12x']['median_us']:.6f}\t"
                     f"{result['speedup_median']:.6f}\t"
