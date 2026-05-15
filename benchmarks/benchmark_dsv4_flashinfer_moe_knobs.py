@@ -18,6 +18,7 @@ has enough local headroom to justify one.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import asdict
 import json
 import pathlib
@@ -64,39 +65,71 @@ def _next_power_of_2(value: int) -> int:
     return 1 << (value - 1).bit_length()
 
 
-def _variant_specs() -> list[dict[str, Any]]:
-    return [
+def _variant_specs(*, include_autotune: bool) -> list[dict[str, Any]]:
+    variants: list[dict[str, Any]] = [
         {
             "name": "default_exact_pdl_auto",
             "min_latency_mode": False,
             "enable_pdl": None,
             "tune_mode": "exact",
+            "autotune": False,
+            "bucket_policy": "current",
         },
         {
             "name": "default_exact_pdl_false",
             "min_latency_mode": False,
             "enable_pdl": False,
             "tune_mode": "exact",
+            "autotune": False,
+            "bucket_policy": "current",
         },
         {
             "name": "default_pow2_pdl_auto",
             "min_latency_mode": False,
             "enable_pdl": None,
             "tune_mode": "pow2",
+            "autotune": False,
+            "bucket_policy": "current",
         },
         {
             "name": "minlat_exact_pdl_auto",
             "min_latency_mode": True,
             "enable_pdl": None,
             "tune_mode": "exact",
+            "autotune": False,
+            "bucket_policy": "current",
         },
         {
             "name": "minlat_exact_pdl_false",
             "min_latency_mode": True,
             "enable_pdl": False,
             "tune_mode": "exact",
+            "autotune": False,
+            "bucket_policy": "current",
         },
     ]
+    if include_autotune:
+        variants.extend(
+            [
+                {
+                    "name": "autotune_current_exact_pdl_auto",
+                    "min_latency_mode": False,
+                    "enable_pdl": None,
+                    "tune_mode": "exact",
+                    "autotune": True,
+                    "bucket_policy": "current",
+                },
+                {
+                    "name": "autotune_hybrid_exact_pdl_auto",
+                    "min_latency_mode": False,
+                    "enable_pdl": None,
+                    "tune_mode": "exact",
+                    "autotune": True,
+                    "bucket_policy": "hybrid",
+                },
+            ]
+        )
+    return variants
 
 
 def _tune_max_num_tokens(tokens: int, mode: str) -> int:
@@ -105,6 +138,97 @@ def _tune_max_num_tokens(tokens: int, mode: str) -> int:
     if mode == "pow2":
         return max(16, _next_power_of_2(int(tokens)))
     raise ValueError(f"unknown tune mode: {mode}")
+
+
+def _next_positive_power_of_2(value: int) -> int:
+    if value < 1:
+        return 1
+    return 1 << (value - 1).bit_length()
+
+
+def _ceil_to_step(value: int, step: int) -> int:
+    return ((value + step - 1) // step) * step
+
+
+def _get_hybrid_num_tokens_buckets(
+    max_num_tokens: int, min_num_tokens: int = 1
+) -> tuple[int, ...]:
+    # Mirrors upstream FlashInfer's post-0.6.8 hybrid MoE tuning buckets.
+    phase1_end = 256
+    phase2_step = 256
+    phase2_end = 2048
+    phase3_step = 512
+    phase3_end = 4096
+    buckets: list[int] = []
+
+    m = max(min_num_tokens, 1)
+    while m <= min(max_num_tokens, phase1_end):
+        buckets.append(m)
+        m *= 2
+
+    m = phase1_end + phase2_step
+    while m <= min(max_num_tokens, phase2_end):
+        buckets.append(m)
+        m += phase2_step
+
+    m = phase2_end + phase3_step
+    while m <= min(max_num_tokens, phase3_end):
+        buckets.append(m)
+        m += phase3_step
+
+    m = phase3_end * 2
+    while m <= max_num_tokens:
+        buckets.append(m)
+        m *= 2
+
+    if not buckets or buckets[-1] != max_num_tokens:
+        buckets.append(max_num_tokens)
+    return tuple(sorted(set(buckets)))
+
+
+def _map_to_hybrid_bucket_uncapped(value: int) -> int:
+    if value <= 0:
+        return 1
+    if value <= 256:
+        return _next_positive_power_of_2(value)
+    if value <= 2048:
+        return _ceil_to_step(value, 256)
+    if value <= 4096:
+        return _ceil_to_step(value, 512)
+    return _next_positive_power_of_2(value)
+
+
+@contextlib.contextmanager
+def _flashinfer_bucket_policy(policy: str):
+    if policy == "current":
+        yield
+        return
+    if policy != "hybrid":
+        raise ValueError(f"unknown FlashInfer bucket policy: {policy}")
+
+    import flashinfer.fused_moe.core as core
+
+    old_get = core.get_last_power_of_2_num_tokens_buckets
+    old_map = core.last_positive_power_of_2
+    core.get_last_power_of_2_num_tokens_buckets = _get_hybrid_num_tokens_buckets
+    core.last_positive_power_of_2 = _map_to_hybrid_bucket_uncapped
+    try:
+        yield
+    finally:
+        core.get_last_power_of_2_num_tokens_buckets = old_get
+        core.last_positive_power_of_2 = old_map
+
+
+def _reset_flashinfer_autotuner() -> None:
+    from flashinfer.autotuner import AutoTuner
+
+    tuner = AutoTuner.get()
+    with tuner._lock:
+        tuner.profiling_cache.clear()
+        tuner._file_configs.clear()
+        tuner._logged_file_hits.clear()
+        tuner._dirty = False
+    AutoTuner._find_nearest_profile.cache_clear()
 
 
 def _make_flashinfer_launch(case, *, output: torch.Tensor, variant: dict[str, Any]):
@@ -153,11 +277,12 @@ def _make_flashinfer_launch(case, *, output: torch.Tensor, variant: dict[str, An
 def benchmark_one(shape: DSv4MoEShape, *, args: argparse.Namespace, device: torch.device):
     case = make_case(shape, args=args, device=device)
     route_stats = _routing_stats(case.topk_ids, shape.experts)
+    variants = _variant_specs(include_autotune=bool(args.include_autotune))
     outputs: dict[str, torch.Tensor] = {}
     launches = {}
     tune_tokens: dict[str, int] = {}
 
-    for variant in _variant_specs():
+    for variant in variants:
         output = torch.empty_like(case.x)
         launch, tune_max_num_tokens = _make_flashinfer_launch(
             case, output=output, variant=variant
@@ -172,19 +297,27 @@ def benchmark_one(shape: DSv4MoEShape, *, args: argparse.Namespace, device: torc
     reference = outputs[ref_name].clone()
 
     rows: list[dict[str, Any]] = []
-    for variant in _variant_specs():
+    for variant in variants:
         name = str(variant["name"])
         try:
-            launches[name]()
-            torch.cuda.synchronize()
-            correctness = check_outputs(
-                reference,
-                outputs[name],
-                cosine_threshold=float(args.cosine_threshold),
-                max_abs_threshold=float(args.max_abs_threshold),
-            )
-            graph = capture_cuda_graph(launches[name], warmup=int(args.warmup))
-            stats = bench_cuda_graph(graph, replays=int(args.iters), l2_flush=None)
+            _reset_flashinfer_autotuner()
+            with _flashinfer_bucket_policy(str(variant["bucket_policy"])):
+                if bool(variant["autotune"]):
+                    from flashinfer.autotuner import autotune
+
+                    with autotune(True):
+                        launches[name]()
+                        torch.cuda.synchronize()
+                launches[name]()
+                torch.cuda.synchronize()
+                correctness = check_outputs(
+                    reference,
+                    outputs[name],
+                    cosine_threshold=float(args.cosine_threshold),
+                    max_abs_threshold=float(args.max_abs_threshold),
+                )
+                graph = capture_cuda_graph(launches[name], warmup=int(args.warmup))
+                stats = bench_cuda_graph(graph, replays=int(args.iters), l2_flush=None)
             timing = summarize_us(stats["replay_us"])
             row = {
                 "shape": asdict(shape),
@@ -195,6 +328,8 @@ def benchmark_one(shape: DSv4MoEShape, *, args: argparse.Namespace, device: torc
                 "variant": name,
                 "min_latency_mode": bool(variant["min_latency_mode"]),
                 "enable_pdl": variant["enable_pdl"],
+                "autotune": bool(variant["autotune"]),
+                "bucket_policy": str(variant["bucket_policy"]),
                 "tune_max_num_tokens": tune_tokens[name],
                 "timing": asdict(timing),
                 "correctness": asdict(correctness),
@@ -211,6 +346,8 @@ def benchmark_one(shape: DSv4MoEShape, *, args: argparse.Namespace, device: torc
                 "variant": name,
                 "min_latency_mode": bool(variant["min_latency_mode"]),
                 "enable_pdl": variant["enable_pdl"],
+                "autotune": bool(variant["autotune"]),
+                "bucket_policy": str(variant["bucket_policy"]),
                 "tune_max_num_tokens": tune_tokens[name],
                 "timing": None,
                 "correctness": None,
@@ -251,6 +388,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iters", type=int, default=160)
     parser.add_argument("--cosine-threshold", type=float, default=0.999)
     parser.add_argument("--max-abs-threshold", type=float, default=1024.0)
+    parser.add_argument(
+        "--include-autotune",
+        action="store_true",
+        help="Also profile FlashInfer tactics and test upstream-style hybrid token buckets.",
+    )
     parser.add_argument("--output-json", type=pathlib.Path)
     parser.add_argument("--output-tsv", type=pathlib.Path)
     return parser.parse_args()
@@ -304,7 +446,7 @@ def main() -> int:
         with args.output_tsv.open("w", encoding="utf-8") as handle:
             handle.write(
                 "routing_pattern\ttokens\tvariant\tactive_experts\tmax_routes_per_expert\t"
-                "tune_max_num_tokens\tmedian_us\tp90_us\tspeedup_vs_default\t"
+                "autotune\tbucket_policy\ttune_max_num_tokens\tmedian_us\tp90_us\tspeedup_vs_default\t"
                 "cosine\tmax_abs\tpassed\terror\n"
             )
             for row in all_rows:
@@ -314,6 +456,7 @@ def main() -> int:
                 handle.write(
                     f"{row['routing_pattern']}\t{shape['tokens']}\t{row['variant']}\t"
                     f"{row['active_experts']}\t{row['max_routes_per_expert']}\t"
+                    f"{int(bool(row['autotune']))}\t{row['bucket_policy']}\t"
                     f"{row['tune_max_num_tokens']}\t{timing.get('median_us', '')}\t"
                     f"{timing.get('p90_us', '')}\t{row.get('speedup_vs_default', '')}\t"
                     f"{correctness.get('cosine', '')}\t{correctness.get('max_abs', '')}\t"
