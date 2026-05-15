@@ -818,6 +818,14 @@ def _dsv4_dynamic_moe_backend() -> str:
     return os.environ.get("B12X_DSV4_DYNAMIC_MOE_BACKEND", "b12x").strip().lower()
 
 
+def _dsv4_flashinfer_dynamic_max_m() -> int:
+    raw = os.environ.get("B12X_DSV4_DYNAMIC_MOE_FLASHINFER_MAX_M", "128")
+    try:
+        return max(0, int(raw))
+    except ValueError as exc:
+        raise ValueError("B12X_DSV4_DYNAMIC_MOE_FLASHINFER_MAX_M must be an integer") from exc
+
+
 def _get_flashinfer_cutlass_fused_moe():
     global _FLASHINFER_CUTLASS_FUSED_MOE
     if _FLASHINFER_CUTLASS_FUSED_MOE is None:
@@ -848,9 +856,9 @@ def _should_use_flashinfer_dynamic_moe(
     return (
         quant_mode == "nvfp4"
         and activation == "silu"
-        # Proven DSv4 Flash serving buckets. Larger shapes stay on the existing
-        # B12X path until they have full-server coverage.
-        and 40 <= m <= 128
+        # Default to the proven C16/C32 serving buckets. C64 can opt into larger
+        # M after same-process speed and invariance gates pass.
+        and 40 <= m <= _dsv4_flashinfer_dynamic_max_m()
         and k == 4096
         and n == 512
         and num_topk == 6
