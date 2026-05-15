@@ -2242,6 +2242,54 @@ def _qk_compute_from_staged_data(
     cute.arch.sync_threads()
 
 
+@cute.jit
+def _run_extra_bf16_n16_qk_cost_from_staged_q(
+    kv_rows_u32: cute.Tensor,
+    sTokenIdx: cute.Tensor,
+    sScale: cute.Tensor,
+    q_base_addr: Int32,
+    kv_base_addr: Int32,
+    num_kv: Int32,
+    lane: Int32,
+    o_frag0: cute.Tensor,
+):
+    frag_layout = cute.make_layout((1, _MLA_NUM_MMA_KV, 8), stride=(16, 8, 1))
+    for block_offset in cutlass.range_constexpr(_MLA_SCALE_GROUPS):
+        group_idx = Int32(block_offset)
+        _stage_kv_bf16_block(
+            kv_rows_u32,
+            sTokenIdx,
+            sScale,
+            Int32(_MLA_NOPE_U32_OFFSET) + group_idx * Int32(_MLA_NOPE_GROUP_KV_U32),
+            Int32(_MLA_NOPE_GROUP_KV_BF16_VECS),
+            Int32(_MLA_NOPE_GROUP_KV_BF16_VECS),
+            kv_base_addr,
+            num_kv,
+            lane,
+        )
+        cute.arch.sync_threads()
+
+        frag_tmp = cute.make_rmem_tensor(frag_layout, Float32)
+        _zero_score_frag(frag_tmp)
+        _literal_qk_mma_into_sfrag_bf16(
+            frag_tmp,
+            q_base_addr + group_idx * Int32(_MLA_Q_NOPE_STAGE_BYTES),
+            kv_base_addr,
+            lane,
+            Int32(0),
+            Int32(1),
+            Int32(1),
+            Int32(_MLA_NOPE_QK_NUM_MMA_D),
+            Int32(_MLA_NOPE_GROUP_Q_VECS),
+            Int32(_MLA_NOPE_GROUP_KV_BF16_VECS),
+        )
+        for reg_id in cutlass.range_constexpr(8):
+            o_frag0[0, 0, reg_id] = Float32(
+                o_frag0[0, 0, reg_id] + frag_tmp[0, 0, reg_id] * Float32(1.0e-30)
+            )
+        cute.arch.sync_threads()
+
+
 
 @cute.jit
 def _accumulate_pv_groups_from_p_frag_staged(
@@ -2766,6 +2814,21 @@ def _run_one_pass_sparse_mla_tile(
                 Int32(_MLA_ROPE_VECS),
                 lane,
             )
+            if cutlass.const_expr(
+                extra_bf16_n16_cost
+                and not qk_bf16
+                and os.environ.get("B12X_MLA_DEBUG_QK_BF16", "0") != "1"
+            ):
+                _run_extra_bf16_n16_qk_cost_from_staged_q(
+                    kv_rows_u32,
+                    sTokenIdx,
+                    sScale,
+                    q_base_addr,
+                    kv_base_addr,
+                    num_kv,
+                    lane,
+                    o_frag0,
+                )
 
             token_base = tile_end
     _store_output_groups(
