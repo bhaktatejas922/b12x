@@ -198,6 +198,7 @@ class _MoEStaticKernelBase:
             + pipeline_count * (self.ab_stage * 2 * 8)
             + _COMPACT_STATIC_TILE_M * 4
             + _COMPACT_STATIC_TILE_M * 4
+            + _COMPACT_STATIC_TILE_M * 4
         )
         buffers = [
             cute.size_in_bytes(self.a_dtype, a_smem_staged),
@@ -455,6 +456,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         vectorized_scatter: bool = False,
         vectorized_scatter_width16: bool = False,
         assume_hot_routes: bool = False,
+        deterministic_reduce: bool = False,
         skip_fc2: bool = False,
         skip_activation_quant: bool = False,
         skip_fc1: bool = False,
@@ -479,6 +481,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         self.vectorized_scatter = vectorized_scatter
         self.vectorized_scatter_width16 = vectorized_scatter_width16
         self.assume_hot_routes = assume_hot_routes
+        self.deterministic_reduce = deterministic_reduce
         self.skip_fc2 = skip_fc2
         self.skip_activation_quant = skip_activation_quant
         self.skip_fc1 = skip_fc1
@@ -537,6 +540,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         scatter_output: cute.Tensor,   # [num_tokens, K]
         token_map: cute.Tensor,
         token_weights: cute.Tensor,
+        pair_map: cute.Tensor,
+        partial_output: cute.Tensor,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
     ):
@@ -606,7 +611,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
             self.epi_smem_layout_staged,
             row_counts, active_expert_count, weight_expert_ids, global_to_local_expert, input_global_scale, alpha, down_alpha, global_scale,
-            scatter_output, token_map, token_weights,
+            scatter_output, token_map, token_weights, pair_map, partial_output,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -648,6 +653,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         scatter_output: cute.Tensor,
         token_map: cute.Tensor,
         token_weights: cute.Tensor,
+        pair_map: cute.Tensor,
+        partial_output: cute.Tensor,
     ):
         """Kernel entry point."""
         from cutlass.cute.nvgpu.warp.mma import Field as WarpField
@@ -694,6 +701,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             phase2_pipeline_array: cute.struct.MemRange[cutlass.Int64, self.ab_stage * 2]
             scatter_tok_cache: cute.struct.MemRange[cutlass.Int32, _COMPACT_STATIC_TILE_M]
             scatter_weight_cache: cute.struct.MemRange[cutlass.Float32, _COMPACT_STATIC_TILE_M]
+            scatter_pair_cache: cute.struct.MemRange[cutlass.Int32, _COMPACT_STATIC_TILE_M]
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_dtype, cute.cosize(a_smem_staged)],
                 self.buffer_align_bytes,
@@ -731,6 +739,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             phase2_pipeline_array: cute.struct.MemRange[cutlass.Int64, self.ab_stage * 2]
             scatter_tok_cache: cute.struct.MemRange[cutlass.Int32, _COMPACT_STATIC_TILE_M]
             scatter_weight_cache: cute.struct.MemRange[cutlass.Float32, _COMPACT_STATIC_TILE_M]
+            scatter_pair_cache: cute.struct.MemRange[cutlass.Int32, _COMPACT_STATIC_TILE_M]
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_dtype, cute.cosize(a_smem_staged)],
                 self.buffer_align_bytes,
@@ -761,6 +770,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             phase2_pipeline_array: cute.struct.MemRange[cutlass.Int64, self.ab_stage * 2]
             scatter_tok_cache: cute.struct.MemRange[cutlass.Int32, _COMPACT_STATIC_TILE_M]
             scatter_weight_cache: cute.struct.MemRange[cutlass.Float32, _COMPACT_STATIC_TILE_M]
+            scatter_pair_cache: cute.struct.MemRange[cutlass.Int32, _COMPACT_STATIC_TILE_M]
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_dtype, cute.cosize(a_smem_staged)],
                 self.buffer_align_bytes,
@@ -853,6 +863,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
         ctrl_base_addr = shared_ptr_to_u32(storage.ctrl.data_ptr())
         scatter_tok_base_addr = shared_ptr_to_u32(storage.scatter_tok_cache.data_ptr())
         scatter_weight_base_addr = shared_ptr_to_u32(storage.scatter_weight_cache.data_ptr())
+        scatter_pair_base_addr = shared_ptr_to_u32(storage.scatter_pair_cache.data_ptr())
 
         num_tokens = Int32(a_input.shape[0])
         cols = Int32(a_input.shape[1])
@@ -901,7 +912,7 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             num_active_experts = total_pairs
         else:
             num_active_experts = active_expert_count[Int32(0)]
-        if cutlass.const_expr(not self.skip_fc2):
+        if cutlass.const_expr(not self.skip_fc2 and not self.deterministic_reduce):
             scatter_total = num_tokens * cols
             j = flat_tid
             while j < scatter_total:
@@ -958,6 +969,11 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                         map_idx = local_expert_id * max_rows + row
                         st_global_i32(get_ptr_as_int64(token_map, map_idx), token_loop_idx)
                         st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
+                        if cutlass.const_expr(self.deterministic_reduce):
+                            st_global_i32(
+                                get_ptr_as_int64(pair_map, map_idx),
+                                token_loop_idx * num_topk + topk_slot,
+                            )
                         st_shared_i32(
                             route_local_expert_base_addr + topk_slot * Int32(4),
                             local_expert_id,
@@ -1040,6 +1056,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                     map_idx = local_expert_id * max_rows + row
                     st_global_i32(get_ptr_as_int64(token_map, map_idx), token_idx)
                     st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
+                    if cutlass.const_expr(self.deterministic_reduce):
+                        st_global_i32(get_ptr_as_int64(pair_map, map_idx), pair_idx)
                 cute.arch.sync_threads()
 
                 scale_idx = expert_id
@@ -1137,6 +1155,8 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                         map_idx = local_expert_id * max_rows + row
                         st_global_i32(get_ptr_as_int64(token_map, map_idx), token_idx)
                         st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
+                        if cutlass.const_expr(self.deterministic_reduce):
+                            st_global_i32(get_ptr_as_int64(pair_map, map_idx), pair_idx)
                         st_shared_i32(ctrl_base_addr + Int32(0), local_expert_id)
                         st_shared_i32(ctrl_base_addr + Int32(4), row)
                     cute.arch.sync_threads()
@@ -1448,11 +1468,17 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                     if cache_row < Int32(_COMPACT_STATIC_TILE_M):
                         tok = Int32(0)
                         wv = cutlass.Float32(0.0)
+                        pair = Int32(0)
                         if cache_row < valid_tile_rows:
-                            tok = token_map[local_expert_idx, tile_m_base + cache_row].to(Int32)
-                            wv = token_weights[local_expert_idx, tile_m_base + cache_row].to(cutlass.Float32)
+                            map_row = tile_m_base + cache_row
+                            tok = token_map[local_expert_idx, map_row].to(Int32)
+                            wv = token_weights[local_expert_idx, map_row].to(cutlass.Float32)
+                            if cutlass.const_expr(self.deterministic_reduce):
+                                pair = pair_map[local_expert_idx, map_row].to(Int32)
                         st_shared_i32(scatter_tok_base_addr + cache_row * Int32(4), tok)
                         st_shared_f32(scatter_weight_base_addr + cache_row * Int32(4), wv)
+                        if cutlass.const_expr(self.deterministic_reduce):
+                            st_shared_i32(scatter_pair_base_addr + cache_row * Int32(4), pair)
                 self.epilog_sync_barrier.arrive_and_wait()
 
                 _is_m_major = self.c_layout.is_m_major_c()
@@ -1948,6 +1974,9 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                                         cute.gemm(mma_atom, down_acc[None, _mt, _nt], tCrA_tile[None, _mt, k_block_idx], tCrB[None, _nt, k_block_idx], down_acc[None, _mt, _nt])
 
                         tile_n_base_cur = output_tile_idx * Int32(self.tile_shape_mnk[1])
+                        reduce_chunk_idx = (
+                            intermediate_slice * Int32(fc2_k_chunks) + Int32(fc2_k_chunk)
+                        )
                         for epi_m in cutlass.range_constexpr(epi_rest_m):
                             for mma_n_in_epi in cutlass.range_constexpr(MmaNPerEpiN):
                                 for mma_m_in_epi in cutlass.range_constexpr(MmaMPerEpiM):
@@ -1995,6 +2024,9 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                                             cached_row = rows_offset + warp_m_base + local_row
                                             tok = _ld_shared_i32(scatter_tok_base_addr + cached_row * Int32(4))
                                             wv = _ld_shared_f32(scatter_weight_base_addr + cached_row * Int32(4))
+                                            pair = Int32(0)
+                                            if cutlass.const_expr(self.deterministic_reduce):
+                                                pair = _ld_shared_i32(scatter_pair_base_addr + cached_row * Int32(4))
                                             sc_v0 = cutlass.Float32(
                                                 sC[warp_m_base + local_row, local_col, epi_buffer]
                                             )
@@ -2043,28 +2075,46 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                                             sc_v15 = cutlass.Float32(
                                                 sC[warp_m_base + local_row, local_col + Int32(15), epi_buffer]
                                             )
-                                            scatter_add_v4_bf16x2(
-                                                get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
-                                                wv * sc_v0,
-                                                wv * sc_v1,
-                                                wv * sc_v2,
-                                                wv * sc_v3,
-                                                wv * sc_v4,
-                                                wv * sc_v5,
-                                                wv * sc_v6,
-                                                wv * sc_v7,
-                                            )
-                                            scatter_add_v4_bf16x2(
-                                                get_ptr_as_int64(scatter_output, tok * scatter_N + global_col + Int32(8)),
-                                                wv * sc_v8,
-                                                wv * sc_v9,
-                                                wv * sc_v10,
-                                                wv * sc_v11,
-                                                wv * sc_v12,
-                                                wv * sc_v13,
-                                                wv * sc_v14,
-                                                wv * sc_v15,
-                                            )
+                                            if cutlass.const_expr(self.deterministic_reduce):
+                                                partial_output[reduce_chunk_idx, pair, global_col] = sc_v0.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(1)] = sc_v1.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(2)] = sc_v2.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(3)] = sc_v3.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(4)] = sc_v4.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(5)] = sc_v5.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(6)] = sc_v6.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(7)] = sc_v7.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(8)] = sc_v8.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(9)] = sc_v9.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(10)] = sc_v10.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(11)] = sc_v11.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(12)] = sc_v12.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(13)] = sc_v13.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(14)] = sc_v14.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(15)] = sc_v15.to(cutlass.BFloat16)
+                                            else:
+                                                scatter_add_v4_bf16x2(
+                                                    get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
+                                                    wv * sc_v0,
+                                                    wv * sc_v1,
+                                                    wv * sc_v2,
+                                                    wv * sc_v3,
+                                                    wv * sc_v4,
+                                                    wv * sc_v5,
+                                                    wv * sc_v6,
+                                                    wv * sc_v7,
+                                                )
+                                                scatter_add_v4_bf16x2(
+                                                    get_ptr_as_int64(scatter_output, tok * scatter_N + global_col + Int32(8)),
+                                                    wv * sc_v8,
+                                                    wv * sc_v9,
+                                                    wv * sc_v10,
+                                                    wv * sc_v11,
+                                                    wv * sc_v12,
+                                                    wv * sc_v13,
+                                                    wv * sc_v14,
+                                                    wv * sc_v15,
+                                                )
                                             vec_idx += Int32(self.num_threads_per_warp)
                                     else:
                                         tile_vec_cols = Int32(64) // Int32(8)
@@ -2077,6 +2127,9 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                                             cached_row = rows_offset + warp_m_base + local_row
                                             tok = _ld_shared_i32(scatter_tok_base_addr + cached_row * Int32(4))
                                             wv = _ld_shared_f32(scatter_weight_base_addr + cached_row * Int32(4))
+                                            pair = Int32(0)
+                                            if cutlass.const_expr(self.deterministic_reduce):
+                                                pair = _ld_shared_i32(scatter_pair_base_addr + cached_row * Int32(4))
                                             sc_v0 = cutlass.Float32(
                                                 sC[warp_m_base + local_row, local_col, epi_buffer]
                                             )
@@ -2101,17 +2154,27 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                                             sc_v7 = cutlass.Float32(
                                                 sC[warp_m_base + local_row, local_col + Int32(7), epi_buffer]
                                             )
-                                            scatter_add_v4_bf16x2(
-                                                get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
-                                                wv * sc_v0,
-                                                wv * sc_v1,
-                                                wv * sc_v2,
-                                                wv * sc_v3,
-                                                wv * sc_v4,
-                                                wv * sc_v5,
-                                                wv * sc_v6,
-                                                wv * sc_v7,
-                                            )
+                                            if cutlass.const_expr(self.deterministic_reduce):
+                                                partial_output[reduce_chunk_idx, pair, global_col] = sc_v0.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(1)] = sc_v1.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(2)] = sc_v2.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(3)] = sc_v3.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(4)] = sc_v4.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(5)] = sc_v5.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(6)] = sc_v6.to(cutlass.BFloat16)
+                                                partial_output[reduce_chunk_idx, pair, global_col + Int32(7)] = sc_v7.to(cutlass.BFloat16)
+                                            else:
+                                                scatter_add_v4_bf16x2(
+                                                    get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
+                                                    wv * sc_v0,
+                                                    wv * sc_v1,
+                                                    wv * sc_v2,
+                                                    wv * sc_v3,
+                                                    wv * sc_v4,
+                                                    wv * sc_v5,
+                                                    wv * sc_v6,
+                                                    wv * sc_v7,
+                                                )
                                             vec_idx += Int32(self.num_threads_per_warp)
                                 else:
                                     pair_idx = lane_id
@@ -2123,22 +2186,31 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                                         cached_row = rows_offset + warp_m_base + local_row
                                         tok = Int32(0)
                                         wv = cutlass.Float32(0.0)
+                                        pair = Int32(0)
                                         if lane_id == Int32(0):
                                             tok = _ld_shared_i32(scatter_tok_base_addr + cached_row * Int32(4))
                                             wv = _ld_shared_f32(scatter_weight_base_addr + cached_row * Int32(4))
+                                            if cutlass.const_expr(self.deterministic_reduce):
+                                                pair = _ld_shared_i32(scatter_pair_base_addr + cached_row * Int32(4))
                                         tok = cute.arch.shuffle_sync(tok, Int32(0))
                                         wv = cute.arch.shuffle_sync(wv, Int32(0))
+                                        if cutlass.const_expr(self.deterministic_reduce):
+                                            pair = cute.arch.shuffle_sync(pair, Int32(0))
                                         sc_v0 = cutlass.Float32(
                                             sC[warp_m_base + local_row, local_col, epi_buffer]
                                         )
                                         sc_v1 = cutlass.Float32(
                                             sC[warp_m_base + local_row, local_col + Int32(1), epi_buffer]
                                         )
-                                        scatter_add_bf16x2(
-                                            get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
-                                            wv * sc_v0,
-                                            wv * sc_v1,
-                                        )
+                                        if cutlass.const_expr(self.deterministic_reduce):
+                                            partial_output[reduce_chunk_idx, pair, global_col] = sc_v0.to(cutlass.BFloat16)
+                                            partial_output[reduce_chunk_idx, pair, global_col + Int32(1)] = sc_v1.to(cutlass.BFloat16)
+                                        else:
+                                            scatter_add_bf16x2(
+                                                get_ptr_as_int64(scatter_output, tok * scatter_N + global_col),
+                                                wv * sc_v0,
+                                                wv * sc_v1,
+                                            )
                                         pair_idx += Int32(self.num_threads_per_warp)
 
                             self.epilog_sync_barrier.arrive_and_wait()

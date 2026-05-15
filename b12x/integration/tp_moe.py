@@ -39,6 +39,7 @@ from b12x.moe.fused.micro import (
     _BLOCK_DIM as _DIRECT_MICRO_BLOCK_DIM,
     _direct_k_segments_supported,
 )
+from b12x.moe.fused.reduce import MoEPartialReduceKernel
 from b12x.moe.fused.w4a16.relu2 import (
     MoEDynamicKernelRelu2 as W4A16MoEDynamicKernelRelu2,
     MoEMicroKernelRelu2 as W4A16MoEMicroKernelRelu2,
@@ -65,6 +66,7 @@ _DSV4_SILU_DIRECT_LOGGED = False
 _MICRO_DIRECT_LAUNCH_HITS = 0
 _MICRO_DIRECT_LAUNCH_REJECTS = 0
 _STATIC_COMPACT_LAUNCH_HITS = 0
+_STATIC_DETERMINISTIC_REDUCE_HITS = 0
 _DYNAMIC_LAUNCH_HITS = 0
 _FLASHINFER_DYNAMIC_LAUNCH_HITS = 0
 _FLASHINFER_DYNAMIC_LOGGED = False
@@ -114,6 +116,8 @@ class TPCompactStaticWorkspace(TPMoEWorkspace):
     global_to_local_expert: torch.Tensor
     compact_topk_ids: torch.Tensor
     micro_intermediate: torch.Tensor
+    pair_map: torch.Tensor | None = None
+    partial_output: torch.Tensor | None = None
 
 
 @dataclass(kw_only=True)
@@ -626,6 +630,7 @@ _WEIGHT_CACHE: Dict[Tuple[int, int, int], _WeightViews] = {}
 _MICRO_KERNEL_CACHE: Dict[Tuple, Tuple] = {}
 _STATIC_KERNEL_CACHE: Dict[Tuple, Tuple] = {}
 _DYNAMIC_KERNEL_CACHE: Dict[Tuple, Tuple] = {}
+_PARTIAL_REDUCE_KERNEL_CACHE: Dict[Tuple, object] = {}
 _MAC_CACHE: Dict[Tuple[int, str], int] = {}  # (device_idx, impl) → max_active_clusters
 _PLAIN_PARAM_CACHE: Dict[Tuple[int, Tuple[int, ...], Tuple[int, ...], torch.dtype, torch.dtype, int], torch.Tensor] = {}
 _W4A16_ALPHA_CACHE: Dict[Tuple, torch.Tensor] = {}
@@ -676,6 +681,7 @@ def clear_tp_moe_caches() -> None:
     global _MICRO_DIRECT_LAUNCH_HITS
     global _MICRO_DIRECT_LAUNCH_REJECTS
     global _STATIC_COMPACT_LAUNCH_HITS
+    global _STATIC_DETERMINISTIC_REDUCE_HITS
     global _DYNAMIC_LAUNCH_HITS
     global _FLASHINFER_DYNAMIC_LAUNCH_HITS
     global _FLASHINFER_DYNAMIC_LOGGED
@@ -686,6 +692,7 @@ def clear_tp_moe_caches() -> None:
     _MICRO_KERNEL_CACHE.clear()
     _STATIC_KERNEL_CACHE.clear()
     _DYNAMIC_KERNEL_CACHE.clear()
+    _PARTIAL_REDUCE_KERNEL_CACHE.clear()
     _MAC_CACHE.clear()
     _MICRO_DIRECT_LAUNCH_CAP_CACHE.clear()
     _EXACT_RELU2_BS1_NEMOTRON_CACHE.clear()
@@ -700,6 +707,7 @@ def clear_tp_moe_caches() -> None:
     _MICRO_DIRECT_LAUNCH_HITS = 0
     _MICRO_DIRECT_LAUNCH_REJECTS = 0
     _STATIC_COMPACT_LAUNCH_HITS = 0
+    _STATIC_DETERMINISTIC_REDUCE_HITS = 0
     _DYNAMIC_LAUNCH_HITS = 0
     _FLASHINFER_DYNAMIC_LAUNCH_HITS = 0
     _FLASHINFER_DYNAMIC_LOGGED = False
@@ -778,6 +786,13 @@ def _dynamic_down_scale_enabled() -> bool:
     if _DYNAMIC_DOWN_SCALE_CACHE is None:
         _DYNAMIC_DOWN_SCALE_CACHE = _env_flag("B12X_ENABLE_DYNAMIC_DOWN_SCALE", default=False)
     return _DYNAMIC_DOWN_SCALE_CACHE
+
+
+def _static_deterministic_reduce_enabled(quant_mode: str = "nvfp4") -> bool:
+    return _normalize_quant_mode(quant_mode) != "w4a16" and _env_flag(
+        "B12X_STATIC_DETERMINISTIC_REDUCE",
+        default=False,
+    )
 
 
 def _get_dynamic_chunk_multiplier() -> int:
@@ -869,6 +884,7 @@ def get_tp_moe_debug_counters() -> dict[str, object]:
         "micro_direct_launch_hits": int(_MICRO_DIRECT_LAUNCH_HITS),
         "micro_direct_launch_rejects": int(_MICRO_DIRECT_LAUNCH_REJECTS),
         "static_compact_launch_hits": int(_STATIC_COMPACT_LAUNCH_HITS),
+        "static_deterministic_reduce_hits": int(_STATIC_DETERMINISTIC_REDUCE_HITS),
         "dynamic_launch_hits": int(_DYNAMIC_LAUNCH_HITS),
         "flashinfer_dynamic_launch_hits": int(_FLASHINFER_DYNAMIC_LAUNCH_HITS),
         "dsv4_dynamic_moe_backend": _dsv4_dynamic_moe_backend(),
@@ -877,6 +893,7 @@ def get_tp_moe_debug_counters() -> dict[str, object]:
         "static_vector_scatter_width16": bool(
             _env_flag("B12X_STATIC_VECTOR_SCATTER_WIDTH16", default=False)
         ),
+        "static_deterministic_reduce": bool(_static_deterministic_reduce_enabled()),
         "dsv4_small_m_tile": bool(_env_flag("B12X_MOE_DSV4_SMALL_M_TILE", default=False)),
         "dsv4_hot_route_static": bool(
             _env_flag("B12X_DSV4_HOT_TOKEN_REDUCE", default=False)
@@ -1323,6 +1340,19 @@ def _plan_core_workspace(
                 micro_intermediate_elements,
                 direct_micro_tokens * num_topk * k + direct_micro_tokens * num_topk * fc2_n_chunks * 128,
             )
+        deterministic_reduce = _static_deterministic_reduce_enabled(quant_mode)
+        deterministic_specs: tuple[_TensorAllocSpec, ...] = ()
+        if deterministic_reduce:
+            reduce_chunks = max(1, (n + (16 * 8) - 1) // (16 * 8))
+            deterministic_specs = (
+                _TensorAllocSpec("pair_map", (state_E, max_rows), torch.int32, init="zeros"),
+                _TensorAllocSpec(
+                    "partial_output",
+                    (reduce_chunks, routed_rows, k),
+                    torch.bfloat16,
+                    init="zeros",
+                ),
+            )
         return _TPCoreWorkspacePlan(
             implementation=implementation,
             quant_mode=quant_mode,
@@ -1350,7 +1380,8 @@ def _plan_core_workspace(
                 _TensorAllocSpec("global_to_local_expert", (weight_E,), torch.int32),
                 _TensorAllocSpec("compact_topk_ids", (state_E,), torch.int32),
                 _TensorAllocSpec("micro_intermediate", (micro_intermediate_elements,), torch.float32, init="zeros"),
-            ),
+            )
+            + deterministic_specs,
         )
 
     if dynamic_physical_tiles is None or dynamic_task_capacity is None:
@@ -1537,6 +1568,8 @@ def _materialize_workspace_from_core_arena(
             global_to_local_expert=tensors["global_to_local_expert"],
             compact_topk_ids=tensors["compact_topk_ids"],
             micro_intermediate=tensors["micro_intermediate"],
+            pair_map=tensors.get("pair_map"),
+            partial_output=tensors.get("partial_output"),
         )
         _finalize_workspace_views(workspace)
         return workspace
@@ -2004,6 +2037,10 @@ def _lookup_capture_static_workspace(
             continue
         if candidate.routed_rows_capacity < plan.routed_rows:
             continue
+        if _static_deterministic_reduce_enabled(plan.quant_mode) and (
+            candidate.pair_map is None or candidate.partial_output is None
+        ):
+            continue
         return candidate
     return None
 
@@ -2093,6 +2130,11 @@ def _resolve_workspace(
             isinstance(resolved, TPDynamicWorkspace)
             and plan.dynamic_task_capacity is not None
             and resolved.task_capacity < plan.dynamic_task_capacity
+        )
+        or (
+            isinstance(resolved, TPCompactStaticWorkspace)
+            and _static_deterministic_reduce_enabled(plan.quant_mode)
+            and (resolved.pair_map is None or resolved.partial_output is None)
         )
     )
     if needs_growth:
@@ -2390,6 +2432,7 @@ def _get_static_kernel(
     share_input_across_experts: bool = False,
     share_expert_scales: bool = False,
     quant_mode: str = "nvfp4",
+    routed_rows_capacity: int | None = None,
 ):
     quant_mode = _normalize_quant_mode(quant_mode)
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
@@ -2471,6 +2514,13 @@ def _get_static_kernel(
     )
     if quant_mode != "w4a16" and num_topk > 1:
         mma_tiler_mn = _select_micro_mma_tiler_mn(routed_rows, n, resident_clusters=mac)
+    deterministic_reduce = (
+        _static_deterministic_reduce_enabled(quant_mode)
+        and not single_token
+        and not skip_fc2
+    )
+    reduce_chunks = max(1, (n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1])
+    partial_rows = int(routed_rows_capacity) if routed_rows_capacity is not None else routed_rows
 
     global _LAST_KERNEL
     cache_key = (
@@ -2478,10 +2528,11 @@ def _get_static_kernel(
         fast_math, activation,
         single_token, share_input_across_experts, share_expert_scales,
         dynamic_down_scale, vectorized_scatter, vectorized_scatter_width16,
-        assume_hot_routes, force_share_gated_smem, mma_register_requirement,
+        assume_hot_routes, deterministic_reduce, force_share_gated_smem, mma_register_requirement,
         exact_mma_m_tiles, skip_fc2, skip_activation_quant, skip_fc1, skip_up_fc1,
         scatter_last_slice_only,
         export_activation, export_activation_experts,
+        partial_rows if deterministic_reduce else 0,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -2515,6 +2566,7 @@ def _get_static_kernel(
         vectorized_scatter=vectorized_scatter,
         vectorized_scatter_width16=vectorized_scatter_width16,
         assume_hot_routes=assume_hot_routes,
+        deterministic_reduce=deterministic_reduce,
         skip_fc2=skip_fc2,
         skip_activation_quant=skip_activation_quant,
         skip_fc1=skip_fc1,
@@ -2614,6 +2666,15 @@ def _get_static_kernel(
     token_weights_fake = cute.runtime.make_fake_compact_tensor(
         alpha_dtype, (state_E, max_rows), stride_order=(1, 0), assumed_align=16,
     )
+    pair_map_fake = token_map_fake
+    partial_output_fake = scatter_fake
+    if deterministic_reduce:
+        pair_map_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (state_E, max_rows), stride_order=(1, 0), assumed_align=4,
+        )
+        partial_output_fake = cute.runtime.make_fake_compact_tensor(
+            a_dtype, (reduce_chunks, partial_rows, k), stride_order=(2, 1, 0), assumed_align=16,
+        )
     global _HOT_ROUTE_STATIC_COMPILE_HITS
     if assume_hot_routes:
         _HOT_ROUTE_STATIC_COMPILE_HITS += 1
@@ -2629,7 +2690,7 @@ def _get_static_kernel(
         b_down_fake, sfb_down_fake,
         row_counts_fake, active_expert_count_fake, weight_expert_ids_fake, global_to_local_expert_fake,
         input_gs_fake, alpha_fake, down_alpha_fake, global_scale_fake,
-        scatter_fake, token_map_fake, token_weights_fake,
+        scatter_fake, token_map_fake, token_weights_fake, pair_map_fake, partial_output_fake,
         mac, current_cuda_stream(),
     )
 
@@ -2638,6 +2699,67 @@ def _get_static_kernel(
         _STATIC_KERNEL_CACHE[cache_key] = result
     _LAST_KERNEL = (cache_key, result)
     return result
+
+
+def _get_partial_reduce_kernel(
+    *,
+    device: torch.device,
+    m: int,
+    k: int,
+    num_topk: int,
+    reduce_chunks: int,
+    routed_rows_capacity: int,
+    threads: int = 256,
+):
+    device_idx = device.index if device.index is not None else torch.cuda.current_device()
+    cache_key = (
+        "moe_partial_reduce",
+        device_idx,
+        m,
+        k,
+        num_topk,
+        reduce_chunks,
+        routed_rows_capacity,
+        threads,
+    )
+    cached = _PARTIAL_REDUCE_KERNEL_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    kernel = MoEPartialReduceKernel(
+        tokens=m,
+        hidden=k,
+        topk=num_topk,
+        reduce_chunks=reduce_chunks,
+        threads=threads,
+    )
+    partial_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.BFloat16,
+        (reduce_chunks, routed_rows_capacity, k),
+        stride_order=(2, 1, 0),
+        assumed_align=16,
+    )
+    topk_weights_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32,
+        (m * num_topk,),
+        assumed_align=4,
+    )
+    output_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.BFloat16,
+        (m, k),
+        stride_order=(1, 0),
+        assumed_align=16,
+    )
+    raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=cache_key)
+    compiled = cute.compile(
+        kernel,
+        partial_fake,
+        topk_weights_fake,
+        output_fake,
+        current_cuda_stream(),
+    )
+    _PARTIAL_REDUCE_KERNEL_CACHE[cache_key] = compiled
+    return compiled
 
 
 def _get_w4a16_micro_compact_kernel(
@@ -3441,7 +3563,7 @@ def _launch_exact_relu2_bs1_nemotron(
         launcher.weights.down_fp4, launcher.weights.sfb_down_ptr,
         resolved.row_counts, resolved.active_expert_count, resolved.weight_expert_ids, resolved.global_to_local_expert,
         launcher.input_gs, launcher.weights.w1_alpha, launcher.weights.w2_alpha, launcher.down_input_scale,
-        scatter_output, resolved.token_map, resolved.token_weights,
+        scatter_output, resolved.token_map, resolved.token_weights, resolved.token_map, scatter_output,
         current_cuda_stream(),
     )
     return scatter_output
@@ -3771,6 +3893,7 @@ def _launch_compact_static(
     global _MICRO_DIRECT_LAUNCH_HITS
     global _MICRO_DIRECT_LAUNCH_REJECTS
     global _STATIC_COMPACT_LAUNCH_HITS
+    global _STATIC_DETERMINISTIC_REDUCE_HITS
 
     _STATIC_COMPACT_LAUNCH_HITS += 1
     quant_mode = _normalize_quant_mode(quant_mode)
@@ -3874,6 +3997,18 @@ def _launch_compact_static(
             # resident clusters avoids idle CTA participation in the barrier phases.
             static_mac = min(static_mac, 64)
 
+    skip_fc2 = (
+        quant_mode != "w4a16"
+        and _env_flag("B12X_STATIC_SKIP_FC2", default=False)
+        and _env_flag("B12X_BENCHMARK_UNSAFE_SKIP_FC2", default=False)
+    )
+    deterministic_reduce = (
+        _static_deterministic_reduce_enabled(quant_mode)
+        and m != 1
+        and not skip_fc2
+    )
+    if deterministic_reduce:
+        _STATIC_DETERMINISTIC_REDUCE_HITS += 1
     compiled, mac = _get_static_kernel(
         workspace.state_E, weight_E, m, k, n, num_topk, workspace.max_rows,
         topk_ids_dtype=topk_ids_dtype,
@@ -3884,6 +4019,7 @@ def _launch_compact_static(
         share_input_across_experts=share_input_across_experts,
         share_expert_scales=share_expert_scales,
         quant_mode=quant_mode,
+        routed_rows_capacity=workspace.routed_rows_capacity,
     )
     launch_ids = flat_ids
     _prepare_workspace_for_launch(workspace)
@@ -3923,6 +4059,16 @@ def _launch_compact_static(
             )
         if not activation_scale_storage_export.is_contiguous():
             raise ValueError("activation_export scale tensor must be contiguous")
+    pair_map = workspace.token_map
+    partial_output = scatter_output
+    if deterministic_reduce:
+        if workspace.pair_map is None or workspace.partial_output is None:
+            raise ValueError(
+                "B12X_STATIC_DETERMINISTIC_REDUCE requires a workspace allocated "
+                "with pair_map and partial_output scratch buffers"
+            )
+        pair_map = workspace.pair_map
+        partial_output = workspace.partial_output
     compiled(
         a, launch_ids, flat_weights,
         workspace.packed_a_view, workspace.sfa_ptr,
@@ -3933,9 +4079,32 @@ def _launch_compact_static(
         weights.down_fp4, weights.sfb_down_ptr,
         workspace.row_counts, workspace.active_expert_count, workspace.weight_expert_ids, workspace.global_to_local_expert,
         input_gs, weights.w1_alpha, weights.w2_alpha, down_input_scale,
-        scatter_output, workspace.token_map, workspace.token_weights,
+        scatter_output, workspace.token_map, workspace.token_weights, pair_map, partial_output,
         stream,
     )
+    if deterministic_reduce:
+        mma_tiler_mn = (128, 128)
+        if num_topk > 1:
+            mma_tiler_mn = _select_micro_mma_tiler_mn(
+                routed_rows,
+                n,
+                resident_clusters=static_mac,
+            )
+        reduce_chunks = max(1, (n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1])
+        reducer = _get_partial_reduce_kernel(
+            device=a.device,
+            m=m,
+            k=k,
+            num_topk=num_topk,
+            reduce_chunks=reduce_chunks,
+            routed_rows_capacity=workspace.routed_rows_capacity,
+        )
+        reducer(
+            workspace.partial_output,
+            flat_weights,
+            scatter_output,
+            stream,
+        )
 
 
 @torch._dynamo.disable
