@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 _ENV_ENABLE_PRIMARY = "B12X_MLA_DSV4_CUTE"
 _ENV_ENABLE = "B12X_MLA_DECODE_CUTE"
 _ENV_PREFILL_ROWS4_UNION = "B12X_MLA_DSV4_PREFILL_ROWS4_UNION"
+_ENV_PREFILL_ROWS4_DIRECT = "B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT"
 _ENV_DRYRUN = "B12X_MLA_DECODE_CUTE_DRYRUN"
 _ENV_DRYRUN_MAX_LOGS = "B12X_MLA_DECODE_CUTE_DRYRUN_MAX_LOGS"
 _ENV_ANALYZE_INDICES = "B12X_MLA_DSV4_ANALYZE_INDICES"
@@ -57,6 +58,7 @@ _ENV_PREWARM_HEADS = "B12X_MLA_DECODE_CUTE_PREWARM_HEADS"
 _ENV_PREWARM_LOCK_PATH = "B12X_MLA_DECODE_CUTE_PREWARM_LOCK_PATH"
 _ENV_PREFILL_PREWARM_ROWS = "B12X_MLA_DSV4_PREFILL_PREWARM_ROWS"
 _ENV_PREFILL_PREWARM_HEADS = "B12X_MLA_DSV4_PREFILL_PREWARM_HEADS"
+_ENV_PREFILL_ROWS4_BUCKETS = "B12X_MLA_DSV4_PREFILL_ROWS4_BUCKETS"
 _ENV_VERBOSE_PRIMARY = "B12X_MLA_DSV4_CUTE_VERBOSE"
 _ENV_VERBOSE = "B12X_MLA_DECODE_CUTE_VERBOSE"
 _ENV_KERNEL_ENABLE = "B12X_MLA_DSV4_ENABLE_KERNEL"
@@ -102,6 +104,16 @@ _PATCH_ROUTE_COUNTS: dict[
 ] = {}
 _PATCH_ROUTE_TIMING_NS: dict[str, int] = {}
 _PATCH_ROUTE_TIMING_CALLS: dict[str, int] = {}
+_ROWS4_PREFILL_WORKSPACES: dict[tuple[int | None, str, int], "_Rows4PrefillWorkspace"] = {}
+_ROWS4_PREFILL_WORKSPACE_LOCK = threading.Lock()
+_PATCH_ROWS4_PREFILL_WORKSPACE_ALLOCS = 0
+_PATCH_ROWS4_PREFILL_CAPTURE_MISSES = 0
+
+_ROWS4 = 4
+_ROWS4_PREFILL_HEADS = 64
+_ROWS4_PREFILL_MAIN_WIDTH = 128
+_ROWS4_PREFILL_MAX_EXTRA_WIDTH = 512
+_LN2 = 0.6931471805599453
 
 
 def _enabled() -> bool:
@@ -117,6 +129,10 @@ def _decode_enabled() -> bool:
 
 def _prefill_rows4_union_enabled() -> bool:
     return os.environ.get(_ENV_PREFILL_ROWS4_UNION, "0") in ("1", "true", "yes", "on")
+
+
+def _prefill_rows4_direct_enabled() -> bool:
+    return os.environ.get(_ENV_PREFILL_ROWS4_DIRECT, "0") in ("1", "true", "yes", "on")
 
 
 def _verbose() -> bool:
@@ -243,6 +259,30 @@ def _prefill_prewarm_rows() -> tuple[int, ...]:
         "",
         max_value=_max_rows(),
     )
+
+
+def _prefill_rows4_buckets() -> tuple[int, ...]:
+    rows = list(
+        _parse_positive_int_list(
+            _ENV_PREFILL_ROWS4_BUCKETS,
+            "",
+            max_value=_max_rows(),
+        )
+    )
+    rows.extend(_prefill_prewarm_rows())
+    buckets = sorted({_ceil_rows4(row) for row in rows if row > 0})
+    return tuple(buckets)
+
+
+def _ceil_rows4(rows: int) -> int:
+    return ((int(rows) + _ROWS4 - 1) // _ROWS4) * _ROWS4
+
+
+def _rows4_bucket_for(padded_rows: int) -> int:
+    for bucket in _prefill_rows4_buckets():
+        if padded_rows <= bucket:
+            return bucket
+    return padded_rows
 
 
 def _prewarm_specs() -> tuple[tuple[int, int], ...]:
@@ -410,6 +450,9 @@ def get_dsv4_sparse_mla_patch_counters() -> dict[str, object]:
         "decode_hits": int(_PATCH_DECODE_HITS),
         "fallback_calls": int(_PATCH_FALLBACK_CALLS),
         "dryrun_fallbacks": int(_PATCH_DRYRUN_FALLBACKS),
+        "rows4_prefill_workspace_entries": len(_ROWS4_PREFILL_WORKSPACES),
+        "rows4_prefill_workspace_allocs": int(_PATCH_ROWS4_PREFILL_WORKSPACE_ALLOCS),
+        "rows4_prefill_capture_misses": int(_PATCH_ROWS4_PREFILL_CAPTURE_MISSES),
         "reason_counts": dict(sorted(reason_counts.items())),
         "route_counts": dict(sorted(route_counts.items())),
         "capture_counts": dict(sorted(capture_counts.items())),
@@ -494,11 +537,15 @@ def _matches_dsv4_prefill_rows4_union_contract(
 
     if indices is None or topk_length is None:
         return False
-    if torch.cuda.is_current_stream_capturing():
-        return False
     if q.ndim != 4 or q.shape[1] != 1 or q.shape[2] != 64 or q.shape[-1] != _DSV4_HEAD_DIM:
         return False
     if q.shape[0] < _min_rows():
+        return False
+    if indices.dtype != torch.int32 or topk_length.dtype != torch.int32:
+        return False
+    if not indices.is_cuda or not topk_length.is_cuda:
+        return False
+    if not indices.is_contiguous() or not topk_length.is_contiguous():
         return False
     if indices.reshape(indices.shape[0], -1).shape != (q.shape[0], 128):
         return False
@@ -510,6 +557,12 @@ def _matches_dsv4_prefill_rows4_union_contract(
     if extra_present:
         assert extra_indices_in_kvcache is not None
         assert extra_topk_length is not None
+        if extra_indices_in_kvcache.dtype != torch.int32 or extra_topk_length.dtype != torch.int32:
+            return False
+        if not extra_indices_in_kvcache.is_cuda or not extra_topk_length.is_cuda:
+            return False
+        if not extra_indices_in_kvcache.is_contiguous() or not extra_topk_length.is_contiguous():
+            return False
         extra_table = extra_indices_in_kvcache.reshape(extra_indices_in_kvcache.shape[0], -1)
         if extra_table.shape[0] != q.shape[0]:
             return False
@@ -624,6 +677,265 @@ def _make_live_cache_view(
     )
 
 
+class _Rows4PrefillWorkspace:
+    """Reusable DSv4 rows4 prefill buffers for graph-safe routing."""
+
+    def __init__(
+        self,
+        *,
+        rows: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        rows = _ceil_rows4(rows)
+        if rows <= 0:
+            raise ValueError(f"rows4 workspace rows must be positive, got {rows}")
+        self.rows = rows
+        self.device = device
+        self.dtype = dtype
+        groups = rows // _ROWS4
+        self.q_all = torch.empty(
+            (rows, _ROWS4_PREFILL_HEADS, _DSV4_V_HEAD_DIM),
+            dtype=dtype,
+            device=device,
+        )
+        self.page_table = torch.zeros(
+            (rows, _ROWS4_PREFILL_MAIN_WIDTH),
+            dtype=torch.int32,
+            device=device,
+        )
+        self.active = torch.zeros((rows,), dtype=torch.int32, device=device)
+        self.union_indices = torch.empty(
+            (groups, _ROWS4 * _ROWS4_PREFILL_MAIN_WIDTH),
+            dtype=torch.int32,
+            device=device,
+        )
+        self.union_masks = torch.empty_like(self.union_indices)
+        self.union_counts = torch.empty((groups,), dtype=torch.int32, device=device)
+
+        self.extra_page_table = torch.zeros(
+            (rows, _ROWS4_PREFILL_MAX_EXTRA_WIDTH),
+            dtype=torch.int32,
+            device=device,
+        )
+        self.extra_active = torch.zeros((rows,), dtype=torch.int32, device=device)
+        self.extra_union_indices = torch.empty(
+            (groups, _ROWS4 * _ROWS4_PREFILL_MAX_EXTRA_WIDTH),
+            dtype=torch.int32,
+            device=device,
+        )
+        self.extra_union_masks = torch.empty_like(self.extra_union_indices)
+        self.extra_union_counts = torch.empty((groups,), dtype=torch.int32, device=device)
+
+        self.output = torch.empty(
+            (rows, _ROWS4_PREFILL_HEADS, _DSV4_V_HEAD_DIM),
+            dtype=dtype,
+            device=device,
+        )
+        self.lse_log2 = torch.empty(
+            (rows, _ROWS4_PREFILL_HEADS),
+            dtype=torch.float32,
+            device=device,
+        )
+        self.lse = torch.empty_like(self.lse_log2)
+        self.sink_f32 = torch.empty(
+            (1, _ROWS4_PREFILL_HEADS),
+            dtype=torch.float32,
+            device=device,
+        )
+        self.sink_scratch = torch.empty_like(self.lse_log2)
+        self.sink_scale = torch.empty_like(self.lse_log2)
+        self.sink_scale_cast = torch.empty(
+            (rows, _ROWS4_PREFILL_HEADS),
+            dtype=dtype,
+            device=device,
+        )
+
+
+def _get_rows4_prefill_workspace(
+    *,
+    rows: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    capturing: bool,
+) -> _Rows4PrefillWorkspace | None:
+    global _PATCH_ROWS4_PREFILL_WORKSPACE_ALLOCS
+    global _PATCH_ROWS4_PREFILL_CAPTURE_MISSES
+
+    bucket_rows = _rows4_bucket_for(_ceil_rows4(rows))
+    device_index = device.index if device.type == "cuda" else None
+    key = (device_index, str(dtype), bucket_rows)
+    workspace = _ROWS4_PREFILL_WORKSPACES.get(key)
+    if workspace is not None:
+        return workspace
+    if capturing:
+        _PATCH_ROWS4_PREFILL_CAPTURE_MISSES += 1
+        return None
+    with _ROWS4_PREFILL_WORKSPACE_LOCK:
+        workspace = _ROWS4_PREFILL_WORKSPACES.get(key)
+        if workspace is None:
+            workspace = _Rows4PrefillWorkspace(
+                rows=bucket_rows,
+                device=device,
+                dtype=dtype,
+            )
+            _ROWS4_PREFILL_WORKSPACES[key] = workspace
+            _PATCH_ROWS4_PREFILL_WORKSPACE_ALLOCS += 1
+        return workspace
+
+
+def _run_dsv4_sparse_mla_prefill_rows4_workspace(
+    *,
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    indices: torch.Tensor,
+    topk_length: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    sm_scale: float,
+    v_head_dim: int,
+    extra_k_cache: torch.Tensor | None = None,
+    extra_indices: torch.Tensor | None = None,
+    extra_topk_length: torch.Tensor | None = None,
+    capturing: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    from b12x.attention.mla.kernel_dsv4_prefill import (
+        run_sparse_mla_prefill_rows4_heads16_two_tier_union_kernel,
+        run_sparse_mla_prefill_rows4_heads16_union_kernel,
+    )
+    from b12x.attention.mla.prefill_union import (
+        build_sparse_mla_prefill_rows4_union_tables_cuda_into,
+    )
+
+    rows = int(q.shape[0])
+    if int(v_head_dim) != _DSV4_V_HEAD_DIM:
+        return None
+    workspace = _get_rows4_prefill_workspace(
+        rows=rows,
+        device=q.device,
+        dtype=q.dtype,
+        capturing=capturing,
+    )
+    if workspace is None:
+        return None
+
+    bucket_rows = int(workspace.rows)
+    groups = bucket_rows // _ROWS4
+    q_src = q[:, 0, :, :]
+    page_src = indices.reshape(rows, -1)
+    active_src = topk_length.reshape(-1)
+    if page_src.shape != (rows, _ROWS4_PREFILL_MAIN_WIDTH):
+        return None
+    if active_src.shape != (rows,):
+        return None
+    if page_src.dtype != torch.int32 or active_src.dtype != torch.int32:
+        return None
+    if page_src.device != q.device or active_src.device != q.device:
+        return None
+    if not page_src.is_contiguous() or not active_src.is_contiguous():
+        return None
+
+    q_all = workspace.q_all[:bucket_rows]
+    page_table = workspace.page_table[:bucket_rows, :_ROWS4_PREFILL_MAIN_WIDTH]
+    active = workspace.active[:bucket_rows]
+    union_indices = workspace.union_indices[:groups, : _ROWS4 * _ROWS4_PREFILL_MAIN_WIDTH]
+    union_masks = workspace.union_masks[:groups, : _ROWS4 * _ROWS4_PREFILL_MAIN_WIDTH]
+    union_counts = workspace.union_counts[:groups]
+    output = workspace.output[:bucket_rows]
+    lse_log2 = workspace.lse_log2[:bucket_rows]
+
+    q_all[:rows].copy_(q_src)
+    page_table[:rows].copy_(page_src)
+    active[:rows].copy_(active_src)
+    if rows < bucket_rows:
+        active[rows:bucket_rows].zero_()
+
+    build_sparse_mla_prefill_rows4_union_tables_cuda_into(
+        page_table_1=page_table,
+        active_token_counts=active,
+        union_indices=union_indices,
+        union_masks=union_masks,
+        union_counts=union_counts,
+    )
+
+    if extra_k_cache is None:
+        run_sparse_mla_prefill_rows4_heads16_union_kernel(
+            q_all=q_all,
+            kv_cache=k_cache,
+            union_indices=union_indices,
+            union_masks=union_masks,
+            union_counts=union_counts,
+            sm_scale=float(sm_scale),
+            output=output,
+            lse_output=lse_log2,
+        )
+    else:
+        if extra_indices is None or extra_topk_length is None:
+            return None
+        extra_page_src = extra_indices.reshape(rows, -1)
+        extra_active_src = extra_topk_length.reshape(-1)
+        extra_width = int(extra_page_src.shape[1])
+        if extra_width <= 0 or extra_width > _ROWS4_PREFILL_MAX_EXTRA_WIDTH:
+            return None
+        if extra_active_src.shape != (rows,):
+            return None
+        if extra_page_src.dtype != torch.int32 or extra_active_src.dtype != torch.int32:
+            return None
+        if extra_page_src.device != q.device or extra_active_src.device != q.device:
+            return None
+        if not extra_page_src.is_contiguous() or not extra_active_src.is_contiguous():
+            return None
+        extra_page_table = workspace.extra_page_table[:bucket_rows, :extra_width]
+        extra_active = workspace.extra_active[:bucket_rows]
+        extra_union_width = _ROWS4 * extra_width
+        extra_union_indices = workspace.extra_union_indices[:groups, :extra_union_width]
+        extra_union_masks = workspace.extra_union_masks[:groups, :extra_union_width]
+        extra_union_counts = workspace.extra_union_counts[:groups]
+
+        extra_page_table[:rows].copy_(extra_page_src)
+        extra_active[:rows].copy_(extra_active_src)
+        if rows < bucket_rows:
+            extra_active[rows:bucket_rows].zero_()
+        build_sparse_mla_prefill_rows4_union_tables_cuda_into(
+            page_table_1=extra_page_table,
+            active_token_counts=extra_active,
+            union_indices=extra_union_indices,
+            union_masks=extra_union_masks,
+            union_counts=extra_union_counts,
+        )
+        run_sparse_mla_prefill_rows4_heads16_two_tier_union_kernel(
+            q_all=q_all,
+            kv_cache=k_cache,
+            union_indices=union_indices,
+            union_masks=union_masks,
+            union_counts=union_counts,
+            extra_kv_cache=extra_k_cache,
+            extra_union_indices=extra_union_indices,
+            extra_union_masks=extra_union_masks,
+            extra_union_counts=extra_union_counts,
+            sm_scale=float(sm_scale),
+            output=output,
+            lse_output=lse_log2,
+        )
+
+    out_live = output[:rows]
+    lse_live = workspace.lse[:rows]
+    torch.mul(lse_log2[:rows], _LN2, out=lse_live)
+    if attn_sink is not None:
+        workspace.sink_f32[:, :_ROWS4_PREFILL_HEADS].copy_(
+            attn_sink[:_ROWS4_PREFILL_HEADS].reshape(1, _ROWS4_PREFILL_HEADS)
+        )
+        sink = workspace.sink_f32[:, :_ROWS4_PREFILL_HEADS]
+        scratch = workspace.sink_scratch[:rows]
+        scale = workspace.sink_scale[:rows]
+        scale_cast = workspace.sink_scale_cast[:rows]
+        torch.sub(lse_live, sink, out=scratch)
+        torch.sigmoid(scratch, out=scale)
+        scale_cast.copy_(scale)
+        out_live.mul_(scale_cast.unsqueeze(-1))
+        torch.logaddexp(lse_live, sink, out=lse_live)
+    return out_live.unsqueeze(1), lse_live.unsqueeze(1)
+
+
 def _prewarm_dsv4_sparse_mla_decode() -> None:
     """Compile and launch the known live DSv4 MLA shapes before graph capture."""
 
@@ -716,6 +1028,98 @@ def _prewarm_dsv4_sparse_mla_decode() -> None:
                         )
                 del q, main_idx, main_len, extra_idx, extra_len, out, lse, sink
             del extra_cache
+
+    if _prefill_rows4_union_enabled() or _prefill_rows4_direct_enabled():
+        prefill_rows = _prefill_prewarm_rows()
+        for rows in prefill_rows:
+            sink = torch.zeros((_ROWS4_PREFILL_HEADS,), dtype=torch.float32, device=device)
+            q = torch.zeros(
+                (rows, 1, _ROWS4_PREFILL_HEADS, _DSV4_HEAD_DIM),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            main_idx = torch.zeros(
+                (rows, _ROWS4_PREFILL_MAIN_WIDTH), dtype=torch.int32, device=device
+            )
+            main_len = torch.full((rows,), _ROWS4_PREFILL_MAIN_WIDTH, dtype=torch.int32, device=device)
+            with _prewarm_interprocess_lock(device_index, f"rows4-main-r{rows}"):
+                result = _run_dsv4_sparse_mla_prefill_rows4_workspace(
+                    q=q,
+                    k_cache=main_cache,
+                    indices=main_idx,
+                    topk_length=main_len,
+                    attn_sink=sink,
+                    sm_scale=sm_scale,
+                    v_head_dim=_DSV4_V_HEAD_DIM,
+                    capturing=False,
+                )
+                torch.cuda.synchronize()
+                if result is None:
+                    raise RuntimeError(f"DSv4 rows4 prefill main-tier prewarm failed for rows={rows}")
+                out, lse = result
+                if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
+                    raise RuntimeError(
+                        "DSv4 rows4 prefill main-tier prewarm produced non-finite output "
+                        f"for rows={rows}"
+                    )
+            del q, main_idx, main_len, out, lse, sink
+
+        if _allow_extra_tier():
+            extra_pages = _prewarm_page_count(_ENV_PREWARM_EXTRA_PAGES, 5071)
+            for extra_page_block, extra_physical_stride, extra_width in (
+                (64, 37440, 512),
+                (2, 1728, 320),
+            ):
+                extra_cache = _make_live_cache_view(
+                    pages=extra_pages,
+                    page_block=extra_page_block,
+                    physical_stride=extra_physical_stride,
+                    device=device,
+                )
+                for rows in prefill_rows:
+                    sink = torch.zeros((_ROWS4_PREFILL_HEADS,), dtype=torch.float32, device=device)
+                    q = torch.zeros(
+                        (rows, 1, _ROWS4_PREFILL_HEADS, _DSV4_HEAD_DIM),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                    main_idx = torch.zeros(
+                        (rows, _ROWS4_PREFILL_MAIN_WIDTH), dtype=torch.int32, device=device
+                    )
+                    main_len = torch.full(
+                        (rows,), _ROWS4_PREFILL_MAIN_WIDTH, dtype=torch.int32, device=device
+                    )
+                    extra_idx = torch.zeros((rows, extra_width), dtype=torch.int32, device=device)
+                    extra_len = torch.full((rows,), extra_width, dtype=torch.int32, device=device)
+                    lock_key = f"rows4-extra-pb{extra_page_block}-w{extra_width}-r{rows}"
+                    with _prewarm_interprocess_lock(device_index, lock_key):
+                        result = _run_dsv4_sparse_mla_prefill_rows4_workspace(
+                            q=q,
+                            k_cache=main_cache,
+                            indices=main_idx,
+                            topk_length=main_len,
+                            attn_sink=sink,
+                            sm_scale=sm_scale,
+                            v_head_dim=_DSV4_V_HEAD_DIM,
+                            extra_k_cache=extra_cache,
+                            extra_indices=extra_idx,
+                            extra_topk_length=extra_len,
+                            capturing=False,
+                        )
+                        torch.cuda.synchronize()
+                        if result is None:
+                            raise RuntimeError(
+                                "DSv4 rows4 prefill extra-tier prewarm failed "
+                                f"for rows={rows}, extra_width={extra_width}"
+                            )
+                        out, lse = result
+                        if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
+                            raise RuntimeError(
+                                "DSv4 rows4 prefill extra-tier prewarm produced non-finite output "
+                                f"for rows={rows}, extra_width={extra_width}"
+                            )
+                    del q, main_idx, main_len, extra_idx, extra_len, out, lse, sink
+                del extra_cache
     del main_cache
     torch.cuda.empty_cache()
 
@@ -870,10 +1274,6 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
     from b12x.cute.sm120.sparse_mla_decode_dsv4 import (
         run_dsv4_sparse_mla_decode,
     )
-    from b12x.cute.sm120.sparse_mla_prefill_dsv4 import (
-        run_dsv4_sparse_mla_prefill_rows4_union,
-        run_dsv4_sparse_mla_prefill_rows4_union_two_tier,
-    )
 
     def flash_mla_with_kvcache(
         q: torch.Tensor,
@@ -1004,6 +1404,8 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
             # Convert FP8 e4m3fn caches to uint8 BEFORE entering the Triton/torch.compile
             # path — otherwise inductor caches the kernel with FP8 dtype and the int32
             # cast for scale-byte loads fails (cannot cast fp8e4nv to int32).
+            original_k_cache_arg = k_cache
+            original_extra_k_cache_arg = extra_k_cache
             if k_cache.dtype == torch.float8_e4m3fn:
                 k_cache = k_cache.view(torch.uint8)
             if extra_k_cache is not None and extra_k_cache.dtype == torch.float8_e4m3fn:
@@ -1021,48 +1423,63 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
                     None if extra_indices_in_kvcache is None
                         else tuple(extra_indices_in_kvcache.shape),
                 )
-            route = "rows4_prefill" if rows4_prefill_eligible else "decode"
-            _record_patch_route(
-                route=route,
-                reason="hit",
-                q=q,
-                k_cache=k_cache,
-                indices=indices,
-                topk_length=topk_length,
-                extra_k_cache=extra_k_cache,
-                extra_indices=extra_indices_in_kvcache,
-                capturing=capturing,
-            )
             timing_start = time.perf_counter_ns() if _route_timing_enabled() else 0
             if rows4_prefill_eligible:
-                _PATCH_ROWS4_PREFILL_HITS += 1
                 assert indices is not None
                 assert topk_length is not None
-                if extra_k_cache is None:
-                    out, lse = run_dsv4_sparse_mla_prefill_rows4_union(
-                        q=q,
-                        k_cache=k_cache,
-                        indices=indices,
-                        topk_length=topk_length,
-                        attn_sink=attn_sink,
-                        sm_scale=float(softmax_scale),
-                        v_head_dim=int(head_dim_v),
-                    )
-                else:
-                    assert extra_indices_in_kvcache is not None
-                    assert extra_topk_length is not None
-                    out, lse = run_dsv4_sparse_mla_prefill_rows4_union_two_tier(
+                result = _run_dsv4_sparse_mla_prefill_rows4_workspace(
+                    q=q,
+                    k_cache=k_cache,
+                    indices=indices,
+                    topk_length=topk_length,
+                    attn_sink=attn_sink,
+                    sm_scale=float(softmax_scale),
+                    v_head_dim=int(head_dim_v),
+                    extra_k_cache=extra_k_cache,
+                    extra_indices=extra_indices_in_kvcache,
+                    extra_topk_length=extra_topk_length,
+                    capturing=capturing,
+                )
+                if result is None:
+                    _PATCH_FALLBACK_CALLS += 1
+                    _record_patch_route(
+                        route="fallback",
+                        reason="rows4_workspace",
                         q=q,
                         k_cache=k_cache,
                         indices=indices,
                         topk_length=topk_length,
                         extra_k_cache=extra_k_cache,
                         extra_indices=extra_indices_in_kvcache,
-                        extra_topk_length=extra_topk_length,
-                        attn_sink=attn_sink,
-                        sm_scale=float(softmax_scale),
-                        v_head_dim=int(head_dim_v),
+                        capturing=capturing,
                     )
+                    try:
+                        return original(
+                            q=q,
+                            k_cache=original_k_cache_arg,
+                            block_table=block_table,
+                            cache_seqlens=cache_seqlens,
+                            head_dim_v=head_dim_v,
+                            tile_scheduler_metadata=tile_scheduler_metadata,
+                            num_splits=num_splits,
+                            softmax_scale=softmax_scale,
+                            causal=causal,
+                            is_fp8_kvcache=is_fp8_kvcache,
+                            indices=indices,
+                            attn_sink=attn_sink,
+                            extra_k_cache=original_extra_k_cache_arg,
+                            extra_indices_in_kvcache=extra_indices_in_kvcache,
+                            topk_length=topk_length,
+                            extra_topk_length=extra_topk_length,
+                        )
+                    finally:
+                        if timing_start:
+                            _record_route_timing(
+                                "fallback", time.perf_counter_ns() - timing_start
+                            )
+                _PATCH_ROWS4_PREFILL_HITS += 1
+                out, lse = result
+                route = "rows4_prefill"
             else:
                 _PATCH_DECODE_HITS += 1
                 out, lse = run_dsv4_sparse_mla_decode(
@@ -1077,6 +1494,18 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
                     extra_indices=extra_indices_in_kvcache,
                     extra_topk_length=extra_topk_length,
                 )
+                route = "decode"
+            _record_patch_route(
+                route=route,
+                reason="hit",
+                q=q,
+                k_cache=k_cache,
+                indices=indices,
+                topk_length=topk_length,
+                extra_k_cache=extra_k_cache,
+                extra_indices=extra_indices_in_kvcache,
+                capturing=capturing,
+            )
             if timing_start:
                 _record_route_timing(route, time.perf_counter_ns() - timing_start)
             return out, lse
