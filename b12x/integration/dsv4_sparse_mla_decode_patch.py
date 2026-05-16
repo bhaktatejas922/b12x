@@ -28,6 +28,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional, Tuple
 
@@ -59,6 +60,7 @@ _ENV_PREFILL_PREWARM_HEADS = "B12X_MLA_DSV4_PREFILL_PREWARM_HEADS"
 _ENV_VERBOSE_PRIMARY = "B12X_MLA_DSV4_CUTE_VERBOSE"
 _ENV_VERBOSE = "B12X_MLA_DECODE_CUTE_VERBOSE"
 _ENV_KERNEL_ENABLE = "B12X_MLA_DSV4_ENABLE_KERNEL"
+_ENV_ROUTE_TIMING = "B12X_MLA_DSV4_ROUTE_TIMING"
 
 _DSV4_NOPE_DIM = 448
 _DSV4_ROPE_DIM = 64
@@ -76,6 +78,30 @@ _ANALYZE_LOG_LOCK = threading.Lock()
 _PREWARM_LOCK = threading.Lock()
 _PREWARMED_DEVICE_INDICES: set[int] = set()
 _GRAPH_CAPTURE_HOOKED = False
+_PATCH_CALLS = 0
+_PATCH_ELIGIBLE_CALLS = 0
+_PATCH_ROWS4_PREFILL_HITS = 0
+_PATCH_DECODE_HITS = 0
+_PATCH_FALLBACK_CALLS = 0
+_PATCH_DRYRUN_FALLBACKS = 0
+_PATCH_ROUTE_COUNTS: dict[
+    tuple[
+        str,
+        str,
+        tuple[int, ...],
+        str,
+        tuple[int, ...],
+        str,
+        tuple[int, ...] | None,
+        tuple[int, ...] | None,
+        tuple[int, ...] | None,
+        tuple[int, ...] | None,
+        bool,
+    ],
+    int,
+] = {}
+_PATCH_ROUTE_TIMING_NS: dict[str, int] = {}
+_PATCH_ROUTE_TIMING_CALLS: dict[str, int] = {}
 
 
 def _enabled() -> bool:
@@ -102,6 +128,10 @@ def _verbose() -> bool:
 
 def _dryrun() -> bool:
     return os.environ.get(_ENV_DRYRUN, "0") in ("1", "true", "yes", "on")
+
+
+def _route_timing_enabled() -> bool:
+    return os.environ.get(_ENV_ROUTE_TIMING, "0") in ("1", "true", "yes", "on")
 
 
 def _dryrun_max_logs() -> int:
@@ -255,6 +285,138 @@ def _current_is_sm120() -> bool:
         return False
     major, _ = torch.cuda.get_device_capability(0)
     return major == 12
+
+
+def _shape(tensor: Optional[torch.Tensor]) -> tuple[int, ...] | None:
+    if tensor is None:
+        return None
+    return tuple(int(dim) for dim in tensor.shape)
+
+
+def _current_stream_capturing() -> bool:
+    try:
+        return bool(torch.cuda.is_current_stream_capturing())
+    except Exception:
+        return False
+
+
+def _record_patch_route(
+    *,
+    route: str,
+    reason: str,
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    indices: Optional[torch.Tensor],
+    topk_length: Optional[torch.Tensor],
+    extra_k_cache: Optional[torch.Tensor],
+    extra_indices: Optional[torch.Tensor],
+    capturing: bool,
+) -> None:
+    key = (
+        route,
+        reason,
+        tuple(int(dim) for dim in q.shape),
+        str(q.dtype),
+        tuple(int(dim) for dim in k_cache.shape),
+        str(k_cache.dtype),
+        _shape(extra_k_cache),
+        _shape(indices),
+        _shape(topk_length),
+        _shape(extra_indices),
+        bool(capturing),
+    )
+    _PATCH_ROUTE_COUNTS[key] = _PATCH_ROUTE_COUNTS.get(key, 0) + 1
+
+
+def _record_route_timing(route: str, elapsed_ns: int) -> None:
+    _PATCH_ROUTE_TIMING_NS[route] = _PATCH_ROUTE_TIMING_NS.get(route, 0) + int(elapsed_ns)
+    _PATCH_ROUTE_TIMING_CALLS[route] = _PATCH_ROUTE_TIMING_CALLS.get(route, 0) + 1
+
+
+def get_dsv4_sparse_mla_patch_counters() -> dict[str, object]:
+    """Return route counters for the flash_mla monkey-patch path.
+
+    SGLang's native DeepSeek-V4 backend counters cover the direct integration
+    path.  This surface covers the sitecustomize monkey patch used by
+    experimental DSv4 rows4 prefill routing, so serving artifacts can prove
+    whether a run actually hit the intended B12X path.
+    """
+
+    reason_counts: dict[str, int] = {}
+    route_counts: dict[str, int] = {}
+    capture_counts: dict[str, int] = {}
+    top_shapes: list[dict[str, object]] = []
+    for (
+        route,
+        reason,
+        q_shape,
+        q_dtype,
+        k_shape,
+        k_dtype,
+        extra_k_shape,
+        indices_shape,
+        topk_shape,
+        extra_indices_shape,
+        capturing,
+    ), count in _PATCH_ROUTE_COUNTS.items():
+        count = int(count)
+        reason_key = f"{route}|{reason}"
+        reason_counts[reason_key] = reason_counts.get(reason_key, 0) + count
+        route_counts[route] = route_counts.get(route, 0) + count
+        capture_key = f"{route}|capturing={int(capturing)}"
+        capture_counts[capture_key] = capture_counts.get(capture_key, 0) + count
+        top_shapes.append(
+            {
+                "route": route,
+                "reason": reason,
+                "q_shape": [int(dim) for dim in q_shape],
+                "q_dtype": q_dtype,
+                "k_shape": [int(dim) for dim in k_shape],
+                "k_dtype": k_dtype,
+                "extra_k_shape": None
+                if extra_k_shape is None
+                else [int(dim) for dim in extra_k_shape],
+                "indices_shape": None
+                if indices_shape is None
+                else [int(dim) for dim in indices_shape],
+                "topk_shape": None
+                if topk_shape is None
+                else [int(dim) for dim in topk_shape],
+                "extra_indices_shape": None
+                if extra_indices_shape is None
+                else [int(dim) for dim in extra_indices_shape],
+                "capturing": bool(capturing),
+                "count": count,
+            }
+        )
+    top_shapes.sort(key=lambda item: int(item["count"]), reverse=True)
+
+    timings: dict[str, dict[str, float | int]] = {}
+    for route, total_ns in _PATCH_ROUTE_TIMING_NS.items():
+        calls = int(_PATCH_ROUTE_TIMING_CALLS.get(route, 0))
+        timings[route] = {
+            "calls": calls,
+            "total_ms": float(total_ns) / 1_000_000.0,
+            "mean_us": (float(total_ns) / 1_000.0 / calls) if calls else 0.0,
+        }
+
+    return {
+        "enabled": _enabled(),
+        "decode_enabled": _decode_enabled(),
+        "prefill_rows4_union_enabled": _prefill_rows4_union_enabled(),
+        "calls": int(_PATCH_CALLS),
+        "eligible_calls": int(_PATCH_ELIGIBLE_CALLS),
+        "rows4_prefill_hits": int(_PATCH_ROWS4_PREFILL_HITS),
+        "decode_hits": int(_PATCH_DECODE_HITS),
+        "fallback_calls": int(_PATCH_FALLBACK_CALLS),
+        "dryrun_fallbacks": int(_PATCH_DRYRUN_FALLBACKS),
+        "reason_counts": dict(sorted(reason_counts.items())),
+        "route_counts": dict(sorted(route_counts.items())),
+        "capture_counts": dict(sorted(capture_counts.items())),
+        "top_shapes": top_shapes[:32],
+        "timing_enabled": _route_timing_enabled(),
+        "cpu_enqueue_timing": dict(sorted(timings.items())),
+    }
 
 
 def _matches_dsv4_decode_contract(
@@ -732,6 +894,13 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
         extra_topk_length: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         global _DRYRUN_LOG_COUNT
+        global _PATCH_CALLS
+        global _PATCH_ELIGIBLE_CALLS
+        global _PATCH_ROWS4_PREFILL_HITS
+        global _PATCH_DECODE_HITS
+        global _PATCH_FALLBACK_CALLS
+        global _PATCH_DRYRUN_FALLBACKS
+        _PATCH_CALLS += 1
         eligible = _enabled() and _matches_dsv4_decode_contract(
             q, k_cache, indices, head_dim_v, is_fp8_kvcache,
             extra_k_cache=extra_k_cache,
@@ -748,6 +917,9 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
             )
         )
         decode_eligible = eligible and _decode_enabled()
+        capturing = _current_stream_capturing()
+        if eligible:
+            _PATCH_ELIGIBLE_CALLS += 1
         if _verbose():
             import sys
             sys.stderr.write(
@@ -763,6 +935,19 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
             if indices is not None:
                 _maybe_log_index_reuse(indices)
             if _dryrun():
+                _PATCH_DRYRUN_FALLBACKS += 1
+                _PATCH_FALLBACK_CALLS += 1
+                _record_patch_route(
+                    route="fallback",
+                    reason="dryrun",
+                    q=q,
+                    k_cache=k_cache,
+                    indices=indices,
+                    topk_length=topk_length,
+                    extra_k_cache=extra_k_cache,
+                    extra_indices=extra_indices_in_kvcache,
+                    capturing=capturing,
+                )
                 with _DRYRUN_LOG_LOCK:
                     should_log = _DRYRUN_LOG_COUNT < _dryrun_max_logs()
                     _DRYRUN_LOG_COUNT += 1
@@ -789,24 +974,31 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
                         f"extra_topk={_summary(extra_topk_length)} "
                         f"head_dim_v={head_dim_v} is_fp8={is_fp8_kvcache}\n"
                     )
-                return original(
-                    q=q,
-                    k_cache=k_cache,
-                    block_table=block_table,
-                    cache_seqlens=cache_seqlens,
-                    head_dim_v=head_dim_v,
-                    tile_scheduler_metadata=tile_scheduler_metadata,
-                    num_splits=num_splits,
-                    softmax_scale=softmax_scale,
-                    causal=causal,
-                    is_fp8_kvcache=is_fp8_kvcache,
-                    indices=indices,
-                    attn_sink=attn_sink,
-                    extra_k_cache=extra_k_cache,
-                    extra_indices_in_kvcache=extra_indices_in_kvcache,
-                    topk_length=topk_length,
-                    extra_topk_length=extra_topk_length,
-                )
+                timing_start = time.perf_counter_ns() if _route_timing_enabled() else 0
+                try:
+                    return original(
+                        q=q,
+                        k_cache=k_cache,
+                        block_table=block_table,
+                        cache_seqlens=cache_seqlens,
+                        head_dim_v=head_dim_v,
+                        tile_scheduler_metadata=tile_scheduler_metadata,
+                        num_splits=num_splits,
+                        softmax_scale=softmax_scale,
+                        causal=causal,
+                        is_fp8_kvcache=is_fp8_kvcache,
+                        indices=indices,
+                        attn_sink=attn_sink,
+                        extra_k_cache=extra_k_cache,
+                        extra_indices_in_kvcache=extra_indices_in_kvcache,
+                        topk_length=topk_length,
+                        extra_topk_length=extra_topk_length,
+                    )
+                finally:
+                    if timing_start:
+                        _record_route_timing(
+                            "fallback", time.perf_counter_ns() - timing_start
+                        )
             if softmax_scale is None:
                 softmax_scale = q.shape[-1] ** (-0.5)
             # Convert FP8 e4m3fn caches to uint8 BEFORE entering the Triton/torch.compile
@@ -829,7 +1021,21 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
                     None if extra_indices_in_kvcache is None
                         else tuple(extra_indices_in_kvcache.shape),
                 )
+            route = "rows4_prefill" if rows4_prefill_eligible else "decode"
+            _record_patch_route(
+                route=route,
+                reason="hit",
+                q=q,
+                k_cache=k_cache,
+                indices=indices,
+                topk_length=topk_length,
+                extra_k_cache=extra_k_cache,
+                extra_indices=extra_indices_in_kvcache,
+                capturing=capturing,
+            )
+            timing_start = time.perf_counter_ns() if _route_timing_enabled() else 0
             if rows4_prefill_eligible:
+                _PATCH_ROWS4_PREFILL_HITS += 1
                 assert indices is not None
                 assert topk_length is not None
                 if extra_k_cache is None:
@@ -858,6 +1064,7 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
                         v_head_dim=int(head_dim_v),
                     )
             else:
+                _PATCH_DECODE_HITS += 1
                 out, lse = run_dsv4_sparse_mla_decode(
                     q=q,
                     k_cache=k_cache,
@@ -870,27 +1077,49 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
                     extra_indices=extra_indices_in_kvcache,
                     extra_topk_length=extra_topk_length,
                 )
+            if timing_start:
+                _record_route_timing(route, time.perf_counter_ns() - timing_start)
             return out, lse
 
         # Fallback: original (V1-patched) path.
-        return original(
+        _PATCH_FALLBACK_CALLS += 1
+        fallback_reason = "decode_contract" if _enabled() else "disabled"
+        if eligible and _prefill_rows4_union_enabled() and not rows4_prefill_eligible:
+            fallback_reason = "rows4_contract"
+        _record_patch_route(
+            route="fallback",
+            reason=fallback_reason,
             q=q,
             k_cache=k_cache,
-            block_table=block_table,
-            cache_seqlens=cache_seqlens,
-            head_dim_v=head_dim_v,
-            tile_scheduler_metadata=tile_scheduler_metadata,
-            num_splits=num_splits,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            is_fp8_kvcache=is_fp8_kvcache,
             indices=indices,
-            attn_sink=attn_sink,
-            extra_k_cache=extra_k_cache,
-            extra_indices_in_kvcache=extra_indices_in_kvcache,
             topk_length=topk_length,
-            extra_topk_length=extra_topk_length,
+            extra_k_cache=extra_k_cache,
+            extra_indices=extra_indices_in_kvcache,
+            capturing=capturing,
         )
+        timing_start = time.perf_counter_ns() if _route_timing_enabled() else 0
+        try:
+            return original(
+                q=q,
+                k_cache=k_cache,
+                block_table=block_table,
+                cache_seqlens=cache_seqlens,
+                head_dim_v=head_dim_v,
+                tile_scheduler_metadata=tile_scheduler_metadata,
+                num_splits=num_splits,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                is_fp8_kvcache=is_fp8_kvcache,
+                indices=indices,
+                attn_sink=attn_sink,
+                extra_k_cache=extra_k_cache,
+                extra_indices_in_kvcache=extra_indices_in_kvcache,
+                topk_length=topk_length,
+                extra_topk_length=extra_topk_length,
+            )
+        finally:
+            if timing_start:
+                _record_route_timing("fallback", time.perf_counter_ns() - timing_start)
 
     flash_mla_with_kvcache.__wrapped__ = original  # type: ignore[attr-defined]
     return flash_mla_with_kvcache
@@ -961,5 +1190,6 @@ def apply_dsv4_sparse_mla_decode_patch() -> bool:
 # Convenience export
 __all__ = [
     "apply_dsv4_sparse_mla_decode_patch",
+    "get_dsv4_sparse_mla_patch_counters",
     "install_dsv4_sparse_mla_decode_prewarm_hook",
 ]
