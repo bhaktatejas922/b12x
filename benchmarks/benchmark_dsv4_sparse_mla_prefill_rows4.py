@@ -52,6 +52,8 @@ from b12x.attention.mla.reference_dsv4 import (  # noqa: E402
     sparse_mla_reference,
 )
 from b12x.cute.sm120.sparse_mla_prefill_dsv4 import (  # noqa: E402
+    _pad_rows4,
+    _reshape_live_inputs,
     run_dsv4_sparse_mla_prefill_rows4_union,
     run_dsv4_sparse_mla_prefill_rows4_union_two_tier,
 )
@@ -215,6 +217,17 @@ def _run_rows4_wrapper(
     )
 
 
+def _apply_attn_sink(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    sink: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    sink_f32 = sink[: output.shape[1]].to(torch.float32).unsqueeze(0)
+    sink_scale = torch.sigmoid(lse - sink_f32).to(output.dtype)
+    output.mul_(sink_scale.unsqueeze(-1))
+    return output, torch.logaddexp(lse, sink_f32)
+
+
 def _bench_case(
     *,
     requested_rows: int,
@@ -228,6 +241,7 @@ def _bench_case(
     graph: bool,
     calls_per_graph: int,
     include_wrapper: bool,
+    include_wrapper_stages: bool,
     seed: int,
 ) -> dict[str, object]:
     rows = _ceil_to_multiple(requested_rows, 4)
@@ -324,6 +338,7 @@ def _bench_case(
         and b12x_vs_v1_lse_max_abs <= 0.02
     )
     wrapper: dict[str, object] | None = None
+    wrapper_stages: dict[str, object] | None = None
     if include_wrapper:
         live_q = q[:requested_rows]
         live_indices = indices[:requested_rows]
@@ -383,6 +398,109 @@ def _bench_case(
             "lse_max_abs_ref": wrapper_lse_max_abs,
             "correct": wrapper_cos_ref >= 0.999 and wrapper_lse_max_abs <= 0.02,
         }
+        if include_wrapper_stages:
+            def _prepare_wrapper_inputs() -> tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor | None,
+                torch.Tensor | None,
+            ]:
+                q_prepared, page_table, active_counts, live_rows = _reshape_live_inputs(
+                    q=live_q,
+                    indices=live_indices,
+                    topk_length=live_active,
+                )
+                q_prepared, page_table, active_counts, live_rows = _pad_rows4(
+                    q_all=q_prepared,
+                    page_table_1=page_table,
+                    active=active_counts,
+                )
+                extra_page_table = None
+                extra_counts = None
+                if live_extra_indices is not None and live_extra_active is not None:
+                    extra_page_table = (
+                        live_extra_indices.reshape(live_rows, -1)
+                        .to(torch.int32)
+                        .contiguous()
+                    )
+                    extra_counts = live_extra_active.reshape(-1).to(torch.int32).contiguous()
+                    pad = int(q_prepared.shape[0]) - int(extra_page_table.shape[0])
+                    if pad:
+                        index_pad = torch.zeros(
+                            (pad, extra_page_table.shape[1]),
+                            dtype=extra_page_table.dtype,
+                            device=extra_page_table.device,
+                        )
+                        active_pad = torch.zeros(
+                            (pad,),
+                            dtype=extra_counts.dtype,
+                            device=extra_counts.device,
+                        )
+                        extra_page_table = torch.cat((extra_page_table, index_pad), dim=0)
+                        extra_counts = torch.cat((extra_counts, active_pad), dim=0)
+                return q_prepared, page_table, active_counts, extra_page_table, extra_counts
+
+            def _build_prepared_tables() -> tuple[
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+            ]:
+                _, page_table, active_counts, extra_page_table, extra_counts = (
+                    _prepare_wrapper_inputs()
+                )
+                main_tables = build_sparse_mla_prefill_rows4_union_tables_cuda(
+                    page_table_1=page_table,
+                    active_token_counts=active_counts,
+                )
+                extra_tables = None
+                if extra_page_table is not None and extra_counts is not None:
+                    extra_tables = build_sparse_mla_prefill_rows4_union_tables_cuda(
+                        page_table_1=extra_page_table,
+                        active_token_counts=extra_counts,
+                    )
+                return main_tables, extra_tables
+
+            def _run_prebuilt_with_sink() -> tuple[torch.Tensor, torch.Tensor]:
+                prebuilt_out, prebuilt_lse = _run_rows4_candidate(
+                    q_all=q_all,
+                    cache=cache,
+                    union_tables=union_tables,
+                    output=output,
+                    lse_log2=lse_log2,
+                    sm_scale=sm_scale,
+                    extra_cache=extra_cache,
+                    extra_union_tables=extra_union_tables,
+                )
+                return _apply_attn_sink(prebuilt_out, prebuilt_lse, sink)
+
+            stage_timings = {
+                "reshape_pad": _event_bench(
+                    _prepare_wrapper_inputs,
+                    warmup=warmup,
+                    iters=iters,
+                    calls_per_iter=calls_per_graph,
+                ),
+                "reshape_pad_union_build": _event_bench(
+                    _build_prepared_tables,
+                    warmup=warmup,
+                    iters=iters,
+                    calls_per_iter=calls_per_graph,
+                ),
+                "prebuilt_kernel_plus_sink": _event_bench(
+                    _run_prebuilt_with_sink,
+                    warmup=warmup,
+                    iters=iters,
+                    calls_per_iter=calls_per_graph,
+                ),
+            }
+            wrapper_stages = {
+                "event_only": True,
+                "note": (
+                    "Stages are eager CUDA-event timings. reshape_pad_union_build "
+                    "includes reshape/pad plus union table allocation/build."
+                ),
+                **stage_timings,
+            }
 
     bench = _graph_bench if graph else _event_bench
     v1_timing = bench(
@@ -455,6 +573,7 @@ def _bench_case(
         },
         "speedup_median": v1_timing["median_us"] / b12x_timing["median_us"],
         "wrapper": wrapper,
+        "wrapper_stages": wrapper_stages,
     }
 
 
@@ -474,6 +593,11 @@ def main() -> None:
         "--include-wrapper",
         action="store_true",
         help="Also time the allocating eager compatibility wrapper with attn_sink enabled.",
+    )
+    parser.add_argument(
+        "--include-wrapper-stages",
+        action="store_true",
+        help="With --include-wrapper, time eager wrapper sub-stages for transfer-loss analysis.",
     )
     parser.add_argument("--seed", type=int, default=1701)
     parser.add_argument("--output-json", type=Path)
@@ -521,7 +645,8 @@ def main() -> None:
                 iters=args.iters,
                 graph=args.graph,
                 calls_per_graph=args.calls_per_graph,
-                include_wrapper=args.include_wrapper,
+                include_wrapper=args.include_wrapper or args.include_wrapper_stages,
+                include_wrapper_stages=args.include_wrapper_stages,
                 seed=args.seed + row_idx + mode_idx * 1000,
             )
             results.append(result)
@@ -557,7 +682,8 @@ def main() -> None:
             ),
             "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
         },
-        "include_wrapper": args.include_wrapper,
+        "include_wrapper": args.include_wrapper or args.include_wrapper_stages,
+        "include_wrapper_stages": args.include_wrapper_stages,
         "results": results,
     }
     if args.output_json:
@@ -574,12 +700,16 @@ def main() -> None:
                 "union_width\textra_union_width\tmax_union_count\t"
                 "max_extra_union_count\twrapper_median_us\t"
                 "wrapper_speedup_vs_v1_graph_median\twrapper_correct\t"
-                "wrapper_lse_max_abs_ref\twrapper_out_cos_ref\n"
+                "wrapper_lse_max_abs_ref\twrapper_out_cos_ref\t"
+                "stage_reshape_pad_median_us\t"
+                "stage_reshape_pad_union_build_median_us\t"
+                "stage_prebuilt_kernel_plus_sink_median_us\n"
             )
             for result in results:
                 b12x = result["b12x_rows4"]
                 v1 = result["v1"]
                 wrapper = result.get("wrapper")
+                wrapper_stages = result.get("wrapper_stages")
                 if isinstance(wrapper, dict):
                     wrapper_median = f"{wrapper['median_us']:.6f}"
                     wrapper_speedup = f"{wrapper['speedup_vs_v1_graph_median']:.6f}"
@@ -592,6 +722,17 @@ def main() -> None:
                     wrapper_correct = ""
                     wrapper_lse = ""
                     wrapper_cos = ""
+                if isinstance(wrapper_stages, dict):
+                    reshape_pad = wrapper_stages.get("reshape_pad", {})
+                    union_build = wrapper_stages.get("reshape_pad_union_build", {})
+                    kernel_sink = wrapper_stages.get("prebuilt_kernel_plus_sink", {})
+                    stage_reshape_pad = f"{reshape_pad.get('median_us', 0.0):.6f}"
+                    stage_union_build = f"{union_build.get('median_us', 0.0):.6f}"
+                    stage_kernel_sink = f"{kernel_sink.get('median_us', 0.0):.6f}"
+                else:
+                    stage_reshape_pad = ""
+                    stage_union_build = ""
+                    stage_kernel_sink = ""
                 f.write(
                     f"{result['requested_rows']}\t{result['rows']}\t"
                     f"{result['extra_mode']}\t{int(bool(result['graph']))}\t"
@@ -605,7 +746,9 @@ def main() -> None:
                     f"{b12x['union_width']}\t{b12x['extra_union_width']}\t"
                     f"{b12x['max_union_count']}\t{b12x['max_extra_union_count']}\t"
                     f"{wrapper_median}\t{wrapper_speedup}\t{wrapper_correct}\t"
-                    f"{wrapper_lse}\t{wrapper_cos}\n"
+                    f"{wrapper_lse}\t{wrapper_cos}\t"
+                    f"{stage_reshape_pad}\t{stage_union_build}\t"
+                    f"{stage_kernel_sink}\n"
                 )
 
 
