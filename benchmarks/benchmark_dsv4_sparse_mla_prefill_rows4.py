@@ -653,7 +653,7 @@ def _bench_case(
                 "lse_max_abs_ref": capture_lse_max_abs,
                 "correct": capture_cos_ref >= 0.999 and capture_lse_max_abs <= 0.02,
             }
-        if include_capture_safe_direct_q and rows == requested_rows:
+        if include_capture_safe_direct_q:
             live_q_4d = live_q.contiguous()
             live_q_direct = live_q_4d[:, 0]
             live_indices_2d = live_indices.reshape(requested_rows, -1).contiguous()
@@ -700,13 +700,15 @@ def _bench_case(
             sink_f32 = sink[:heads].to(torch.float32).reshape(1, heads).contiguous()
 
             def _copy_metadata_to_workspace() -> None:
-                page_ws.copy_(live_indices_2d)
-                active_ws.copy_(live_active_1d)
+                active_ws.zero_()
+                page_ws[:requested_rows].copy_(live_indices_2d)
+                active_ws[:requested_rows].copy_(live_active_1d)
                 if extra_page_ws is not None and extra_active_ws is not None:
                     assert live_extra_indices_2d is not None
                     assert live_extra_active_1d is not None
-                    extra_page_ws.copy_(live_extra_indices_2d)
-                    extra_active_ws.copy_(live_extra_active_1d)
+                    extra_active_ws.zero_()
+                    extra_page_ws[:requested_rows].copy_(live_extra_indices_2d)
+                    extra_active_ws[:requested_rows].copy_(live_extra_active_1d)
 
             def _run_capture_safe_direct_q() -> tuple[torch.Tensor, torch.Tensor]:
                 _copy_metadata_to_workspace()
@@ -764,9 +766,9 @@ def _bench_case(
 
             direct_out_check, direct_lse_check = _run_capture_safe_direct_q()
             torch.cuda.synchronize()
-            direct_cos_ref = _cosine(direct_out_check, wrapper_expected)
+            direct_cos_ref = _cosine(direct_out_check[:requested_rows], wrapper_expected)
             direct_lse_max_abs = float(
-                (direct_lse_check - wrapper_expected_lse).abs().max().item()
+                (direct_lse_check[:requested_rows] - wrapper_expected_lse).abs().max().item()
             )
             direct_timing = _graph_bench(
                 _run_capture_safe_direct_q,
@@ -778,7 +780,8 @@ def _bench_case(
                 **direct_timing,
                 "graph": True,
                 "sink": True,
-                "aligned_only": True,
+                "aligned_only": rows == requested_rows,
+                "padded_rows": rows,
                 "out_cos_ref": direct_cos_ref,
                 "lse_max_abs_ref": direct_lse_max_abs,
                 "correct": direct_cos_ref >= 0.999 and direct_lse_max_abs <= 0.02,

@@ -4144,18 +4144,20 @@ def supports_sparse_mla_prefill_rows4_heads16_union_kernel(
 ) -> bool:
     if os.environ.get("B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION", "0") != "1":
         return False
-    if q_all.ndim != 3 or q_all.shape[0] % _PREFILL_MULTI_Q4_ROWS != 0:
+    if q_all.ndim != 3 or q_all.shape[0] <= 0:
         return False
     if q_all.shape[1:] != (_PREFILL_HEADS, _MLA_HEAD_DIM):
         return False
-    group_count = q_all.shape[0] // _PREFILL_MULTI_Q4_ROWS
     if union_indices.dtype != torch.int32 or union_masks.dtype != torch.int32:
         return False
     if union_indices.ndim != 2 or union_masks.shape != union_indices.shape:
         return False
-    if union_indices.shape[0] != group_count:
+    if union_counts.dtype != torch.int32 or union_counts.ndim != 1:
         return False
-    if union_counts.dtype != torch.int32 or union_counts.shape != (group_count,):
+    group_count = int(union_counts.shape[0])
+    if group_count != _ceil_div(int(q_all.shape[0]), _PREFILL_MULTI_Q4_ROWS):
+        return False
+    if union_indices.shape[0] != group_count:
         return False
     if union_indices.device != q_all.device or union_masks.device != q_all.device:
         return False
@@ -4994,12 +4996,15 @@ def run_sparse_mla_prefill_rows4_heads16_union_kernel(
         v_head_dim=output.shape[-1],
     ):
         raise ValueError(
-            "DSv4 prefill rows4-heads16 union kernel supports only bf16[4n,64,512], "
-            "page-major 256-token KV pages, int32[group,union_width] union tables, "
-            "and B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION=1"
+            "DSv4 prefill rows4-heads16 union kernel supports only bf16[rows,64,512] "
+            "with rows covered by padded rows4 union tables, page-major 256-token "
+            "KV pages, and B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION=1"
         )
-    if output.shape != (q_all.shape[0], q_all.shape[1], _MLA_HEAD_DIM):
-        raise ValueError(f"output must be bf16[rows,64,512], got {tuple(output.shape)}")
+    output_rows = int(union_counts.shape[0]) * _PREFILL_MULTI_Q4_ROWS
+    if output.shape != (output_rows, q_all.shape[1], _MLA_HEAD_DIM):
+        raise ValueError(
+            f"output must be bf16[{output_rows},64,512], got {tuple(output.shape)}"
+        )
     if output.dtype != torch.bfloat16 or output.device != q_all.device:
         raise ValueError("output must be bf16 on the same CUDA device as q_all")
     if isinstance(sm_scale, torch.Tensor):
@@ -5014,8 +5019,8 @@ def run_sparse_mla_prefill_rows4_heads16_union_kernel(
             f"512-dim scale {_DSV4_DEFAULT_SM_SCALE}, got {sm_scale_value}"
         )
     if lse_output is not None:
-        if lse_output.shape != (q_all.shape[0], q_all.shape[1]) or lse_output.dtype != torch.float32:
-            raise ValueError("lse_output must be float32[rows,64]")
+        if lse_output.shape != (output_rows, q_all.shape[1]) or lse_output.dtype != torch.float32:
+            raise ValueError(f"lse_output must be float32[{output_rows},64]")
         if lse_output.device != q_all.device:
             raise ValueError("lse_output must be on the same device as q_all")
 
@@ -5084,10 +5089,14 @@ def run_sparse_mla_prefill_rows4_heads16_two_tier_union_kernel(
     ):
         raise ValueError(
             "DSv4 prefill rows4-heads16 two-tier union kernel supports only "
-            "bf16[4n,64,512], page-major KV caches, and int32 union tables"
+            "bf16[rows,64,512] with rows covered by padded rows4 union tables, "
+            "page-major KV caches, and int32 union tables"
         )
-    if output.shape != (q_all.shape[0], q_all.shape[1], _MLA_HEAD_DIM):
-        raise ValueError(f"output must be bf16[rows,64,512], got {tuple(output.shape)}")
+    output_rows = int(union_counts.shape[0]) * _PREFILL_MULTI_Q4_ROWS
+    if output.shape != (output_rows, q_all.shape[1], _MLA_HEAD_DIM):
+        raise ValueError(
+            f"output must be bf16[{output_rows},64,512], got {tuple(output.shape)}"
+        )
     if output.dtype != torch.bfloat16 or output.device != q_all.device:
         raise ValueError("output must be bf16 on the same CUDA device as q_all")
     if isinstance(sm_scale, torch.Tensor):
@@ -5102,8 +5111,8 @@ def run_sparse_mla_prefill_rows4_heads16_two_tier_union_kernel(
             f"for the default 512-dim scale {_DSV4_DEFAULT_SM_SCALE}, got {sm_scale_value}"
         )
     if lse_output is not None:
-        if lse_output.shape != (q_all.shape[0], q_all.shape[1]) or lse_output.dtype != torch.float32:
-            raise ValueError("lse_output must be float32[rows,64]")
+        if lse_output.shape != (output_rows, q_all.shape[1]) or lse_output.dtype != torch.float32:
+            raise ValueError(f"lse_output must be float32[{output_rows},64]")
         if lse_output.device != q_all.device:
             raise ValueError("lse_output must be on the same device as q_all")
 
