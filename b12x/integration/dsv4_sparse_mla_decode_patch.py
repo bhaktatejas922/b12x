@@ -684,13 +684,20 @@ class _Rows4PrefillWorkspace:
         self,
         *,
         rows: int,
+        extra_width: int,
         device: torch.device,
         dtype: torch.dtype,
     ) -> None:
         rows = _ceil_rows4(rows)
         if rows <= 0:
             raise ValueError(f"rows4 workspace rows must be positive, got {rows}")
+        if extra_width < 0 or extra_width > _ROWS4_PREFILL_MAX_EXTRA_WIDTH:
+            raise ValueError(
+                f"rows4 workspace extra_width must be in [0,{_ROWS4_PREFILL_MAX_EXTRA_WIDTH}], "
+                f"got {extra_width}"
+            )
         self.rows = rows
+        self.extra_width = int(extra_width)
         self.device = device
         self.dtype = dtype
         groups = rows // _ROWS4
@@ -714,13 +721,13 @@ class _Rows4PrefillWorkspace:
         self.union_counts = torch.empty((groups,), dtype=torch.int32, device=device)
 
         self.extra_page_table = torch.zeros(
-            (rows, _ROWS4_PREFILL_MAX_EXTRA_WIDTH),
+            (rows, self.extra_width),
             dtype=torch.int32,
             device=device,
         )
         self.extra_active = torch.zeros((rows,), dtype=torch.int32, device=device)
         self.extra_union_indices = torch.empty(
-            (groups, _ROWS4 * _ROWS4_PREFILL_MAX_EXTRA_WIDTH),
+            (groups, _ROWS4 * self.extra_width),
             dtype=torch.int32,
             device=device,
         )
@@ -755,6 +762,7 @@ class _Rows4PrefillWorkspace:
 def _get_rows4_prefill_workspace(
     *,
     rows: int,
+    extra_width: int,
     device: torch.device,
     dtype: torch.dtype,
     capturing: bool,
@@ -764,7 +772,7 @@ def _get_rows4_prefill_workspace(
 
     bucket_rows = _rows4_bucket_for(_ceil_rows4(rows))
     device_index = device.index if device.type == "cuda" else None
-    key = (device_index, str(dtype), bucket_rows)
+    key = (device_index, str(dtype), bucket_rows, int(extra_width))
     workspace = _ROWS4_PREFILL_WORKSPACES.get(key)
     if workspace is not None:
         return workspace
@@ -776,6 +784,7 @@ def _get_rows4_prefill_workspace(
         if workspace is None:
             workspace = _Rows4PrefillWorkspace(
                 rows=bucket_rows,
+                extra_width=int(extra_width),
                 device=device,
                 dtype=dtype,
             )
@@ -809,17 +818,7 @@ def _run_dsv4_sparse_mla_prefill_rows4_workspace(
     rows = int(q.shape[0])
     if int(v_head_dim) != _DSV4_V_HEAD_DIM:
         return None
-    workspace = _get_rows4_prefill_workspace(
-        rows=rows,
-        device=q.device,
-        dtype=q.dtype,
-        capturing=capturing,
-    )
-    if workspace is None:
-        return None
 
-    bucket_rows = int(workspace.rows)
-    groups = bucket_rows // _ROWS4
     q_src = q[:, 0, :, :]
     page_src = indices.reshape(rows, -1)
     active_src = topk_length.reshape(-1)
@@ -834,11 +833,43 @@ def _run_dsv4_sparse_mla_prefill_rows4_workspace(
     if not page_src.is_contiguous() or not active_src.is_contiguous():
         return None
 
+    extra_width = 0
+    extra_page_src = None
+    extra_active_src = None
+    if extra_k_cache is not None:
+        if extra_indices is None or extra_topk_length is None:
+            return None
+        extra_page_src = extra_indices.reshape(rows, -1)
+        extra_active_src = extra_topk_length.reshape(-1)
+        extra_width = int(extra_page_src.shape[1])
+        if extra_width <= 0 or extra_width > _ROWS4_PREFILL_MAX_EXTRA_WIDTH:
+            return None
+        if extra_active_src.shape != (rows,):
+            return None
+        if extra_page_src.dtype != torch.int32 or extra_active_src.dtype != torch.int32:
+            return None
+        if extra_page_src.device != q.device or extra_active_src.device != q.device:
+            return None
+        if not extra_page_src.is_contiguous() or not extra_active_src.is_contiguous():
+            return None
+
+    workspace = _get_rows4_prefill_workspace(
+        rows=rows,
+        extra_width=extra_width,
+        device=q.device,
+        dtype=q.dtype,
+        capturing=capturing,
+    )
+    if workspace is None:
+        return None
+
+    bucket_rows = int(workspace.rows)
+    groups = bucket_rows // _ROWS4
     q_all = workspace.q_all[:bucket_rows]
-    page_table = workspace.page_table[:bucket_rows, :_ROWS4_PREFILL_MAIN_WIDTH]
+    page_table = workspace.page_table[:bucket_rows]
     active = workspace.active[:bucket_rows]
-    union_indices = workspace.union_indices[:groups, : _ROWS4 * _ROWS4_PREFILL_MAIN_WIDTH]
-    union_masks = workspace.union_masks[:groups, : _ROWS4 * _ROWS4_PREFILL_MAIN_WIDTH]
+    union_indices = workspace.union_indices[:groups]
+    union_masks = workspace.union_masks[:groups]
     union_counts = workspace.union_counts[:groups]
     output = workspace.output[:bucket_rows]
     lse_log2 = workspace.lse_log2[:bucket_rows]
@@ -869,26 +900,12 @@ def _run_dsv4_sparse_mla_prefill_rows4_workspace(
             lse_output=lse_log2,
         )
     else:
-        if extra_indices is None or extra_topk_length is None:
-            return None
-        extra_page_src = extra_indices.reshape(rows, -1)
-        extra_active_src = extra_topk_length.reshape(-1)
-        extra_width = int(extra_page_src.shape[1])
-        if extra_width <= 0 or extra_width > _ROWS4_PREFILL_MAX_EXTRA_WIDTH:
-            return None
-        if extra_active_src.shape != (rows,):
-            return None
-        if extra_page_src.dtype != torch.int32 or extra_active_src.dtype != torch.int32:
-            return None
-        if extra_page_src.device != q.device or extra_active_src.device != q.device:
-            return None
-        if not extra_page_src.is_contiguous() or not extra_active_src.is_contiguous():
-            return None
-        extra_page_table = workspace.extra_page_table[:bucket_rows, :extra_width]
+        assert extra_page_src is not None
+        assert extra_active_src is not None
+        extra_page_table = workspace.extra_page_table[:bucket_rows]
         extra_active = workspace.extra_active[:bucket_rows]
-        extra_union_width = _ROWS4 * extra_width
-        extra_union_indices = workspace.extra_union_indices[:groups, :extra_union_width]
-        extra_union_masks = workspace.extra_union_masks[:groups, :extra_union_width]
+        extra_union_indices = workspace.extra_union_indices[:groups]
+        extra_union_masks = workspace.extra_union_masks[:groups]
         extra_union_counts = workspace.extra_union_counts[:groups]
 
         extra_page_table[:rows].copy_(extra_page_src)
