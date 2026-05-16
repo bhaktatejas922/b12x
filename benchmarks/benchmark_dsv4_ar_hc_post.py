@@ -183,6 +183,8 @@ def bench_one(
     mode: str,
     iters: int,
     warmup: int,
+    eager_buffer_bytes: int,
+    max_size_bytes: int,
     device: torch.device,
     exchange_group,
     nccl_group,
@@ -200,8 +202,8 @@ def bench_one(
     runtime = PCIeOneshotAllReduce.from_exchange_group(
         exchange_group=exchange_group,
         device=device,
-        eager_buffer_bytes=1 * 1024 * 1024,
-        max_size=1 * 1024 * 1024,
+        eager_buffer_bytes=eager_buffer_bytes,
+        max_size=max_size_bytes,
     )
 
     def nccl_ar():
@@ -275,6 +277,18 @@ def main() -> None:
     parser.add_argument("--mode", choices=("eager", "graph"), default="graph")
     parser.add_argument("--iters", type=int, default=1000)
     parser.add_argument("--warmup", type=int, default=100)
+    parser.add_argument(
+        "--eager-buffer-mb",
+        type=int,
+        default=1,
+        help="Per-rank eager IPC buffer size used by the B12X runtime.",
+    )
+    parser.add_argument(
+        "--max-size-mb",
+        type=int,
+        default=1,
+        help="Largest input tensor size accepted by the B12X runtime.",
+    )
     parser.add_argument("--output-json", default="")
     args = parser.parse_args()
 
@@ -297,6 +311,8 @@ def main() -> None:
             mode=args.mode,
             iters=args.iters,
             warmup=args.warmup,
+            eager_buffer_bytes=args.eager_buffer_mb * 1024 * 1024,
+            max_size_bytes=args.max_size_mb * 1024 * 1024,
             device=device,
             exchange_group=exchange_group,
             nccl_group=nccl_group,
