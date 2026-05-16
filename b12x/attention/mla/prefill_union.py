@@ -17,7 +17,7 @@ _ROWS4 = 4
 
 # Bump when the pybind ABI or tensor contract changes.  The extension cache is
 # often mounted across image revisions on the benchmark hosts.
-_EXTENSION_ABI_VERSION = 4
+_EXTENSION_ABI_VERSION = 5
 
 
 @lru_cache(maxsize=1)
@@ -75,4 +75,64 @@ def build_sparse_mla_prefill_rows4_union_tables_cuda(
     return tuple(ext.build_rows4_union(page_table_1, active_token_counts))
 
 
-__all__ = ["build_sparse_mla_prefill_rows4_union_tables_cuda"]
+def build_sparse_mla_prefill_rows4_union_tables_cuda_into(
+    *,
+    page_table_1: torch.Tensor,
+    active_token_counts: torch.Tensor,
+    union_indices: torch.Tensor,
+    union_masks: torch.Tensor,
+    union_counts: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build rows4 token-union tables into caller-owned CUDA tensors."""
+
+    if page_table_1.dtype != torch.int32 or page_table_1.ndim != 2:
+        raise ValueError("page_table_1 must be int32[rows,width]")
+    if not page_table_1.is_cuda:
+        raise ValueError("page_table_1 must be CUDA")
+    rows, width = map(int, page_table_1.shape)
+    if rows % _ROWS4 != 0:
+        raise ValueError("page_table_1 rows must be a multiple of 4 for rows4 union")
+    if width <= 0 or width > 512:
+        raise ValueError(f"page_table_1 width must be in [1, 512], got {width}")
+    groups = rows // _ROWS4
+    union_width = _ROWS4 * width
+    if active_token_counts.dtype != torch.int32 or active_token_counts.shape != (rows,):
+        raise ValueError("active_token_counts must be int32[rows]")
+    if union_indices.dtype != torch.int32 or union_indices.shape != (groups, union_width):
+        raise ValueError(
+            f"union_indices must be int32[{groups},{union_width}], got {tuple(union_indices.shape)}"
+        )
+    if union_masks.dtype != torch.int32 or union_masks.shape != (groups, union_width):
+        raise ValueError(
+            f"union_masks must be int32[{groups},{union_width}], got {tuple(union_masks.shape)}"
+        )
+    if union_counts.dtype != torch.int32 or union_counts.shape != (groups,):
+        raise ValueError(f"union_counts must be int32[{groups}], got {tuple(union_counts.shape)}")
+    for name, tensor in (
+        ("active_token_counts", active_token_counts),
+        ("union_indices", union_indices),
+        ("union_masks", union_masks),
+        ("union_counts", union_counts),
+    ):
+        if tensor.device != page_table_1.device:
+            raise ValueError(f"{name} must be on the same device as page_table_1")
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    if not page_table_1.is_contiguous():
+        raise ValueError("page_table_1 must be contiguous")
+
+    ext = _load_extension()
+    ext.build_rows4_union_into(
+        page_table_1,
+        active_token_counts,
+        union_indices,
+        union_masks,
+        union_counts,
+    )
+    return union_indices, union_masks, union_counts
+
+
+__all__ = [
+    "build_sparse_mla_prefill_rows4_union_tables_cuda",
+    "build_sparse_mla_prefill_rows4_union_tables_cuda_into",
+]

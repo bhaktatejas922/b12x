@@ -109,16 +109,70 @@ void check_int32_cuda_2d(const torch::Tensor& tensor, const char* name) {
     TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
+void check_int32_cuda_1d(const torch::Tensor& tensor, const char* name) {
+    TORCH_CHECK(tensor.is_cuda(), name, " must be CUDA");
+    TORCH_CHECK(tensor.scalar_type() == torch::kInt32, name, " must be int32");
+    TORCH_CHECK(tensor.dim() == 1, name, " must be rank-1");
+    TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
+}
+
 }  // namespace
+
+void build_rows4_union_into(torch::Tensor page_table,
+                            torch::Tensor active_counts,
+                            torch::Tensor union_indices,
+                            torch::Tensor union_masks,
+                            torch::Tensor union_counts) {
+    check_int32_cuda_2d(page_table, "page_table");
+    check_int32_cuda_1d(active_counts, "active_counts");
+    check_int32_cuda_2d(union_indices, "union_indices");
+    check_int32_cuda_2d(union_masks, "union_masks");
+    check_int32_cuda_1d(union_counts, "union_counts");
+    TORCH_CHECK(active_counts.device() == page_table.device(),
+                "active_counts must be on the same device as page_table");
+    TORCH_CHECK(union_indices.device() == page_table.device(),
+                "union_indices must be on the same device as page_table");
+    TORCH_CHECK(union_masks.device() == page_table.device(),
+                "union_masks must be on the same device as page_table");
+    TORCH_CHECK(union_counts.device() == page_table.device(),
+                "union_counts must be on the same device as page_table");
+
+    const int rows = static_cast<int>(page_table.size(0));
+    const int width = static_cast<int>(page_table.size(1));
+    TORCH_CHECK(width > 0 && width <= kMaxWidth,
+                "rows4 union builder supports 1 <= width <= ",
+                kMaxWidth, ", got ", width);
+    TORCH_CHECK(rows % kRows4 == 0,
+                "rows4 union builder requires rows multiple of 4, got ", rows);
+    TORCH_CHECK(active_counts.size(0) == rows,
+                "active_counts length must match page_table rows");
+
+    const int groups = rows / kRows4;
+    const int union_width = kRows4 * width;
+    TORCH_CHECK(union_indices.size(0) == groups && union_indices.size(1) == union_width,
+                "union_indices must be int32[", groups, ",", union_width, "]");
+    TORCH_CHECK(union_masks.size(0) == groups && union_masks.size(1) == union_width,
+                "union_masks must be int32[", groups, ",", union_width, "]");
+    TORCH_CHECK(union_counts.size(0) == groups,
+                "union_counts must be int32[", groups, "]");
+
+    const size_t smem_bytes = (2 * kHashSize + 1) * sizeof(int32_t);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    build_rows4_union_kernel<<<groups, kThreads, smem_bytes, stream>>>(
+        page_table.data_ptr<int32_t>(),
+        active_counts.data_ptr<int32_t>(),
+        rows,
+        width,
+        union_indices.data_ptr<int32_t>(),
+        union_masks.data_ptr<int32_t>(),
+        union_counts.data_ptr<int32_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 
 std::vector<torch::Tensor> build_rows4_union(torch::Tensor page_table,
                                              torch::Tensor active_counts) {
     check_int32_cuda_2d(page_table, "page_table");
-    TORCH_CHECK(active_counts.is_cuda(), "active_counts must be CUDA");
-    TORCH_CHECK(active_counts.scalar_type() == torch::kInt32,
-                "active_counts must be int32");
-    TORCH_CHECK(active_counts.dim() == 1, "active_counts must be rank-1");
-    TORCH_CHECK(active_counts.is_contiguous(), "active_counts must be contiguous");
+    check_int32_cuda_1d(active_counts, "active_counts");
 
     const int rows = static_cast<int>(page_table.size(0));
     const int width = static_cast<int>(page_table.size(1));
@@ -137,21 +191,14 @@ std::vector<torch::Tensor> build_rows4_union(torch::Tensor page_table,
     auto union_masks = torch::empty({groups, union_width}, opts);
     auto union_counts = torch::empty({groups}, opts);
 
-    const size_t smem_bytes = (2 * kHashSize + 1) * sizeof(int32_t);
-    auto stream = at::cuda::getCurrentCUDAStream();
-    build_rows4_union_kernel<<<groups, kThreads, smem_bytes, stream>>>(
-        page_table.data_ptr<int32_t>(),
-        active_counts.data_ptr<int32_t>(),
-        rows,
-        width,
-        union_indices.data_ptr<int32_t>(),
-        union_masks.data_ptr<int32_t>(),
-        union_counts.data_ptr<int32_t>());
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    build_rows4_union_into(
+        page_table, active_counts, union_indices, union_masks, union_counts);
     return {union_indices, union_masks, union_counts};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("build_rows4_union", &build_rows4_union,
           "Build DSv4 rows4 sparse-MLA union tables");
+    m.def("build_rows4_union_into", &build_rows4_union_into,
+          "Build DSv4 rows4 sparse-MLA union tables into preallocated tensors");
 }

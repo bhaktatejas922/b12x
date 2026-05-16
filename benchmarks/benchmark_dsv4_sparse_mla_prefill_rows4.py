@@ -46,6 +46,7 @@ from b12x.attention.mla.kernel_dsv4_prefill import (  # noqa: E402
 )
 from b12x.attention.mla.prefill_union import (  # noqa: E402
     build_sparse_mla_prefill_rows4_union_tables_cuda,
+    build_sparse_mla_prefill_rows4_union_tables_cuda_into,
 )
 from b12x.attention.mla.reference_dsv4 import (  # noqa: E402
     _MLA_HEAD_DIM,
@@ -228,6 +229,23 @@ def _apply_attn_sink(
     return output, torch.logaddexp(lse, sink_f32)
 
 
+def _apply_attn_sink_into(
+    *,
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    sink_f32: torch.Tensor,
+    scratch: torch.Tensor,
+    scale: torch.Tensor,
+    scale_cast: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    torch.sub(lse, sink_f32, out=scratch)
+    torch.sigmoid(scratch, out=scale)
+    scale_cast.copy_(scale)
+    output.mul_(scale_cast.unsqueeze(-1))
+    torch.logaddexp(lse, sink_f32, out=lse)
+    return output, lse
+
+
 def _bench_case(
     *,
     requested_rows: int,
@@ -242,6 +260,7 @@ def _bench_case(
     calls_per_graph: int,
     include_wrapper: bool,
     include_wrapper_stages: bool,
+    include_capture_safe_wrapper: bool,
     seed: int,
 ) -> dict[str, object]:
     rows = _ceil_to_multiple(requested_rows, 4)
@@ -339,6 +358,7 @@ def _bench_case(
     )
     wrapper: dict[str, object] | None = None
     wrapper_stages: dict[str, object] | None = None
+    capture_safe_wrapper: dict[str, object] | None = None
     if include_wrapper:
         live_q = q[:requested_rows]
         live_indices = indices[:requested_rows]
@@ -501,6 +521,136 @@ def _bench_case(
                 ),
                 **stage_timings,
             }
+        if include_capture_safe_wrapper:
+            live_q_4d = live_q.contiguous()
+            live_indices_2d = live_indices.reshape(requested_rows, -1).contiguous()
+            live_active_1d = live_active.reshape(-1).contiguous()
+            live_extra_indices_2d = (
+                None
+                if live_extra_indices is None
+                else live_extra_indices.reshape(requested_rows, -1).contiguous()
+            )
+            live_extra_active_1d = (
+                None
+                if live_extra_active is None
+                else live_extra_active.reshape(-1).contiguous()
+            )
+
+            q_ws = torch.zeros((rows, heads, DSV4_V_HEAD_DIM), dtype=q.dtype, device=q.device)
+            page_ws = torch.zeros((rows, width), dtype=torch.int32, device=q.device)
+            active_ws = torch.zeros((rows,), dtype=torch.int32, device=q.device)
+            groups = rows // 4
+            union_ws = (
+                torch.empty((groups, 4 * width), dtype=torch.int32, device=q.device),
+                torch.empty((groups, 4 * width), dtype=torch.int32, device=q.device),
+                torch.empty((groups,), dtype=torch.int32, device=q.device),
+            )
+            extra_page_ws = None
+            extra_active_ws = None
+            extra_union_ws = None
+            if extra_cache is not None:
+                if live_extra_indices_2d is None or live_extra_active_1d is None:
+                    raise ValueError("extra live tensors are required for capture-safe wrapper")
+                extra_width = int(live_extra_indices_2d.shape[1])
+                extra_page_ws = torch.zeros((rows, extra_width), dtype=torch.int32, device=q.device)
+                extra_active_ws = torch.zeros((rows,), dtype=torch.int32, device=q.device)
+                extra_union_ws = (
+                    torch.empty((groups, 4 * extra_width), dtype=torch.int32, device=q.device),
+                    torch.empty((groups, 4 * extra_width), dtype=torch.int32, device=q.device),
+                    torch.empty((groups,), dtype=torch.int32, device=q.device),
+                )
+            capture_out = torch.empty((rows, heads, DSV4_V_HEAD_DIM), dtype=q.dtype, device=q.device)
+            capture_lse_log2 = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+            capture_lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+            sink_scratch = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+            sink_scale = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+            sink_scale_cast = torch.empty((rows, heads), dtype=capture_out.dtype, device=q.device)
+            sink_f32 = sink[:heads].to(torch.float32).reshape(1, heads).contiguous()
+
+            def _copy_live_to_workspace() -> None:
+                q_ws[:requested_rows].copy_(live_q_4d[:, 0])
+                page_ws[:requested_rows].copy_(live_indices_2d)
+                active_ws[:requested_rows].copy_(live_active_1d)
+                if extra_page_ws is not None and extra_active_ws is not None:
+                    assert live_extra_indices_2d is not None
+                    assert live_extra_active_1d is not None
+                    extra_page_ws[:requested_rows].copy_(live_extra_indices_2d)
+                    extra_active_ws[:requested_rows].copy_(live_extra_active_1d)
+
+            def _run_capture_safe_wrapper() -> tuple[torch.Tensor, torch.Tensor]:
+                _copy_live_to_workspace()
+                build_sparse_mla_prefill_rows4_union_tables_cuda_into(
+                    page_table_1=page_ws,
+                    active_token_counts=active_ws,
+                    union_indices=union_ws[0],
+                    union_masks=union_ws[1],
+                    union_counts=union_ws[2],
+                )
+                if extra_cache is None:
+                    run_sparse_mla_prefill_rows4_heads16_union_kernel(
+                        q_all=q_ws,
+                        kv_cache=cache,
+                        union_indices=union_ws[0],
+                        union_masks=union_ws[1],
+                        union_counts=union_ws[2],
+                        sm_scale=sm_scale,
+                        output=capture_out,
+                        lse_output=capture_lse_log2,
+                    )
+                else:
+                    if extra_page_ws is None or extra_active_ws is None or extra_union_ws is None:
+                        raise ValueError("extra workspaces are required")
+                    build_sparse_mla_prefill_rows4_union_tables_cuda_into(
+                        page_table_1=extra_page_ws,
+                        active_token_counts=extra_active_ws,
+                        union_indices=extra_union_ws[0],
+                        union_masks=extra_union_ws[1],
+                        union_counts=extra_union_ws[2],
+                    )
+                    run_sparse_mla_prefill_rows4_heads16_two_tier_union_kernel(
+                        q_all=q_ws,
+                        kv_cache=cache,
+                        union_indices=union_ws[0],
+                        union_masks=union_ws[1],
+                        union_counts=union_ws[2],
+                        extra_kv_cache=extra_cache,
+                        extra_union_indices=extra_union_ws[0],
+                        extra_union_masks=extra_union_ws[1],
+                        extra_union_counts=extra_union_ws[2],
+                        sm_scale=sm_scale,
+                        output=capture_out,
+                        lse_output=capture_lse_log2,
+                    )
+                torch.mul(capture_lse_log2, _LN2, out=capture_lse)
+                return _apply_attn_sink_into(
+                    output=capture_out,
+                    lse=capture_lse,
+                    sink_f32=sink_f32,
+                    scratch=sink_scratch,
+                    scale=sink_scale,
+                    scale_cast=sink_scale_cast,
+                )
+
+            capture_out_check, capture_lse_check = _run_capture_safe_wrapper()
+            torch.cuda.synchronize()
+            capture_cos_ref = _cosine(capture_out_check[:requested_rows], wrapper_expected)
+            capture_lse_max_abs = float(
+                (capture_lse_check[:requested_rows] - wrapper_expected_lse).abs().max().item()
+            )
+            capture_timing = _graph_bench(
+                _run_capture_safe_wrapper,
+                warmup=warmup,
+                iters=iters,
+                calls_per_iter=calls_per_graph,
+            )
+            capture_safe_wrapper = {
+                **capture_timing,
+                "graph": True,
+                "sink": True,
+                "out_cos_ref": capture_cos_ref,
+                "lse_max_abs_ref": capture_lse_max_abs,
+                "correct": capture_cos_ref >= 0.999 and capture_lse_max_abs <= 0.02,
+            }
 
     bench = _graph_bench if graph else _event_bench
     v1_timing = bench(
@@ -574,6 +724,7 @@ def _bench_case(
         "speedup_median": v1_timing["median_us"] / b12x_timing["median_us"],
         "wrapper": wrapper,
         "wrapper_stages": wrapper_stages,
+        "capture_safe_wrapper": capture_safe_wrapper,
     }
 
 
@@ -598,6 +749,11 @@ def main() -> None:
         "--include-wrapper-stages",
         action="store_true",
         help="With --include-wrapper, time eager wrapper sub-stages for transfer-loss analysis.",
+    )
+    parser.add_argument(
+        "--include-capture-safe-wrapper",
+        action="store_true",
+        help="With --include-wrapper, capture table build + rows4 kernel + sink using preallocated buffers.",
     )
     parser.add_argument("--seed", type=int, default=1701)
     parser.add_argument("--output-json", type=Path)
@@ -645,8 +801,13 @@ def main() -> None:
                 iters=args.iters,
                 graph=args.graph,
                 calls_per_graph=args.calls_per_graph,
-                include_wrapper=args.include_wrapper or args.include_wrapper_stages,
+                include_wrapper=(
+                    args.include_wrapper
+                    or args.include_wrapper_stages
+                    or args.include_capture_safe_wrapper
+                ),
                 include_wrapper_stages=args.include_wrapper_stages,
+                include_capture_safe_wrapper=args.include_capture_safe_wrapper,
                 seed=args.seed + row_idx + mode_idx * 1000,
             )
             results.append(result)
@@ -684,6 +845,7 @@ def main() -> None:
         },
         "include_wrapper": args.include_wrapper or args.include_wrapper_stages,
         "include_wrapper_stages": args.include_wrapper_stages,
+        "include_capture_safe_wrapper": args.include_capture_safe_wrapper,
         "results": results,
     }
     if args.output_json:
@@ -703,13 +865,18 @@ def main() -> None:
                 "wrapper_lse_max_abs_ref\twrapper_out_cos_ref\t"
                 "stage_reshape_pad_median_us\t"
                 "stage_reshape_pad_union_build_median_us\t"
-                "stage_prebuilt_kernel_plus_sink_median_us\n"
+                "stage_prebuilt_kernel_plus_sink_median_us\t"
+                "capture_safe_wrapper_median_us\t"
+                "capture_safe_wrapper_correct\t"
+                "capture_safe_wrapper_lse_max_abs_ref\t"
+                "capture_safe_wrapper_out_cos_ref\n"
             )
             for result in results:
                 b12x = result["b12x_rows4"]
                 v1 = result["v1"]
                 wrapper = result.get("wrapper")
                 wrapper_stages = result.get("wrapper_stages")
+                capture_safe_wrapper = result.get("capture_safe_wrapper")
                 if isinstance(wrapper, dict):
                     wrapper_median = f"{wrapper['median_us']:.6f}"
                     wrapper_speedup = f"{wrapper['speedup_vs_v1_graph_median']:.6f}"
@@ -733,6 +900,16 @@ def main() -> None:
                     stage_reshape_pad = ""
                     stage_union_build = ""
                     stage_kernel_sink = ""
+                if isinstance(capture_safe_wrapper, dict):
+                    capture_safe_median = f"{capture_safe_wrapper['median_us']:.6f}"
+                    capture_safe_correct = str(int(bool(capture_safe_wrapper["correct"])))
+                    capture_safe_lse = f"{capture_safe_wrapper['lse_max_abs_ref']:.9f}"
+                    capture_safe_cos = f"{capture_safe_wrapper['out_cos_ref']:.9f}"
+                else:
+                    capture_safe_median = ""
+                    capture_safe_correct = ""
+                    capture_safe_lse = ""
+                    capture_safe_cos = ""
                 f.write(
                     f"{result['requested_rows']}\t{result['rows']}\t"
                     f"{result['extra_mode']}\t{int(bool(result['graph']))}\t"
@@ -748,7 +925,9 @@ def main() -> None:
                     f"{wrapper_median}\t{wrapper_speedup}\t{wrapper_correct}\t"
                     f"{wrapper_lse}\t{wrapper_cos}\t"
                     f"{stage_reshape_pad}\t{stage_union_build}\t"
-                    f"{stage_kernel_sink}\n"
+                    f"{stage_kernel_sink}\t"
+                    f"{capture_safe_median}\t{capture_safe_correct}\t"
+                    f"{capture_safe_lse}\t{capture_safe_cos}\n"
                 )
 
 
