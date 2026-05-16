@@ -328,20 +328,33 @@ def _matches_dsv4_prefill_rows4_union_contract(
     extra_indices_in_kvcache: Optional[torch.Tensor],
     extra_topk_length: Optional[torch.Tensor],
 ) -> bool:
-    """Return True for the exact main-tier rows4 prefill fast-path contract."""
+    """Return True for the exact rows4 prefill fast-path contract."""
 
     if indices is None or topk_length is None:
         return False
-    if extra_k_cache is not None or extra_indices_in_kvcache is not None or extra_topk_length is not None:
+    if torch.cuda.is_current_stream_capturing():
         return False
     if q.ndim != 4 or q.shape[1] != 1 or q.shape[2] != 64 or q.shape[-1] != _DSV4_HEAD_DIM:
         return False
-    if q.shape[0] < _min_rows() or q.shape[0] % 4 != 0:
+    if q.shape[0] < _min_rows():
         return False
     if indices.reshape(indices.shape[0], -1).shape != (q.shape[0], 128):
         return False
     if topk_length.reshape(-1).shape != (q.shape[0],):
         return False
+    extra_present = extra_k_cache is not None
+    if extra_present != (extra_indices_in_kvcache is not None) or extra_present != (extra_topk_length is not None):
+        return False
+    if extra_present:
+        assert extra_indices_in_kvcache is not None
+        assert extra_topk_length is not None
+        extra_table = extra_indices_in_kvcache.reshape(extra_indices_in_kvcache.shape[0], -1)
+        if extra_table.shape[0] != q.shape[0]:
+            return False
+        if extra_table.shape[1] <= 0 or extra_table.shape[1] > 512:
+            return False
+        if extra_topk_length.reshape(-1).shape != (q.shape[0],):
+            return False
     return True
 
 
@@ -697,6 +710,7 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
     )
     from b12x.cute.sm120.sparse_mla_prefill_dsv4 import (
         run_dsv4_sparse_mla_prefill_rows4_union,
+        run_dsv4_sparse_mla_prefill_rows4_union_two_tier,
     )
 
     def flash_mla_with_kvcache(
@@ -818,15 +832,31 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
             if rows4_prefill_eligible:
                 assert indices is not None
                 assert topk_length is not None
-                out, lse = run_dsv4_sparse_mla_prefill_rows4_union(
-                    q=q,
-                    k_cache=k_cache,
-                    indices=indices,
-                    topk_length=topk_length,
-                    attn_sink=attn_sink,
-                    sm_scale=float(softmax_scale),
-                    v_head_dim=int(head_dim_v),
-                )
+                if extra_k_cache is None:
+                    out, lse = run_dsv4_sparse_mla_prefill_rows4_union(
+                        q=q,
+                        k_cache=k_cache,
+                        indices=indices,
+                        topk_length=topk_length,
+                        attn_sink=attn_sink,
+                        sm_scale=float(softmax_scale),
+                        v_head_dim=int(head_dim_v),
+                    )
+                else:
+                    assert extra_indices_in_kvcache is not None
+                    assert extra_topk_length is not None
+                    out, lse = run_dsv4_sparse_mla_prefill_rows4_union_two_tier(
+                        q=q,
+                        k_cache=k_cache,
+                        indices=indices,
+                        topk_length=topk_length,
+                        extra_k_cache=extra_k_cache,
+                        extra_indices=extra_indices_in_kvcache,
+                        extra_topk_length=extra_topk_length,
+                        attn_sink=attn_sink,
+                        sm_scale=float(softmax_scale),
+                        v_head_dim=int(head_dim_v),
+                    )
             else:
                 out, lse = run_dsv4_sparse_mla_decode(
                     q=q,
