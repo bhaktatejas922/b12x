@@ -261,6 +261,7 @@ def _bench_case(
     include_wrapper: bool,
     include_wrapper_stages: bool,
     include_capture_safe_wrapper: bool,
+    include_capture_safe_direct_q: bool,
     seed: int,
 ) -> dict[str, object]:
     rows = _ceil_to_multiple(requested_rows, 4)
@@ -359,6 +360,7 @@ def _bench_case(
     wrapper: dict[str, object] | None = None
     wrapper_stages: dict[str, object] | None = None
     capture_safe_wrapper: dict[str, object] | None = None
+    capture_safe_direct_q: dict[str, object] | None = None
     if include_wrapper:
         live_q = q[:requested_rows]
         live_indices = indices[:requested_rows]
@@ -651,6 +653,136 @@ def _bench_case(
                 "lse_max_abs_ref": capture_lse_max_abs,
                 "correct": capture_cos_ref >= 0.999 and capture_lse_max_abs <= 0.02,
             }
+        if include_capture_safe_direct_q and rows == requested_rows:
+            live_q_4d = live_q.contiguous()
+            live_q_direct = live_q_4d[:, 0]
+            live_indices_2d = live_indices.reshape(requested_rows, -1).contiguous()
+            live_active_1d = live_active.reshape(-1).contiguous()
+            live_extra_indices_2d = (
+                None
+                if live_extra_indices is None
+                else live_extra_indices.reshape(requested_rows, -1).contiguous()
+            )
+            live_extra_active_1d = (
+                None
+                if live_extra_active is None
+                else live_extra_active.reshape(-1).contiguous()
+            )
+
+            page_ws = torch.zeros((rows, width), dtype=torch.int32, device=q.device)
+            active_ws = torch.zeros((rows,), dtype=torch.int32, device=q.device)
+            groups = rows // 4
+            union_ws = (
+                torch.empty((groups, 4 * width), dtype=torch.int32, device=q.device),
+                torch.empty((groups, 4 * width), dtype=torch.int32, device=q.device),
+                torch.empty((groups,), dtype=torch.int32, device=q.device),
+            )
+            extra_page_ws = None
+            extra_active_ws = None
+            extra_union_ws = None
+            if extra_cache is not None:
+                if live_extra_indices_2d is None or live_extra_active_1d is None:
+                    raise ValueError("extra live tensors are required for direct-q wrapper")
+                extra_width = int(live_extra_indices_2d.shape[1])
+                extra_page_ws = torch.zeros((rows, extra_width), dtype=torch.int32, device=q.device)
+                extra_active_ws = torch.zeros((rows,), dtype=torch.int32, device=q.device)
+                extra_union_ws = (
+                    torch.empty((groups, 4 * extra_width), dtype=torch.int32, device=q.device),
+                    torch.empty((groups, 4 * extra_width), dtype=torch.int32, device=q.device),
+                    torch.empty((groups,), dtype=torch.int32, device=q.device),
+                )
+            direct_out = torch.empty((rows, heads, DSV4_V_HEAD_DIM), dtype=q.dtype, device=q.device)
+            direct_lse_log2 = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+            direct_lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+            sink_scratch = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+            sink_scale = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+            sink_scale_cast = torch.empty((rows, heads), dtype=direct_out.dtype, device=q.device)
+            sink_f32 = sink[:heads].to(torch.float32).reshape(1, heads).contiguous()
+
+            def _copy_metadata_to_workspace() -> None:
+                page_ws.copy_(live_indices_2d)
+                active_ws.copy_(live_active_1d)
+                if extra_page_ws is not None and extra_active_ws is not None:
+                    assert live_extra_indices_2d is not None
+                    assert live_extra_active_1d is not None
+                    extra_page_ws.copy_(live_extra_indices_2d)
+                    extra_active_ws.copy_(live_extra_active_1d)
+
+            def _run_capture_safe_direct_q() -> tuple[torch.Tensor, torch.Tensor]:
+                _copy_metadata_to_workspace()
+                build_sparse_mla_prefill_rows4_union_tables_cuda_into(
+                    page_table_1=page_ws,
+                    active_token_counts=active_ws,
+                    union_indices=union_ws[0],
+                    union_masks=union_ws[1],
+                    union_counts=union_ws[2],
+                )
+                if extra_cache is None:
+                    run_sparse_mla_prefill_rows4_heads16_union_kernel(
+                        q_all=live_q_direct,
+                        kv_cache=cache,
+                        union_indices=union_ws[0],
+                        union_masks=union_ws[1],
+                        union_counts=union_ws[2],
+                        sm_scale=sm_scale,
+                        output=direct_out,
+                        lse_output=direct_lse_log2,
+                    )
+                else:
+                    if extra_page_ws is None or extra_active_ws is None or extra_union_ws is None:
+                        raise ValueError("extra workspaces are required")
+                    build_sparse_mla_prefill_rows4_union_tables_cuda_into(
+                        page_table_1=extra_page_ws,
+                        active_token_counts=extra_active_ws,
+                        union_indices=extra_union_ws[0],
+                        union_masks=extra_union_ws[1],
+                        union_counts=extra_union_ws[2],
+                    )
+                    run_sparse_mla_prefill_rows4_heads16_two_tier_union_kernel(
+                        q_all=live_q_direct,
+                        kv_cache=cache,
+                        union_indices=union_ws[0],
+                        union_masks=union_ws[1],
+                        union_counts=union_ws[2],
+                        extra_kv_cache=extra_cache,
+                        extra_union_indices=extra_union_ws[0],
+                        extra_union_masks=extra_union_ws[1],
+                        extra_union_counts=extra_union_ws[2],
+                        sm_scale=sm_scale,
+                        output=direct_out,
+                        lse_output=direct_lse_log2,
+                    )
+                torch.mul(direct_lse_log2, _LN2, out=direct_lse)
+                return _apply_attn_sink_into(
+                    output=direct_out,
+                    lse=direct_lse,
+                    sink_f32=sink_f32,
+                    scratch=sink_scratch,
+                    scale=sink_scale,
+                    scale_cast=sink_scale_cast,
+                )
+
+            direct_out_check, direct_lse_check = _run_capture_safe_direct_q()
+            torch.cuda.synchronize()
+            direct_cos_ref = _cosine(direct_out_check, wrapper_expected)
+            direct_lse_max_abs = float(
+                (direct_lse_check - wrapper_expected_lse).abs().max().item()
+            )
+            direct_timing = _graph_bench(
+                _run_capture_safe_direct_q,
+                warmup=warmup,
+                iters=iters,
+                calls_per_iter=calls_per_graph,
+            )
+            capture_safe_direct_q = {
+                **direct_timing,
+                "graph": True,
+                "sink": True,
+                "aligned_only": True,
+                "out_cos_ref": direct_cos_ref,
+                "lse_max_abs_ref": direct_lse_max_abs,
+                "correct": direct_cos_ref >= 0.999 and direct_lse_max_abs <= 0.02,
+            }
 
     bench = _graph_bench if graph else _event_bench
     v1_timing = bench(
@@ -725,6 +857,7 @@ def _bench_case(
         "wrapper": wrapper,
         "wrapper_stages": wrapper_stages,
         "capture_safe_wrapper": capture_safe_wrapper,
+        "capture_safe_direct_q": capture_safe_direct_q,
     }
 
 
@@ -754,6 +887,14 @@ def main() -> None:
         "--include-capture-safe-wrapper",
         action="store_true",
         help="With --include-wrapper, capture table build + rows4 kernel + sink using preallocated buffers.",
+    )
+    parser.add_argument(
+        "--include-capture-safe-direct-q",
+        action="store_true",
+        help=(
+            "With --include-wrapper, capture an aligned rows4 path that uses "
+            "the live q[:,0] tensor directly instead of copying q into workspace."
+        ),
     )
     parser.add_argument("--seed", type=int, default=1701)
     parser.add_argument("--output-json", type=Path)
@@ -805,9 +946,11 @@ def main() -> None:
                     args.include_wrapper
                     or args.include_wrapper_stages
                     or args.include_capture_safe_wrapper
+                    or args.include_capture_safe_direct_q
                 ),
                 include_wrapper_stages=args.include_wrapper_stages,
                 include_capture_safe_wrapper=args.include_capture_safe_wrapper,
+                include_capture_safe_direct_q=args.include_capture_safe_direct_q,
                 seed=args.seed + row_idx + mode_idx * 1000,
             )
             results.append(result)
@@ -846,6 +989,7 @@ def main() -> None:
         "include_wrapper": args.include_wrapper or args.include_wrapper_stages,
         "include_wrapper_stages": args.include_wrapper_stages,
         "include_capture_safe_wrapper": args.include_capture_safe_wrapper,
+        "include_capture_safe_direct_q": args.include_capture_safe_direct_q,
         "results": results,
     }
     if args.output_json:
@@ -869,7 +1013,11 @@ def main() -> None:
                 "capture_safe_wrapper_median_us\t"
                 "capture_safe_wrapper_correct\t"
                 "capture_safe_wrapper_lse_max_abs_ref\t"
-                "capture_safe_wrapper_out_cos_ref\n"
+                "capture_safe_wrapper_out_cos_ref\t"
+                "capture_safe_direct_q_median_us\t"
+                "capture_safe_direct_q_correct\t"
+                "capture_safe_direct_q_lse_max_abs_ref\t"
+                "capture_safe_direct_q_out_cos_ref\n"
             )
             for result in results:
                 b12x = result["b12x_rows4"]
@@ -877,6 +1025,7 @@ def main() -> None:
                 wrapper = result.get("wrapper")
                 wrapper_stages = result.get("wrapper_stages")
                 capture_safe_wrapper = result.get("capture_safe_wrapper")
+                capture_safe_direct_q = result.get("capture_safe_direct_q")
                 if isinstance(wrapper, dict):
                     wrapper_median = f"{wrapper['median_us']:.6f}"
                     wrapper_speedup = f"{wrapper['speedup_vs_v1_graph_median']:.6f}"
@@ -910,6 +1059,16 @@ def main() -> None:
                     capture_safe_correct = ""
                     capture_safe_lse = ""
                     capture_safe_cos = ""
+                if isinstance(capture_safe_direct_q, dict):
+                    direct_q_median = f"{capture_safe_direct_q['median_us']:.6f}"
+                    direct_q_correct = str(int(bool(capture_safe_direct_q["correct"])))
+                    direct_q_lse = f"{capture_safe_direct_q['lse_max_abs_ref']:.9f}"
+                    direct_q_cos = f"{capture_safe_direct_q['out_cos_ref']:.9f}"
+                else:
+                    direct_q_median = ""
+                    direct_q_correct = ""
+                    direct_q_lse = ""
+                    direct_q_cos = ""
                 f.write(
                     f"{result['requested_rows']}\t{result['rows']}\t"
                     f"{result['extra_mode']}\t{int(bool(result['graph']))}\t"
@@ -927,7 +1086,9 @@ def main() -> None:
                     f"{stage_reshape_pad}\t{stage_union_build}\t"
                     f"{stage_kernel_sink}\t"
                     f"{capture_safe_median}\t{capture_safe_correct}\t"
-                    f"{capture_safe_lse}\t{capture_safe_cos}\n"
+                    f"{capture_safe_lse}\t{capture_safe_cos}\t"
+                    f"{direct_q_median}\t{direct_q_correct}\t"
+                    f"{direct_q_lse}\t{direct_q_cos}\n"
                 )
 
 
