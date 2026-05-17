@@ -1,0 +1,317 @@
+from __future__ import annotations
+
+import importlib
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from .dsv4_rows4_test_utils import (
+    case_to_sglang_indices,
+    make_dsv4_rows4_case,
+    skip_if_known_rows4_compile_failure,
+)
+from .helpers import require_sm120
+
+
+_SGLANG_PYTHON_ROOT = Path(
+    os.environ.get(
+        "B12X_SGLANG_PYTHON_ROOT",
+        Path(__file__).resolve().parents[2] / "sglang" / "python",
+    )
+)
+
+
+def _import_sglang_dsv4_backend():
+    if not _SGLANG_PYTHON_ROOT.exists():
+        pytest.skip(f"sglang sources not found at {_SGLANG_PYTHON_ROOT}")
+    root = str(_SGLANG_PYTHON_ROOT)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    for name, module in list(sys.modules.items()):
+        if name == "sglang" or name.startswith("sglang."):
+            module_file = getattr(module, "__file__", "") or ""
+            if module_file and not module_file.startswith(root):
+                sys.modules.pop(name, None)
+    try:
+        return importlib.import_module("sglang.srt.layers.attention.deepseek_v4_backend")
+    except Exception as exc:  # pragma: no cover - environment-dependent import path
+        pytest.skip(f"unable to import sglang DeepSeek V4 backend: {exc}")
+
+
+class _FakeCudaTensor:
+    def __init__(
+        self,
+        shape: tuple[int, ...],
+        *,
+        ndim: int | None = None,
+        dtype: torch.dtype = torch.int32,
+        contiguous: bool = True,
+        sliced: "_FakeCudaTensor | None" = None,
+    ) -> None:
+        self.shape = shape
+        self.ndim = len(shape) if ndim is None else ndim
+        self.dtype = dtype
+        self.is_cuda = True
+        self._contiguous = contiguous
+        self._sliced = sliced
+
+    def is_contiguous(self) -> bool:
+        return self._contiguous
+
+    def __getitem__(self, key):
+        del key
+        if self._sliced is not None:
+            return self._sliced
+        if self.ndim == 3:
+            return _FakeCudaTensor((self.shape[0], self.shape[2]), contiguous=self._contiguous)
+        return self
+
+
+def _make_backend(module):
+    backend = object.__new__(module.DeepseekV4AttnBackend)
+    backend.softmax_scale = 512**-0.5
+    backend._rows4_prefill_workspace = {}
+    return backend
+
+
+def _forward_batch(module, mode=None, rows: int = 4):
+    return SimpleNamespace(
+        forward_mode=module.ForwardMode.EXTEND if mode is None else mode,
+        extend_num_tokens=rows,
+    )
+
+
+def _clear_routes(module) -> None:
+    with module._B12X_DSV4_PREFILL_ROWS4_TRACE_LOCK:
+        module._B12X_DSV4_PREFILL_ROWS4_ROUTE_COUNTS.clear()
+
+
+def _routes(module) -> dict[str, int]:
+    return module.get_b12x_dsv4_mla_debug_counters()["prefill_rows4_routes"]
+
+
+def _base_call_kwargs(module, *, rows: int = 4, heads: int = 64) -> dict[str, object]:
+    page_2d = _FakeCudaTensor((rows, 128), contiguous=True)
+    indices = _FakeCudaTensor((rows, 1, 128), contiguous=True, sliced=page_2d)
+    active = _FakeCudaTensor((rows,), ndim=1, contiguous=True)
+    return {
+        "q": torch.zeros((rows, 1, heads, 512), dtype=torch.bfloat16),
+        "swa_k_cache": torch.empty((1,), dtype=torch.uint8),
+        "swa_page_indices": indices,
+        "swa_topk_lengths": active,
+        "attn_sink": torch.zeros((heads,), dtype=torch.float32),
+        "compress_ratio": 0,
+        "forward_batch": _forward_batch(module, rows=rows),
+        "extra_k_cache": None,
+        "extra_indices": None,
+        "extra_topk_lengths": None,
+    }
+
+
+def test_rows4_prefill_kernel_rows_uses_1024_bucket() -> None:
+    module = _import_sglang_dsv4_backend()
+
+    assert module._rows4_prefill_kernel_rows(1) == 4
+    assert module._rows4_prefill_kernel_rows(4) == 4
+    assert module._rows4_prefill_kernel_rows(1024) == 1024
+    assert module._rows4_prefill_kernel_rows(1028) == 2048
+    assert module._rows4_prefill_kernel_rows(1038) == 2048
+
+
+def test_rows4_prefill_disabled_returns_none_without_route_counter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _import_sglang_dsv4_backend()
+    _clear_routes(module)
+    monkeypatch.delenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", raising=False)
+    backend = _make_backend(module)
+
+    assert backend._try_run_b12x_rows4_prefill_direct(**_base_call_kwargs(module)) is None
+    assert _routes(module) == {}
+
+
+def test_rows4_prefill_records_shape_and_dtype_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+    backend = _make_backend(module)
+
+    _clear_routes(module)
+    kwargs = _base_call_kwargs(module, rows=1)
+    kwargs["q"] = torch.zeros((1, 1, 63, 512), dtype=torch.bfloat16)
+    assert backend._try_run_b12x_rows4_prefill_direct(**kwargs) is None
+    assert _routes(module) == {"fallback_shape": 1}
+
+    _clear_routes(module)
+    kwargs = _base_call_kwargs(module, rows=1)
+    kwargs["swa_page_indices"] = torch.zeros((1, 1, 128), dtype=torch.int64)
+    kwargs["swa_topk_lengths"] = torch.ones((1,), dtype=torch.int32)
+    assert backend._try_run_b12x_rows4_prefill_direct(**kwargs) is None
+    assert _routes(module) == {"fallback_main_indices_dtype": 1}
+
+    _clear_routes(module)
+    kwargs = _base_call_kwargs(module, rows=1, heads=16)
+    kwargs["attn_sink"] = torch.zeros((15,), dtype=torch.float32)
+    assert backend._try_run_b12x_rows4_prefill_direct(**kwargs) is None
+    assert _routes(module) == {"fallback_shape": 1}
+
+
+def test_rows4_prefill_records_metadata_and_extra_tier_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+    backend = _make_backend(module)
+
+    _clear_routes(module)
+    page_2d = _FakeCudaTensor((4, 128), contiguous=False)
+    kwargs = _base_call_kwargs(module)
+    kwargs["swa_page_indices"] = _FakeCudaTensor((4, 1, 128), sliced=page_2d)
+    assert backend._try_run_b12x_rows4_prefill_direct(**kwargs) is None
+    assert _routes(module) == {"fallback_main_noncontiguous": 1}
+
+    _clear_routes(module)
+    kwargs = _base_call_kwargs(module)
+    kwargs["compress_ratio"] = 4
+    monkeypatch.delenv("B12X_MLA_DECODE_CUTE_ALLOW_EXTRA", raising=False)
+    assert backend._try_run_b12x_rows4_prefill_direct(**kwargs) is None
+    assert _routes(module) == {"fallback_extra_disabled": 1}
+
+    _clear_routes(module)
+    kwargs = _base_call_kwargs(module)
+    kwargs["compress_ratio"] = 4
+    monkeypatch.setenv("B12X_MLA_DECODE_CUTE_ALLOW_EXTRA", "1")
+    assert backend._try_run_b12x_rows4_prefill_direct(**kwargs) is None
+    assert _routes(module) == {"fallback_extra_missing": 1}
+
+
+def test_rows4_prefill_records_capture_workspace_miss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+    _clear_routes(module)
+    backend = _make_backend(module)
+    backend._get_rows4_prefill_workspace = lambda **_kwargs: None
+    monkeypatch.setattr(module, "_b12x_dsv4_mla_capturing", lambda: True)
+
+    assert backend._try_run_b12x_rows4_prefill_direct(**_base_call_kwargs(module)) is None
+    assert _routes(module) == {"fallback_workspace_capture_miss": 1}
+
+
+@pytest.mark.parametrize(
+    "mode_name",
+    ["TARGET_VERIFY", "DRAFT_EXTEND", "DRAFT_EXTEND_V2"],
+)
+def test_rows4_prefill_does_not_route_speculative_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    mode_name: str,
+) -> None:
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+    _clear_routes(module)
+    backend = _make_backend(module)
+    kwargs = _base_call_kwargs(module)
+    kwargs["forward_batch"] = _forward_batch(module, mode=getattr(module.ForwardMode, mode_name))
+
+    assert backend._try_run_b12x_rows4_prefill_direct(**kwargs) is None
+    assert _routes(module) == {}
+
+
+@pytest.mark.parametrize(
+    ("rows", "compress_ratio", "expected_q_route"),
+    [(4, 0, "rows4_direct_q_cr0"), (5, 4, "rows4_q_ws_cr4"), (5, 128, "rows4_q_ws_cr128")],
+)
+def test_rows4_prefill_extend_routes_on_sm120(
+    monkeypatch: pytest.MonkeyPatch,
+    rows: int,
+    compress_ratio: int,
+    expected_q_route: str,
+) -> None:
+    device = require_sm120()
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION", "1")
+    if compress_ratio != 0:
+        monkeypatch.setenv("B12X_MLA_DECODE_CUTE_ALLOW_EXTRA", "1")
+    _clear_routes(module)
+    backend = _make_backend(module)
+    case = make_dsv4_rows4_case(
+        rows=rows,
+        width=128,
+        compress_ratio=compress_ratio,
+        seed=20260517 + rows + compress_ratio,
+        device=device,
+    )
+    metadata = case_to_sglang_indices(case)
+
+    try:
+        out = backend._try_run_b12x_rows4_prefill_direct(
+            q=case["q"],
+            swa_k_cache=case["cache"],
+            swa_page_indices=metadata["swa_page_indices"],
+            swa_topk_lengths=metadata["swa_topk_lengths"],
+            attn_sink=case["sink"],
+            compress_ratio=compress_ratio,
+            forward_batch=_forward_batch(module, rows=rows),
+            extra_k_cache=case.get("extra_cache"),
+            extra_indices=metadata["extra_indices"],
+            extra_topk_lengths=metadata["extra_topk_lengths"],
+        )
+    except Exception as exc:
+        skip_if_known_rows4_compile_failure(exc)
+    torch.cuda.synchronize(device)
+
+    assert out is not None
+    assert out.shape == (rows, 64, 512)
+    routes = _routes(module)
+    assert routes[f"rows4_kernel_cr{compress_ratio}"] == 1
+    assert routes[expected_q_route] == 1
+
+
+def test_rows4_prefill_routes_local_heads_on_sm120(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = require_sm120()
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION", "1")
+    monkeypatch.setenv("B12X_MLA_DECODE_CUTE_ALLOW_EXTRA", "1")
+    _clear_routes(module)
+    backend = _make_backend(module)
+    case = make_dsv4_rows4_case(
+        rows=4,
+        width=128,
+        compress_ratio=4,
+        seed=20260518,
+        device=device,
+    )
+    metadata = case_to_sglang_indices(case)
+
+    try:
+        out = backend._try_run_b12x_rows4_prefill_direct(
+            q=case["q"][:, :, 16:32, :],
+            swa_k_cache=case["cache"],
+            swa_page_indices=metadata["swa_page_indices"],
+            swa_topk_lengths=metadata["swa_topk_lengths"],
+            attn_sink=case["sink"][16:32],
+            compress_ratio=4,
+            forward_batch=_forward_batch(module, rows=4),
+            extra_k_cache=case["extra_cache"],
+            extra_indices=metadata["extra_indices"],
+            extra_topk_lengths=metadata["extra_topk_lengths"],
+        )
+    except Exception as exc:
+        skip_if_known_rows4_compile_failure(exc)
+    torch.cuda.synchronize(device)
+
+    assert out is not None
+    assert out.shape == (4, 16, 512)
+    routes = _routes(module)
+    assert routes["rows4_kernel_cr4"] == 1
+    assert routes["rows4_q_ws_cr4"] == 1

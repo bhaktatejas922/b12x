@@ -43,6 +43,7 @@ _ENV_ENABLE_PRIMARY = "B12X_MLA_DSV4_CUTE"
 _ENV_ENABLE = "B12X_MLA_DECODE_CUTE"
 _ENV_PREFILL_ROWS4_UNION = "B12X_MLA_DSV4_PREFILL_ROWS4_UNION"
 _ENV_PREFILL_ROWS4_DIRECT = "B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT"
+_ENV_PREFILL_MULTIQ4_UNION = "B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION"
 _ENV_DRYRUN = "B12X_MLA_DECODE_CUTE_DRYRUN"
 _ENV_DRYRUN_MAX_LOGS = "B12X_MLA_DECODE_CUTE_DRYRUN_MAX_LOGS"
 _ENV_ANALYZE_INDICES = "B12X_MLA_DSV4_ANALYZE_INDICES"
@@ -67,6 +68,8 @@ _ENV_CUDA_GRAPH_BS = "CUDA_GRAPH_BS"
 _ENV_CUDA_GRAPH_MAX_BS = "CUDA_GRAPH_MAX_BS"
 _ENV_MAX_RUNNING_REQUESTS = "MAX_RUNNING_REQUESTS"
 _ENV_SPECULATIVE_NUM_DRAFT_TOKENS = "SPECULATIVE_NUM_DRAFT_TOKENS"
+_ENV_SPECULATIVE_NUM_STEPS = "SPECULATIVE_NUM_STEPS"
+_ENV_ENABLE_SPECULATIVE = "ENABLE_SPECULATIVE"
 
 _DSV4_NOPE_DIM = 448
 _DSV4_ROPE_DIM = 64
@@ -143,6 +146,27 @@ def _prefill_rows4_union_enabled() -> bool:
 
 def _prefill_rows4_direct_enabled() -> bool:
     return os.environ.get(_ENV_PREFILL_ROWS4_DIRECT, "0") in ("1", "true", "yes", "on")
+
+
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _prepare_prefill_rows4_union_runtime() -> None:
+    """Normalize the internal rows4 kernel switch for the public integration flag."""
+
+    if not (_prefill_rows4_union_enabled() or _prefill_rows4_direct_enabled()):
+        return
+    raw = os.environ.get(_ENV_PREFILL_MULTIQ4_UNION)
+    if raw is None or raw.strip() == "":
+        os.environ[_ENV_PREFILL_MULTIQ4_UNION] = "1"
+        return
+    if not _truthy_env(_ENV_PREFILL_MULTIQ4_UNION):
+        raise ValueError(
+            f"{_ENV_PREFILL_ROWS4_UNION}=1 or {_ENV_PREFILL_ROWS4_DIRECT}=1 "
+            f"requires {_ENV_PREFILL_MULTIQ4_UNION}=1; "
+            f"unset {_ENV_PREFILL_MULTIQ4_UNION} or set it to 1."
+        )
 
 
 def _verbose() -> bool:
@@ -296,13 +320,34 @@ def _default_cuda_graph_bs() -> tuple[int, ...]:
 def _default_prewarm_rows() -> str:
     max_rows = _max_rows()
     draft_tokens = max(1, _env_int(_ENV_SPECULATIVE_NUM_DRAFT_TOKENS, 4))
+    draft_extend_tokens = max(1, _env_int(_ENV_SPECULATIVE_NUM_STEPS, 3) + 1)
+    enable_speculative = os.environ.get(_ENV_ENABLE_SPECULATIVE, "1").strip().lower()
+    speculative_enabled = enable_speculative not in ("0", "false", "no", "off")
+    include_decode_rows = (
+        not speculative_enabled
+        or os.environ.get("B12X_MLA_DSV4_ALLOW_DRAFT_DECODE", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    include_target_verify_rows = (
+        speculative_enabled
+        and os.environ.get("B12X_MLA_DSV4_ALLOW_TARGET_VERIFY", "1").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    include_draft_extend_rows = (
+        speculative_enabled
+        and os.environ.get("B12X_MLA_DSV4_ALLOW_DRAFT_EXTEND", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
     rows: list[int] = []
     for bs in _default_cuda_graph_bs():
-        if bs <= max_rows:
+        if include_decode_rows and bs <= max_rows:
             rows.append(bs)
         verify_rows = bs * draft_tokens
-        if verify_rows <= max_rows:
+        if include_target_verify_rows and verify_rows <= max_rows:
             rows.append(verify_rows)
+        draft_extend_rows = bs * draft_extend_tokens
+        if include_draft_extend_rows and draft_extend_rows <= max_rows:
+            rows.append(draft_extend_rows)
     return ",".join(str(row) for row in dict.fromkeys(sorted(rows)))
 
 
@@ -401,19 +446,35 @@ def _rows4_bucket_for(padded_rows: int) -> int:
     return padded_rows
 
 
-def _prewarm_specs() -> tuple[tuple[int, int], ...]:
+def _decode_prewarm_specs() -> tuple[tuple[int, int], ...]:
     specs: list[tuple[int, int]] = []
     decode_heads = _parse_positive_int_list(_ENV_PREWARM_HEADS, "64", max_value=64)
     for heads in decode_heads:
         if heads not in (16, 64):
             raise ValueError(f"{_ENV_PREWARM_HEADS} supports only 16 or 64 heads, got {heads}")
         specs.extend((rows, heads) for rows in _prewarm_rows())
+    return tuple(dict.fromkeys(specs))
+
+
+def _prefill_prewarm_specs() -> tuple[tuple[int, int], ...]:
+    specs: list[tuple[int, int]] = []
 
     prefill_rows = _prefill_prewarm_rows()
     if prefill_rows:
         for heads in _prefill_prewarm_heads():
             specs.extend((rows, heads) for rows in prefill_rows)
     return tuple(dict.fromkeys(specs))
+
+
+def _prewarm_specs() -> tuple[tuple[int, int], ...]:
+    """Compatibility alias for the decode sparse-MLA prewarm contract.
+
+    Rows4 prefill kernels have their own workspace and launch contract. Mixing
+    their large token buckets into decode sparse-MLA prewarm compiles the wrong
+    kernels on the graph-capture startup path.
+    """
+
+    return _decode_prewarm_specs()
 
 
 def _prewarm_page_count(env_name: str, default: int) -> int:
@@ -925,6 +986,8 @@ def _run_dsv4_sparse_mla_prefill_rows4_workspace(
     extra_topk_length: torch.Tensor | None = None,
     capturing: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    _prepare_prefill_rows4_union_runtime()
+
     from b12x.attention.mla.kernel_dsv4_prefill import (
         run_sparse_mla_prefill_rows4_heads16_two_tier_union_kernel,
         run_sparse_mla_prefill_rows4_heads16_union_kernel,
@@ -1093,8 +1156,17 @@ def _prewarm_dsv4_sparse_mla_decode() -> None:
         device=device,
     )
 
+    decode_specs = _decode_prewarm_specs()
+    prefill_specs = _prefill_prewarm_specs()
+    if _verbose():
+        logger.info(
+            "b12x DSv4 cuteDSL sparse MLA prewarm specs: decode=%s rows4_prefill=%s",
+            decode_specs,
+            prefill_specs,
+        )
+
     if _decode_enabled():
-        for rows, heads in _prewarm_specs():
+        for rows, heads in decode_specs:
             sink = torch.zeros((heads,), dtype=torch.float32, device=device)
             q = torch.zeros(
                 (rows, 1, heads, _DSV4_HEAD_DIM), dtype=torch.bfloat16, device=device
@@ -1134,7 +1206,7 @@ def _prewarm_dsv4_sparse_mla_decode() -> None:
                 physical_stride=extra_physical_stride,
                 device=device,
             )
-            for rows, heads in _prewarm_specs():
+            for rows, heads in decode_specs:
                 sink = torch.zeros((heads,), dtype=torch.float32, device=device)
                 q = torch.zeros(
                     (rows, 1, heads, _DSV4_HEAD_DIM),
@@ -1172,48 +1244,44 @@ def _prewarm_dsv4_sparse_mla_decode() -> None:
             del extra_cache
 
     if _prefill_rows4_union_enabled() or _prefill_rows4_direct_enabled():
-        prefill_rows = _prefill_prewarm_rows()
-        prefill_heads = _prefill_prewarm_heads() if prefill_rows else ()
-        for heads in prefill_heads:
-            for rows in prefill_rows:
-                sink = torch.zeros((heads,), dtype=torch.float32, device=device)
-                q = torch.zeros(
-                    (rows, 1, heads, _DSV4_HEAD_DIM),
-                    dtype=torch.bfloat16,
-                    device=device,
+        _prepare_prefill_rows4_union_runtime()
+        for rows, heads in prefill_specs:
+            sink = torch.zeros((heads,), dtype=torch.float32, device=device)
+            q = torch.zeros(
+                (rows, 1, heads, _DSV4_HEAD_DIM),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            main_idx = torch.zeros(
+                (rows, _ROWS4_PREFILL_MAIN_WIDTH), dtype=torch.int32, device=device
+            )
+            main_len = torch.full(
+                (rows,), _ROWS4_PREFILL_MAIN_WIDTH, dtype=torch.int32, device=device
+            )
+            with _prewarm_interprocess_lock(device_index, f"rows4-main-r{rows}-h{heads}"):
+                result = _run_dsv4_sparse_mla_prefill_rows4_workspace(
+                    q=q,
+                    k_cache=main_cache,
+                    indices=main_idx,
+                    topk_length=main_len,
+                    attn_sink=sink,
+                    sm_scale=sm_scale,
+                    v_head_dim=_DSV4_V_HEAD_DIM,
+                    capturing=False,
                 )
-                main_idx = torch.zeros(
-                    (rows, _ROWS4_PREFILL_MAIN_WIDTH), dtype=torch.int32, device=device
-                )
-                main_len = torch.full(
-                    (rows,), _ROWS4_PREFILL_MAIN_WIDTH, dtype=torch.int32, device=device
-                )
-                with _prewarm_interprocess_lock(
-                    device_index, f"rows4-main-r{rows}-h{heads}"
-                ):
-                    result = _run_dsv4_sparse_mla_prefill_rows4_workspace(
-                        q=q,
-                        k_cache=main_cache,
-                        indices=main_idx,
-                        topk_length=main_len,
-                        attn_sink=sink,
-                        sm_scale=sm_scale,
-                        v_head_dim=_DSV4_V_HEAD_DIM,
-                        capturing=False,
+                torch.cuda.synchronize()
+                if result is None:
+                    raise RuntimeError(
+                        "DSv4 rows4 prefill main-tier prewarm failed "
+                        f"for rows={rows}, heads={heads}"
                     )
-                    torch.cuda.synchronize()
-                    if result is None:
-                        raise RuntimeError(
-                            "DSv4 rows4 prefill main-tier prewarm failed "
-                            f"for rows={rows}, heads={heads}"
-                        )
-                    out, lse = result
-                    if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
-                        raise RuntimeError(
-                            "DSv4 rows4 prefill main-tier prewarm produced non-finite "
-                            f"output for rows={rows}, heads={heads}"
-                        )
-                del q, main_idx, main_len, out, lse, sink
+                out, lse = result
+                if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
+                    raise RuntimeError(
+                        "DSv4 rows4 prefill main-tier prewarm produced non-finite "
+                        f"output for rows={rows}, heads={heads}"
+                    )
+            del q, main_idx, main_len, out, lse, sink
 
         if _allow_extra_tier():
             extra_pages = _prewarm_page_count(_ENV_PREWARM_EXTRA_PAGES, 5071)
@@ -1227,64 +1295,63 @@ def _prewarm_dsv4_sparse_mla_decode() -> None:
                     physical_stride=extra_physical_stride,
                     device=device,
                 )
-                for heads in prefill_heads:
-                    for rows in prefill_rows:
-                        sink = torch.zeros((heads,), dtype=torch.float32, device=device)
-                        q = torch.zeros(
-                            (rows, 1, heads, _DSV4_HEAD_DIM),
-                            dtype=torch.bfloat16,
-                            device=device,
+                for rows, heads in prefill_specs:
+                    sink = torch.zeros((heads,), dtype=torch.float32, device=device)
+                    q = torch.zeros(
+                        (rows, 1, heads, _DSV4_HEAD_DIM),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                    main_idx = torch.zeros(
+                        (rows, _ROWS4_PREFILL_MAIN_WIDTH),
+                        dtype=torch.int32,
+                        device=device,
+                    )
+                    main_len = torch.full(
+                        (rows,),
+                        _ROWS4_PREFILL_MAIN_WIDTH,
+                        dtype=torch.int32,
+                        device=device,
+                    )
+                    extra_idx = torch.zeros(
+                        (rows, extra_width), dtype=torch.int32, device=device
+                    )
+                    extra_len = torch.full(
+                        (rows,), extra_width, dtype=torch.int32, device=device
+                    )
+                    lock_key = (
+                        f"rows4-extra-pb{extra_page_block}-w{extra_width}"
+                        f"-r{rows}-h{heads}"
+                    )
+                    with _prewarm_interprocess_lock(device_index, lock_key):
+                        result = _run_dsv4_sparse_mla_prefill_rows4_workspace(
+                            q=q,
+                            k_cache=main_cache,
+                            indices=main_idx,
+                            topk_length=main_len,
+                            attn_sink=sink,
+                            sm_scale=sm_scale,
+                            v_head_dim=_DSV4_V_HEAD_DIM,
+                            extra_k_cache=extra_cache,
+                            extra_indices=extra_idx,
+                            extra_topk_length=extra_len,
+                            capturing=False,
                         )
-                        main_idx = torch.zeros(
-                            (rows, _ROWS4_PREFILL_MAIN_WIDTH),
-                            dtype=torch.int32,
-                            device=device,
-                        )
-                        main_len = torch.full(
-                            (rows,),
-                            _ROWS4_PREFILL_MAIN_WIDTH,
-                            dtype=torch.int32,
-                            device=device,
-                        )
-                        extra_idx = torch.zeros(
-                            (rows, extra_width), dtype=torch.int32, device=device
-                        )
-                        extra_len = torch.full(
-                            (rows,), extra_width, dtype=torch.int32, device=device
-                        )
-                        lock_key = (
-                            f"rows4-extra-pb{extra_page_block}-w{extra_width}"
-                            f"-r{rows}-h{heads}"
-                        )
-                        with _prewarm_interprocess_lock(device_index, lock_key):
-                            result = _run_dsv4_sparse_mla_prefill_rows4_workspace(
-                                q=q,
-                                k_cache=main_cache,
-                                indices=main_idx,
-                                topk_length=main_len,
-                                attn_sink=sink,
-                                sm_scale=sm_scale,
-                                v_head_dim=_DSV4_V_HEAD_DIM,
-                                extra_k_cache=extra_cache,
-                                extra_indices=extra_idx,
-                                extra_topk_length=extra_len,
-                                capturing=False,
+                        torch.cuda.synchronize()
+                        if result is None:
+                            raise RuntimeError(
+                                "DSv4 rows4 prefill extra-tier prewarm failed "
+                                f"for rows={rows}, heads={heads}, "
+                                f"extra_width={extra_width}"
                             )
-                            torch.cuda.synchronize()
-                            if result is None:
-                                raise RuntimeError(
-                                    "DSv4 rows4 prefill extra-tier prewarm failed "
-                                    f"for rows={rows}, heads={heads}, "
-                                    f"extra_width={extra_width}"
-                                )
-                            out, lse = result
-                            if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
-                                raise RuntimeError(
-                                    "DSv4 rows4 prefill extra-tier prewarm produced "
-                                    f"non-finite output for rows={rows}, heads={heads}, "
-                                    f"extra_width={extra_width}"
-                                )
-                        del q, main_idx, main_len, extra_idx, extra_len, out, lse, sink
+                        out, lse = result
+                        if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
+                            raise RuntimeError(
+                                "DSv4 rows4 prefill extra-tier prewarm produced "
+                                f"non-finite output for rows={rows}, heads={heads}, "
+                                f"extra_width={extra_width}"
+                            )
+                    del q, main_idx, main_len, extra_idx, extra_len, out, lse, sink
                 del extra_cache
     del main_cache
     torch.cuda.empty_cache()
