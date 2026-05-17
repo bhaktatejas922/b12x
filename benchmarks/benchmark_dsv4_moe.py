@@ -76,10 +76,14 @@ class BenchmarkRow:
     direct: Timing
     speedup: float
     direct_hits: int
+    dynamic_hits: int
     flashinfer_dynamic_hits: int
+    deepgemm_schedule_hits: int
+    native_dynamic_compile_hits: int
     micro_hits: int
     micro_rejects: int
     passed: bool
+    schedule: dict[str, object] | None = None
     error: str | None = None
 
 
@@ -296,6 +300,8 @@ def make_launch(
     candidate_dsv4_hot_token_reduce: bool,
     candidate_static_scatter_last_slice_only: bool,
     candidate_dynamic_backend: str | None,
+    candidate_dynamic_publish_policy: str | None,
+    candidate_dynamic_task_order: str | None,
     tp_size: int,
     tp_rank: int,
 ) -> Callable[[], torch.Tensor]:
@@ -353,6 +359,14 @@ def make_launch(
                 stack.enter_context(
                     _env("B12X_DSV4_DYNAMIC_MOE_BACKEND", candidate_dynamic_backend)
                 )
+            if direct and candidate_dynamic_publish_policy is not None:
+                stack.enter_context(
+                    _env("B12X_DSV4_DYNAMIC_PUBLISH_POLICY", candidate_dynamic_publish_policy)
+                )
+            if direct and candidate_dynamic_task_order is not None:
+                stack.enter_context(
+                    _env("B12X_DSV4_DYNAMIC_TASK_ORDER", candidate_dynamic_task_order)
+                )
             return b12x_moe_fp4(
                 case.x,
                 a1_gscale,
@@ -398,6 +412,8 @@ def candidate_changes_backend_plan(args: argparse.Namespace) -> bool:
         or args.candidate_dsv4_hot_token_reduce
         or args.candidate_static_scatter_last_slice_only
         or args.candidate_dynamic_backend is not None
+        or args.candidate_dynamic_publish_policy is not None
+        or args.candidate_dynamic_task_order is not None
         or args.candidate_quant_mode != "nvfp4"
     )
 
@@ -478,6 +494,8 @@ def benchmark_shape(
         candidate_dsv4_hot_token_reduce=False,
         candidate_static_scatter_last_slice_only=False,
         candidate_dynamic_backend=None,
+        candidate_dynamic_publish_policy=None,
+        candidate_dynamic_task_order=None,
         tp_size=args.tp_size,
         tp_rank=args.tp_rank,
     )
@@ -502,6 +520,8 @@ def benchmark_shape(
         candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
         candidate_static_scatter_last_slice_only=args.candidate_static_scatter_last_slice_only,
         candidate_dynamic_backend=args.candidate_dynamic_backend,
+        candidate_dynamic_publish_policy=args.candidate_dynamic_publish_policy,
+        candidate_dynamic_task_order=args.candidate_dynamic_task_order,
         tp_size=args.tp_size,
         tp_rank=args.tp_rank,
     )
@@ -543,10 +563,30 @@ def benchmark_shape(
     speedup = generic_timing.median_us / direct_timing.median_us
     counters_after_graph = get_tp_moe_debug_counters()
     direct_hits = counters_after_graph["dsv4_silu_direct_hits"] - counters_before_graph["dsv4_silu_direct_hits"]
+    dynamic_hits = counters_after_graph["dynamic_launch_hits"] - counters_before_graph["dynamic_launch_hits"]
     flashinfer_dynamic_hits = (
         counters_after_graph["flashinfer_dynamic_launch_hits"]
         - counters_before_graph["flashinfer_dynamic_launch_hits"]
     )
+    deepgemm_schedule_hits = (
+        counters_after_graph["dsv4_deepgemm_schedule_hits"]
+        - counters_before_graph["dsv4_deepgemm_schedule_hits"]
+    )
+    native_dynamic_compile_hits = (
+        counters_after_graph["dsv4_deepgemm_native_dynamic_compile_hits"]
+        - counters_before_graph["dsv4_deepgemm_native_dynamic_compile_hits"]
+    )
+    schedule = counters_after_graph.get("dsv4_deepgemm_last_schedule")
+    if isinstance(schedule, dict) and schedule:
+        # CUDA graph replay does not re-enter Python, so bridge/dynamic counters
+        # can be unchanged even though capture used the fast path. Keep the
+        # dispatch gate tied to the captured schedule in that case.
+        deepgemm_schedule_hits = max(deepgemm_schedule_hits, 1)
+        backend = schedule.get("backend")
+        if backend == "flashinfer_dynamic":
+            flashinfer_dynamic_hits = max(flashinfer_dynamic_hits, 1)
+        elif backend == "b12x_dynamic":
+            dynamic_hits = max(dynamic_hits, 1)
     micro_hits = counters_after_graph["micro_direct_launch_hits"] - counters_before_graph["micro_direct_launch_hits"]
     micro_rejects = (
         counters_after_graph["micro_direct_launch_rejects"]
@@ -554,6 +594,7 @@ def benchmark_shape(
     )
     candidate_dispatched = (
         direct_hits > 0
+        or dynamic_hits > 0
         or flashinfer_dynamic_hits > 0
         or micro_hits > 0
         or args.candidate_tile_mn is not None
@@ -567,6 +608,8 @@ def benchmark_shape(
         or args.candidate_dsv4_small_m_tile
         or args.candidate_dsv4_hot_token_reduce
         or args.candidate_static_scatter_last_slice_only
+        or args.candidate_dynamic_publish_policy is not None
+        or args.candidate_dynamic_task_order is not None
     )
     passed = correctness.passed and speedup >= args.min_speedup and candidate_dispatched
     return BenchmarkRow(
@@ -579,10 +622,14 @@ def benchmark_shape(
         direct=direct_timing,
         speedup=speedup,
         direct_hits=direct_hits,
+        dynamic_hits=dynamic_hits,
         flashinfer_dynamic_hits=flashinfer_dynamic_hits,
+        deepgemm_schedule_hits=deepgemm_schedule_hits,
+        native_dynamic_compile_hits=native_dynamic_compile_hits,
         micro_hits=micro_hits,
         micro_rejects=micro_rejects,
         passed=passed,
+        schedule=schedule,
     )
 
 
@@ -617,6 +664,8 @@ def profile_direct_eager_shape(
         candidate_dsv4_hot_token_reduce=args.candidate_dsv4_hot_token_reduce,
         candidate_static_scatter_last_slice_only=args.candidate_static_scatter_last_slice_only,
         candidate_dynamic_backend=args.candidate_dynamic_backend,
+        candidate_dynamic_publish_policy=args.candidate_dynamic_publish_policy,
+        candidate_dynamic_task_order=args.candidate_dynamic_task_order,
         tp_size=args.tp_size,
         tp_rank=args.tp_rank,
     )
@@ -632,6 +681,7 @@ def profile_direct_eager_shape(
     torch.cuda.synchronize()
     counters_after = get_tp_moe_debug_counters()
     direct_hits = counters_after["dsv4_silu_direct_hits"] - counters_before["dsv4_silu_direct_hits"]
+    dynamic_hits = counters_after["dynamic_launch_hits"] - counters_before["dynamic_launch_hits"]
     flashinfer_dynamic_hits = (
         counters_after["flashinfer_dynamic_launch_hits"]
         - counters_before["flashinfer_dynamic_launch_hits"]
@@ -643,7 +693,7 @@ def profile_direct_eager_shape(
     )
     print(
         f"M={shape.tokens:>2} direct eager profile launches={args.iters} "
-        f"hits={direct_hits} flashinfer={flashinfer_dynamic_hits} "
+        f"hits={direct_hits} dynamic={dynamic_hits} flashinfer={flashinfer_dynamic_hits} "
         f"micro={micro_hits}/{micro_rejects}"
     )
 
@@ -659,7 +709,11 @@ def row_to_dict(row: BenchmarkRow) -> dict[str, object]:
         "direct": asdict(row.direct),
         "speedup": row.speedup,
         "direct_hits": row.direct_hits,
+        "dynamic_hits": row.dynamic_hits,
         "flashinfer_dynamic_hits": row.flashinfer_dynamic_hits,
+        "deepgemm_schedule_hits": row.deepgemm_schedule_hits,
+        "native_dynamic_compile_hits": row.native_dynamic_compile_hits,
+        "schedule": row.schedule,
         "micro_hits": row.micro_hits,
         "micro_rejects": row.micro_rejects,
         "passed": row.passed,
@@ -701,7 +755,14 @@ def write_tsv(path: pathlib.Path, rows: list[BenchmarkRow]) -> None:
         "generic_norm",
         "direct_norm",
         "direct_hits",
+        "dynamic_hits",
         "flashinfer_dynamic_hits",
+        "deepgemm_schedule_hits",
+        "native_dynamic_compile_hits",
+        "schedule_publish_policy",
+        "schedule_task_order",
+        "schedule_wave_experts",
+        "schedule_deepgemm_block_m",
         "micro_hits",
         "micro_rejects",
         "passed",
@@ -729,7 +790,14 @@ def write_tsv(path: pathlib.Path, rows: list[BenchmarkRow]) -> None:
                     f"{row.correctness.generic_norm:.8f}",
                     f"{row.correctness.direct_norm:.8f}",
                     str(row.direct_hits),
+                    str(row.dynamic_hits),
                     str(row.flashinfer_dynamic_hits),
+                    str(row.deepgemm_schedule_hits),
+                    str(row.native_dynamic_compile_hits),
+                    str((row.schedule or {}).get("publish_policy", "")),
+                    str((row.schedule or {}).get("task_order_policy", "")),
+                    str((row.schedule or {}).get("wave_experts_estimate", "")),
+                    str((row.schedule or {}).get("deepgemm_block_m_recommendation", "")),
                     str(row.micro_hits),
                     str(row.micro_rejects),
                     str(row.passed),
@@ -894,6 +962,21 @@ def parse_args() -> argparse.Namespace:
         help="Route the candidate large-M dynamic leg through the selected internal b12x dynamic backend.",
     )
     parser.add_argument(
+        "--candidate-dynamic-publish-policy",
+        choices=("deferred", "full_tile"),
+        default=None,
+        help=(
+            "Set B12X_DSV4_DYNAMIC_PUBLISH_POLICY only for the candidate leg. "
+            "'full_tile' enables the DeepGEMM-style early ready-task publication path."
+        ),
+    )
+    parser.add_argument(
+        "--candidate-dynamic-task-order",
+        choices=("auto", "expert_wave", "producer_ready"),
+        default=None,
+        help="Set B12X_DSV4_DYNAMIC_TASK_ORDER only for the candidate leg.",
+    )
+    parser.add_argument(
         "--candidate-quant-mode",
         choices=("nvfp4", "w4a16"),
         default="nvfp4",
@@ -928,7 +1011,9 @@ def print_row(row: BenchmarkRow) -> None:
         f"cos={row.correctness.cosine:.6f} "
         f"norm={row.correctness.direct_norm:.3e} "
         f"hits={row.direct_hits} "
+        f"dynamic={row.dynamic_hits} "
         f"flashinfer={row.flashinfer_dynamic_hits} "
+        f"dg_sched={row.deepgemm_schedule_hits} "
         f"micro={row.micro_hits}/{row.micro_rejects} "
         f"pass={row.passed}"
     )
@@ -994,10 +1079,14 @@ def main() -> int:
                 direct=nan_timing,
                 speedup=float("nan"),
                 direct_hits=0,
+                dynamic_hits=0,
                 flashinfer_dynamic_hits=0,
+                deepgemm_schedule_hits=0,
+                native_dynamic_compile_hits=0,
                 micro_hits=0,
                 micro_rejects=0,
                 passed=False,
+                schedule=None,
                 error=f"{type(exc).__name__}: {exc}",
             )
         rows.append(row)

@@ -4146,7 +4146,14 @@ def supports_sparse_mla_prefill_rows4_heads16_union_kernel(
         return False
     if q_all.ndim != 3 or q_all.shape[0] <= 0:
         return False
-    if q_all.shape[1:] != (_PREFILL_HEADS, _MLA_HEAD_DIM):
+    if q_all.shape[2] != _MLA_HEAD_DIM:
+        return False
+    q_heads = int(q_all.shape[1])
+    if (
+        q_heads <= 0
+        or q_heads > _PREFILL_HEADS
+        or q_heads % _PREFILL_MULTI_Q4_HEADS != 0
+    ):
         return False
     if union_indices.dtype != torch.int32 or union_masks.dtype != torch.int32:
         return False
@@ -4996,14 +5003,16 @@ def run_sparse_mla_prefill_rows4_heads16_union_kernel(
         v_head_dim=output.shape[-1],
     ):
         raise ValueError(
-            "DSv4 prefill rows4-heads16 union kernel supports only bf16[rows,64,512] "
+            "DSv4 prefill rows4-heads16 union kernel supports only "
+            "bf16[rows,heads,512] with heads a multiple of 16 up to 64, "
             "with rows covered by padded rows4 union tables, page-major 256-token "
             "KV pages, and B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION=1"
         )
     output_rows = int(union_counts.shape[0]) * _PREFILL_MULTI_Q4_ROWS
     if output.shape != (output_rows, q_all.shape[1], _MLA_HEAD_DIM):
         raise ValueError(
-            f"output must be bf16[{output_rows},64,512], got {tuple(output.shape)}"
+            f"output must be bf16[{output_rows},{q_all.shape[1]},512], "
+            f"got {tuple(output.shape)}"
         )
     if output.dtype != torch.bfloat16 or output.device != q_all.device:
         raise ValueError("output must be bf16 on the same CUDA device as q_all")
@@ -5089,13 +5098,15 @@ def run_sparse_mla_prefill_rows4_heads16_two_tier_union_kernel(
     ):
         raise ValueError(
             "DSv4 prefill rows4-heads16 two-tier union kernel supports only "
-            "bf16[rows,64,512] with rows covered by padded rows4 union tables, "
-            "page-major KV caches, and int32 union tables"
+            "bf16[rows,heads,512] with heads a multiple of 16 up to 64, "
+            "rows covered by padded rows4 union tables, page-major KV caches, "
+            "and int32 union tables"
         )
     output_rows = int(union_counts.shape[0]) * _PREFILL_MULTI_Q4_ROWS
     if output.shape != (output_rows, q_all.shape[1], _MLA_HEAD_DIM):
         raise ValueError(
-            f"output must be bf16[{output_rows},64,512], got {tuple(output.shape)}"
+            f"output must be bf16[{output_rows},{q_all.shape[1]},512], "
+            f"got {tuple(output.shape)}"
         )
     if output.dtype != torch.bfloat16 or output.device != q_all.device:
         raise ValueError("output must be bf16 on the same CUDA device as q_all")

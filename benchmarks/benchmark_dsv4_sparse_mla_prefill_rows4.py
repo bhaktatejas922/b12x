@@ -908,8 +908,8 @@ def main() -> None:
         raise SystemExit("CUDA is required")
     if torch.cuda.get_device_capability()[0] != 12:
         raise SystemExit(f"SM120 GPU required, got {torch.cuda.get_device_capability()}")
-    if args.heads != 64:
-        raise ValueError("rows4 DSv4 prefill prototype is specialized for heads=64")
+    if args.heads <= 0 or args.heads > 64 or args.heads % 16 != 0:
+        raise ValueError("--heads must be a positive multiple of 16 no larger than 64")
     if args.calls_per_graph <= 0:
         raise ValueError("--calls-per-graph must be positive")
 

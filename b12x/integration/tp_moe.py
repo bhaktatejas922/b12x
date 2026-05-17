@@ -8,6 +8,7 @@ import os
 import logging
 import pathlib
 import signal
+import sysconfig
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Dict, Tuple
@@ -64,8 +65,12 @@ _DYNAMIC_LAUNCH_HITS = 0
 _FLASHINFER_DYNAMIC_LAUNCH_HITS = 0
 _FLASHINFER_DYNAMIC_LOGGED = False
 _FLASHINFER_CUTLASS_FUSED_MOE = None
+_FLASHINFER_SM120_JIT_ENV_CONFIGURED = False
 _SMALL_M_TILE_COMPILE_HITS = 0
 _HOT_ROUTE_STATIC_COMPILE_HITS = 0
+_DSV4_DEEPGEMM_SCHEDULE_HITS = 0
+_DSV4_DEEPGEMM_NATIVE_DYNAMIC_COMPILE_HITS = 0
+_DSV4_DEEPGEMM_LAST_SCHEDULE: dict[str, object] = {}
 _MOE_FORCE_A16_ENV = "B12X_MOE_FORCE_A16"
 _ROUTE_SNAPSHOT_STATE: _RouteSnapshotState | None = None
 _ROUTE_SNAPSHOT_EXIT_REGISTERED = False
@@ -744,6 +749,9 @@ def clear_tp_moe_caches() -> None:
     global _FLASHINFER_CUTLASS_FUSED_MOE
     global _SMALL_M_TILE_COMPILE_HITS
     global _DYNAMIC_DOWN_SCALE_CACHE
+    global _DSV4_DEEPGEMM_SCHEDULE_HITS
+    global _DSV4_DEEPGEMM_NATIVE_DYNAMIC_COMPILE_HITS
+    global _DSV4_DEEPGEMM_LAST_SCHEDULE
     _WEIGHT_CACHE.clear()
     _W4A16_PACKED_WEIGHT_CACHE.clear()
     clear_w4a16_kernel_cache()
@@ -772,6 +780,9 @@ def clear_tp_moe_caches() -> None:
     _FLASHINFER_CUTLASS_FUSED_MOE = None
     _SMALL_M_TILE_COMPILE_HITS = 0
     _DYNAMIC_DOWN_SCALE_CACHE = None
+    _DSV4_DEEPGEMM_SCHEDULE_HITS = 0
+    _DSV4_DEEPGEMM_NATIVE_DYNAMIC_COMPILE_HITS = 0
+    _DSV4_DEEPGEMM_LAST_SCHEDULE = {}
     _LAST_WEIGHTS = (None, None)
     _LAST_KERNEL = (None, None)
     _LAST_EXACT_RELU2_BS1_NEMOTRON = (None, None)
@@ -879,13 +890,232 @@ def _dsv4_flashinfer_dynamic_max_m() -> int:
         raise ValueError("B12X_DSV4_DYNAMIC_MOE_FLASHINFER_MAX_M must be an integer") from exc
 
 
+def _dsv4_deepgemm_publish_policy() -> str:
+    raw = os.environ.get("B12X_DSV4_DYNAMIC_PUBLISH_POLICY", "deferred").strip().lower()
+    aliases = {
+        "": "deferred",
+        "0": "deferred",
+        "default": "deferred",
+        "defer": "deferred",
+        "deferred": "deferred",
+        "1": "full_tile",
+        "early": "full_tile",
+        "full": "full_tile",
+        "full_tile": "full_tile",
+        "early_full_tile": "full_tile",
+    }
+    try:
+        return aliases[raw]
+    except KeyError as exc:
+        raise ValueError(
+            "B12X_DSV4_DYNAMIC_PUBLISH_POLICY must be 'deferred' or 'full_tile'"
+        ) from exc
+
+
+def _dsv4_deepgemm_task_order_policy(publish_policy: str | None = None) -> str:
+    raw = os.environ.get("B12X_DSV4_DYNAMIC_TASK_ORDER", "").strip().lower()
+    if raw in ("", "auto", "default"):
+        publish_policy = publish_policy or _dsv4_deepgemm_publish_policy()
+        return "producer_ready" if publish_policy == "full_tile" else "expert_wave"
+    aliases = {
+        "append": "producer_ready",
+        "ready": "producer_ready",
+        "producer": "producer_ready",
+        "producer_ready": "producer_ready",
+        "wave": "expert_wave",
+        "expert": "expert_wave",
+        "expert_wave": "expert_wave",
+    }
+    try:
+        return aliases[raw]
+    except KeyError as exc:
+        raise ValueError(
+            "B12X_DSV4_DYNAMIC_TASK_ORDER must be 'auto', 'expert_wave', or 'producer_ready'"
+        ) from exc
+
+
+def _deepgemm_block_m_for_expected_rows(expected_rows_per_expert: float) -> int:
+    if expected_rows_per_expert <= 8.5:
+        return 16
+    if expected_rows_per_expert <= 16.5:
+        return 32
+    if expected_rows_per_expert <= 32.5:
+        return 64
+    if expected_rows_per_expert <= 64.5:
+        return 96
+    if expected_rows_per_expert <= 96.5:
+        return 128
+    return 192
+
+
+def _ceil_div_int(a: int, b: int) -> int:
+    return (int(a) + int(b) - 1) // max(1, int(b))
+
+
+def _record_dsv4_deepgemm_schedule(
+    *,
+    backend: str,
+    m: int,
+    E: int,
+    k: int,
+    n: int,
+    num_topk: int,
+    quant_mode: str,
+    activation: str,
+    tile_m: int,
+    tile_n: int,
+    physical_tiles_capacity: int | None,
+    task_capacity: int | None,
+    publish_policy: str,
+) -> None:
+    """Record the SM120 translation of DeepGEMM's MegaMoE scheduling model.
+
+    This is intentionally shape-only and graph-safe: it never reads routing
+    tensors back to the host. Exact active-expert counts remain the job of the
+    paired microbench route stats and optional route-snapshot diagnostics.
+    """
+    global _DSV4_DEEPGEMM_SCHEDULE_HITS
+    global _DSV4_DEEPGEMM_LAST_SCHEDULE
+
+    routed_rows = max(0, int(m) * int(num_topk))
+    active_upper = min(int(E), routed_rows)
+    expected_rows = float(routed_rows) / float(max(1, int(E)))
+    deepgemm_block_m = _deepgemm_block_m_for_expected_rows(expected_rows)
+    min_physical_tiles = max(1, _ceil_div_int(routed_rows, tile_m))
+    max_tiles_per_expert = max(1, _ceil_div_int(m, tile_m))
+    max_physical_tiles = max(min_physical_tiles, max(1, active_upper) * max_tiles_per_expert)
+    gate_tile_cnt = max(1, _ceil_div_int(n, tile_n))
+    sm_count = get_num_sm(torch.device("cuda")) if torch.cuda.is_available() else 0
+
+    if expected_rows < 1.0:
+        wave_experts = max(1, active_upper)
+    else:
+        m_blocks_per_expert = max(1, _ceil_div_int(int(expected_rows + 0.999999), tile_m))
+        l1_blocks_per_expert = max(1, m_blocks_per_expert * gate_tile_cnt)
+        wave_experts = _ceil_div_int(2 * max(sm_count, 1), l1_blocks_per_expert)
+        wave_experts = max(1, min(active_upper or int(E), wave_experts))
+    wave_count_upper = _ceil_div_int(max(active_upper, 1), wave_experts)
+
+    _DSV4_DEEPGEMM_SCHEDULE_HITS += 1
+    _DSV4_DEEPGEMM_LAST_SCHEDULE = {
+        "backend": backend,
+        "m": int(m),
+        "experts": int(E),
+        "hidden": int(k),
+        "intermediate_tp": int(n),
+        "topk": int(num_topk),
+        "quant_mode": quant_mode,
+        "activation": activation,
+        "routed_rows": routed_rows,
+        "expected_rows_per_expert": expected_rows,
+        "active_expert_upper_bound": active_upper,
+        "sm120_tile_m": int(tile_m),
+        "sm120_tile_n": int(tile_n),
+        "deepgemm_block_m_recommendation": deepgemm_block_m,
+        "min_physical_tiles": int(min_physical_tiles),
+        "max_physical_tiles_upper_bound": int(max_physical_tiles),
+        "physical_tiles_capacity": (
+            None if physical_tiles_capacity is None else int(physical_tiles_capacity)
+        ),
+        "gate_tile_count": int(gate_tile_cnt),
+        "task_capacity": None if task_capacity is None else int(task_capacity),
+        "publish_policy": publish_policy,
+        "task_order_policy": _dsv4_deepgemm_task_order_policy(publish_policy),
+        "wave_experts_estimate": int(wave_experts),
+        "wave_count_upper_bound": int(wave_count_upper),
+        "sm_count": int(sm_count),
+    }
+
+
 def _get_flashinfer_cutlass_fused_moe():
     global _FLASHINFER_CUTLASS_FUSED_MOE
     if _FLASHINFER_CUTLASS_FUSED_MOE is None:
+        _configure_flashinfer_sm120_jit_env()
         from flashinfer.fused_moe import cutlass_fused_moe
 
         _FLASHINFER_CUTLASS_FUSED_MOE = cutlass_fused_moe
     return _FLASHINFER_CUTLASS_FUSED_MOE
+
+
+def _prepend_env_path(name: str, value: pathlib.Path) -> None:
+    text = str(value)
+    raw = os.environ.get(name)
+    if raw:
+        parts = raw.split(os.pathsep)
+        if text not in parts:
+            os.environ[name] = text + os.pathsep + raw
+    else:
+        os.environ[name] = text
+
+
+def _append_env_flags(name: str, flags: tuple[str, ...]) -> None:
+    raw = os.environ.get(name, "")
+    parts = raw.split()
+    changed = False
+    for flag in flags:
+        if flag not in parts:
+            parts.append(flag)
+            changed = True
+    if changed:
+        os.environ[name] = " ".join(parts)
+
+
+def _venv_cuda13_home() -> pathlib.Path | None:
+    purelib = sysconfig.get_paths().get("purelib")
+    if not purelib:
+        return None
+    candidate = pathlib.Path(purelib) / "nvidia" / "cu13"
+    if (candidate / "bin" / "nvcc").exists():
+        return candidate
+    return None
+
+
+def _ensure_cuda13_link_name(cuda_lib: pathlib.Path, soname: str) -> None:
+    versioned = cuda_lib / f"{soname}.so.13"
+    link = cuda_lib / f"{soname}.so"
+    if not versioned.exists() or link.exists():
+        return
+    try:
+        link.symlink_to(versioned.name)
+    except OSError:
+        _LOGGER.debug("could not create CUDA 13 link-name %s", link, exc_info=True)
+
+
+def _configure_flashinfer_sm120_jit_env() -> None:
+    """Make FlashInfer's SM120 JIT use the CUDA 13 toolkit shipped in the venv."""
+    global _FLASHINFER_SM120_JIT_ENV_CONFIGURED
+    if _FLASHINFER_SM120_JIT_ENV_CONFIGURED:
+        return
+    _FLASHINFER_SM120_JIT_ENV_CONFIGURED = True
+    if not _env_flag("B12X_FLASHINFER_SM120_JIT_ENV", default=True):
+        return
+    if not torch.cuda.is_available():
+        return
+    try:
+        major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
+    except Exception:
+        return
+    if (major, minor) != (12, 0):
+        return
+
+    cuda13 = _venv_cuda13_home()
+    if cuda13 is None:
+        return
+    cuda_lib = cuda13 / "lib"
+    _ensure_cuda13_link_name(cuda_lib, "libcudart")
+    _ensure_cuda13_link_name(cuda_lib, "libnvrtc")
+
+    os.environ.setdefault("CUDA_HOME", str(cuda13))
+    os.environ.setdefault("CUDA_PATH", str(cuda13))
+    arch_list = os.environ.get("FLASHINFER_CUDA_ARCH_LIST", "").strip()
+    if not arch_list or arch_list in {"12.0", "12.0a", "120", "sm120"}:
+        os.environ["FLASHINFER_CUDA_ARCH_LIST"] = "12.0f"
+    _append_env_flags(
+        "FLASHINFER_EXTRA_CUDAFLAGS",
+        ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",),
+    )
+    _prepend_env_path("LIBRARY_PATH", cuda_lib)
+    _prepend_env_path("LD_LIBRARY_PATH", cuda_lib)
 
 
 def _should_use_flashinfer_dynamic_moe(
@@ -949,6 +1179,7 @@ def get_tp_moe_debug_counters() -> dict[str, object]:
         "dynamic_launch_hits": int(_DYNAMIC_LAUNCH_HITS),
         "flashinfer_dynamic_launch_hits": int(_FLASHINFER_DYNAMIC_LAUNCH_HITS),
         "dsv4_dynamic_moe_backend": _dsv4_dynamic_moe_backend(),
+        "flashinfer_sm120_jit_env_configured": bool(_FLASHINFER_SM120_JIT_ENV_CONFIGURED),
         "small_m_tile_compile_hits": int(_SMALL_M_TILE_COMPILE_HITS),
         "static_vector_scatter": bool(_env_flag("B12X_STATIC_VECTOR_SCATTER", default=False)),
         "static_vector_scatter_width16": bool(
@@ -960,6 +1191,13 @@ def get_tp_moe_debug_counters() -> dict[str, object]:
             _env_flag("B12X_DSV4_HOT_TOKEN_REDUCE", default=False)
         ),
         "hot_route_static_compile_hits": int(_HOT_ROUTE_STATIC_COMPILE_HITS),
+        "dsv4_deepgemm_schedule_hits": int(_DSV4_DEEPGEMM_SCHEDULE_HITS),
+        "dsv4_deepgemm_native_dynamic_compile_hits": int(
+            _DSV4_DEEPGEMM_NATIVE_DYNAMIC_COMPILE_HITS
+        ),
+        "dsv4_dynamic_publish_policy": _dsv4_deepgemm_publish_policy(),
+        "dsv4_dynamic_task_order_policy": _dsv4_deepgemm_task_order_policy(),
+        "dsv4_deepgemm_last_schedule": dict(_DSV4_DEEPGEMM_LAST_SCHEDULE),
     }
 
 
@@ -2160,6 +2398,7 @@ def _make_exact_silu_dsv4_decode_plan(
     return TPMoEPlan(
         implementation="static",
         quant_mode="nvfp4",
+        activation="silu",
         state_E=total_pairs,
         weight_E=weight_E,
         routed_rows=total_pairs,
@@ -3636,15 +3875,18 @@ def _get_dynamic_kernel(
     activation: str = "silu",
     quant_mode: str = "nvfp4",
     share_input_across_experts: bool = False,
+    publish_policy: str = "deferred",
 ):
+    global _DSV4_DEEPGEMM_NATIVE_DYNAMIC_COMPILE_HITS
     quant_mode = _normalize_quant_mode(quant_mode)
-    share_input_across_experts = bool(
-        share_input_across_experts and quant_mode == "nvfp4"
-    )
+    share_input_across_experts = bool(share_input_across_experts and quant_mode == "nvfp4")
+    if publish_policy not in ("deferred", "full_tile"):
+        raise ValueError(f"unsupported dynamic publish policy {publish_policy!r}")
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     sf_vec_size = 16
     mac = mac_override if mac_override is not None else _get_impl_mac("dynamic")
     dynamic_down_scale = _dynamic_down_scale_enabled()
+    full_tile_publish = publish_policy == "full_tile"
     mma_tiler_mn = (
         _dynamic_tile_m(quant_mode),
         _dynamic_tile_n(quant_mode),
@@ -3652,19 +3894,9 @@ def _get_dynamic_kernel(
 
     global _LAST_KERNEL
     cache_key = (
-        quant_mode,
-        "dynamic",
-        E,
-        k,
-        n,
-        num_topk,
-        mac,
-        mma_tiler_mn,
-        topk_ids_dtype,
-        fast_math,
-        activation,
-        dynamic_down_scale,
-        share_input_across_experts,
+        quant_mode, "dynamic", E, k, n, num_topk, mac, mma_tiler_mn, topk_ids_dtype,
+        fast_math, activation, dynamic_down_scale, share_input_across_experts,
+        publish_policy,
     )
     last_kkey, last_kval = _LAST_KERNEL
     if last_kkey == cache_key:
@@ -3692,9 +3924,12 @@ def _get_dynamic_kernel(
         mma_tiler_mn=mma_tiler_mn,
         fast_math=fast_math,
         dynamic_down_scale=dynamic_down_scale,
+        full_tile_publish=full_tile_publish,
     )
     kernel_kwargs["share_input_across_experts"] = share_input_across_experts
     kernel = activation_spec.make_dynamic_kernel(**kernel_kwargs)
+    if full_tile_publish:
+        _DSV4_DEEPGEMM_NATIVE_DYNAMIC_COMPILE_HITS += 1
     launch = _DynamicMoELaunch(kernel, k=k, num_topk=num_topk)
 
     topk_ids_cutlass_dtype = (
@@ -4262,6 +4497,33 @@ def _launch_dynamic(
     effective_mac = _get_impl_mac("dynamic", routed_rows=routed_rows)
     if not _dynamic_multicta_enabled():
         effective_mac = 1
+    publish_policy = (
+        _dsv4_deepgemm_publish_policy()
+        if (
+            quant_mode == "nvfp4"
+            and activation == "silu"
+            and E == 256
+            and k == 4096
+            and n == 512
+            and num_topk == 6
+        )
+        else "deferred"
+    )
+    _record_dsv4_deepgemm_schedule(
+        backend="b12x_dynamic",
+        m=m,
+        E=E,
+        k=k,
+        n=n,
+        num_topk=num_topk,
+        quant_mode=quant_mode,
+        activation=activation,
+        tile_m=_dynamic_tile_m(quant_mode),
+        tile_n=_dynamic_tile_n(quant_mode),
+        physical_tiles_capacity=workspace.physical_tiles_capacity,
+        task_capacity=workspace.task_capacity,
+        publish_policy=publish_policy,
+    )
     compiled, mac = _get_dynamic_kernel(
         E,
         m,
@@ -4275,6 +4537,7 @@ def _launch_dynamic(
         activation=activation,
         quant_mode=quant_mode,
         share_input_across_experts=share_input_across_experts,
+        publish_policy=publish_policy,
     )
     _prepare_workspace_for_launch(workspace)
     def _gptr(dtype, t, align=16):
@@ -4384,6 +4647,21 @@ def _launch_flashinfer_dynamic(
         topk_weights = topk_weights.contiguous()
 
     _FLASHINFER_DYNAMIC_LAUNCH_HITS += 1
+    _record_dsv4_deepgemm_schedule(
+        backend="flashinfer_dynamic",
+        m=int(a.shape[0]),
+        E=int(w1_fp4.shape[0]),
+        k=int(a.shape[1]),
+        n=int(w2_fp4.shape[2] * 2),
+        num_topk=int(topk_ids.shape[1]),
+        quant_mode="nvfp4",
+        activation="silu",
+        tile_m=_dynamic_tile_m("nvfp4"),
+        tile_n=_dynamic_tile_n("nvfp4"),
+        physical_tiles_capacity=None,
+        task_capacity=None,
+        publish_policy="deferred",
+    )
     if not _FLASHINFER_DYNAMIC_LOGGED:
         _LOGGER.warning(
             "b12x DSv4 dynamic MoE bridge active: FlashInfer CUTLASS m=%d topk=%d E=%d K=%d N=%d",

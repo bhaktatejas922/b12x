@@ -5,6 +5,7 @@ import os
 
 import torch
 
+from b12x.integration import tp_moe
 from b12x.integration._silu_dsv4_decode import is_exact_silu_dsv4_case
 
 
@@ -64,3 +65,46 @@ def test_dsv4_silu_direct_gate_allows_every_small_bucket():
         assert is_exact_silu_dsv4_case(**_case(16))
         assert is_exact_silu_dsv4_case(**_case(24))
         assert is_exact_silu_dsv4_case(**_case(32))
+
+
+def test_dsv4_deepgemm_schedule_telemetry_records_sm120_translation():
+    tp_moe.clear_tp_moe_caches()
+    with _env("B12X_DSV4_DYNAMIC_PUBLISH_POLICY", None), _env(
+        "B12X_DSV4_DYNAMIC_TASK_ORDER", None
+    ):
+        tp_moe._record_dsv4_deepgemm_schedule(
+            backend="b12x_dynamic",
+            m=16,
+            E=256,
+            k=4096,
+            n=512,
+            num_topk=6,
+            quant_mode="nvfp4",
+            activation="silu",
+            tile_m=128,
+            tile_n=128,
+            physical_tiles_capacity=256,
+            task_capacity=1024,
+            publish_policy="deferred",
+        )
+
+    counters = tp_moe.get_tp_moe_debug_counters()
+    schedule = counters["dsv4_deepgemm_last_schedule"]
+
+    assert counters["dsv4_deepgemm_schedule_hits"] == 1
+    assert schedule["backend"] == "b12x_dynamic"
+    assert schedule["routed_rows"] == 96
+    assert schedule["expected_rows_per_expert"] == 96 / 256
+    assert schedule["active_expert_upper_bound"] == 96
+    assert schedule["sm120_tile_m"] == 128
+    assert schedule["deepgemm_block_m_recommendation"] == 16
+    assert schedule["publish_policy"] == "deferred"
+    assert schedule["task_order_policy"] == "expert_wave"
+
+
+def test_dsv4_deepgemm_full_tile_policy_selects_producer_ready_order():
+    with _env("B12X_DSV4_DYNAMIC_PUBLISH_POLICY", "full_tile"), _env(
+        "B12X_DSV4_DYNAMIC_TASK_ORDER", None
+    ):
+        assert tp_moe._dsv4_deepgemm_publish_policy() == "full_tile"
+        assert tp_moe._dsv4_deepgemm_task_order_policy() == "producer_ready"

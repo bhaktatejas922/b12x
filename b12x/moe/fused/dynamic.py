@@ -255,6 +255,7 @@ class MoEDynamicKernelBackend:
         activation: str = "silu",
         dynamic_down_scale: bool = False,
         share_input_across_experts: bool = False,
+        full_tile_publish: bool = False,
     ):
         if activation not in {"silu", "relu2"}:
             raise ValueError(f"unsupported activation {activation!r}")
@@ -266,6 +267,7 @@ class MoEDynamicKernelBackend:
         self.is_gated = activation == "silu"
         self.dynamic_down_scale = dynamic_down_scale
         self.share_input_across_experts = share_input_across_experts
+        self.full_tile_publish = bool(full_tile_publish)
         tile_k = sf_vec_size * 8
         self.tile_shape_mnk = (mma_tiler_mn[0], mma_tiler_mn[1], tile_k)
         self.cluster_shape_mnk = (1, 1, 1)
@@ -763,7 +765,10 @@ class MoEDynamicKernelBackend:
         num_k_tiles = (cols + Int32(63)) // Int32(64)
         route_gate_tile_cnt = launch_params.gate_tile_cnt
         task_slice_chunk = Int32(_TASK_SLICE_CHUNK)
-        full_tile_publish_enabled = Int32(0)
+        if cutlass.const_expr(self.full_tile_publish):
+            full_tile_publish_enabled = Int32(1)
+        else:
+            full_tile_publish_enabled = Int32(0)
 
         # Phase 0: cooperative init — zero routing state, queue state, and output.
         task_capacity = Int32(task_ready.shape[0])
