@@ -6,6 +6,7 @@ import importlib.metadata
 import inspect
 import os
 import sys
+from contextlib import contextmanager
 from contextlib import suppress
 from functools import lru_cache
 from functools import wraps
@@ -453,6 +454,37 @@ def _cache_object_path(cache_key: str) -> Path:
     return _cute_compile_cache_dir() / cache_key[:2] / f"{cache_key}.o"
 
 
+def _cache_lock_path(cache_key: str) -> Path:
+    return _cute_compile_cache_dir() / cache_key[:2] / f"{cache_key}.lock"
+
+
+@contextmanager
+def _compile_cache_lock(cache_key: str):
+    if os.environ.get("B12X_CUTE_COMPILE_DISK_CACHE_LOCK", "1").lower() in {
+        "0",
+        "false",
+        "no",
+        "",
+    }:
+        yield
+        return
+
+    try:
+        import fcntl
+    except Exception:
+        yield
+        return
+
+    lock_path = _cache_lock_path(cache_key)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def _load_cute_compile_from_disk(cache_key: str):
     from cutlass.base_dsl.export.external_binary_module import ExternalBinaryModule
 
@@ -593,10 +625,14 @@ def apply_cutlass_runtime_patches() -> None:
         if compiled is not None:
             return compiled
 
-        compiled = original_compile(self, func, *args, **kwargs)
-        with suppress(Exception):
-            _store_cute_compile_to_disk(cache_key, compiled)
-        return compiled
+        with _compile_cache_lock(cache_key):
+            compiled = _load_cute_compile_from_disk(cache_key)
+            if compiled is not None:
+                return compiled
+            compiled = original_compile(self, func, *args, **kwargs)
+            with suppress(Exception):
+                _store_cute_compile_to_disk(cache_key, compiled)
+            return compiled
 
     @wraps(original_get_packed_args)
     def patched_get_packed_args(self, exe_args):

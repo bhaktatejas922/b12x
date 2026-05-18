@@ -70,6 +70,7 @@ _SMALL_M_TILE_COMPILE_HITS = 0
 _HOT_ROUTE_STATIC_COMPILE_HITS = 0
 _DSV4_DEEPGEMM_SCHEDULE_HITS = 0
 _DSV4_DEEPGEMM_NATIVE_DYNAMIC_COMPILE_HITS = 0
+_DSV4_DYNAMIC_PREWARM_HITS = 0
 _DSV4_DEEPGEMM_LAST_SCHEDULE: dict[str, object] = {}
 _MOE_FORCE_A16_ENV = "B12X_MOE_FORCE_A16"
 _ROUTE_SNAPSHOT_STATE: _RouteSnapshotState | None = None
@@ -751,6 +752,7 @@ def clear_tp_moe_caches() -> None:
     global _DYNAMIC_DOWN_SCALE_CACHE
     global _DSV4_DEEPGEMM_SCHEDULE_HITS
     global _DSV4_DEEPGEMM_NATIVE_DYNAMIC_COMPILE_HITS
+    global _DSV4_DYNAMIC_PREWARM_HITS
     global _DSV4_DEEPGEMM_LAST_SCHEDULE
     _WEIGHT_CACHE.clear()
     _W4A16_PACKED_WEIGHT_CACHE.clear()
@@ -782,6 +784,7 @@ def clear_tp_moe_caches() -> None:
     _DYNAMIC_DOWN_SCALE_CACHE = None
     _DSV4_DEEPGEMM_SCHEDULE_HITS = 0
     _DSV4_DEEPGEMM_NATIVE_DYNAMIC_COMPILE_HITS = 0
+    _DSV4_DYNAMIC_PREWARM_HITS = 0
     _DSV4_DEEPGEMM_LAST_SCHEDULE = {}
     _LAST_WEIGHTS = (None, None)
     _LAST_KERNEL = (None, None)
@@ -1195,6 +1198,7 @@ def get_tp_moe_debug_counters() -> dict[str, object]:
         "dsv4_deepgemm_native_dynamic_compile_hits": int(
             _DSV4_DEEPGEMM_NATIVE_DYNAMIC_COMPILE_HITS
         ),
+        "dsv4_dynamic_prewarm_hits": int(_DSV4_DYNAMIC_PREWARM_HITS),
         "dsv4_dynamic_publish_policy": _dsv4_deepgemm_publish_policy(),
         "dsv4_dynamic_task_order_policy": _dsv4_deepgemm_task_order_policy(),
         "dsv4_deepgemm_last_schedule": dict(_DSV4_DEEPGEMM_LAST_SCHEDULE),
@@ -4127,6 +4131,141 @@ def _get_dynamic_kernel(
     return result
 
 
+def _dynamic_publish_policy_for_shape(
+    *,
+    quant_mode: str,
+    activation: str,
+    E: int,
+    k: int,
+    n: int,
+    num_topk: int,
+) -> str:
+    return (
+        _dsv4_deepgemm_publish_policy()
+        if (
+            quant_mode == "nvfp4"
+            and activation == "silu"
+            and E == 256
+            and k == 4096
+            and n == 512
+            and num_topk == 6
+        )
+        else "deferred"
+    )
+
+
+def _infer_graph_batch_sizes(
+    graph_batch_sizes: tuple[int, ...] | list[int] | None,
+    max_batch_size: int | None,
+) -> tuple[int, ...]:
+    if graph_batch_sizes:
+        values = [int(bs) for bs in graph_batch_sizes if int(bs) > 0]
+    else:
+        values = []
+        raw = os.environ.get("CUDA_GRAPH_BS") or os.environ.get("SGLANG_CUDA_GRAPH_BS")
+        if raw:
+            for item in raw.replace(";", ",").split(","):
+                item = item.strip()
+                if item:
+                    values.append(int(item))
+        if max_batch_size is None:
+            raw_max = os.environ.get("CUDA_GRAPH_MAX_BS") or os.environ.get(
+                "SGLANG_CUDA_GRAPH_MAX_BS"
+            )
+            if raw_max:
+                max_batch_size = int(raw_max)
+        if max_batch_size:
+            cap = int(max_batch_size)
+            values.extend([1, 2, 4, 8, 16, 32, cap])
+    if not values:
+        values = [1, 2, 4, 8, 16, 32]
+    return tuple(sorted({bs for bs in values if bs > 0}))
+
+
+def prewarm_dsv4_dynamic_moe_kernels(
+    *,
+    graph_batch_sizes: tuple[int, ...] | list[int] | None = None,
+    max_batch_size: int | None = None,
+    speculative_num_draft_tokens: int = 4,
+    topk_ids_dtypes: tuple[torch.dtype, ...] = (torch.int32,),
+    fast_math: bool | None = None,
+) -> dict[str, object]:
+    """Compile the DSv4 dynamic MoE variants before CUDA graph capture.
+
+    The dynamic CuTe kernel cache key is independent of the runtime token count,
+    but it does include the selected max-active-cluster policy.  Prewarm all
+    distinct graph-bucket policies used by decode and target-verify so graph
+    capture never discovers a missing B12X dynamic MoE kernel.
+    """
+
+    global _DSV4_DYNAMIC_PREWARM_HITS
+    if not torch.cuda.is_available():
+        return {"prewarmed": 0, "reason": "cuda_unavailable", "specs": []}
+    if fast_math is None:
+        fast_math = _FAST_MATH_DEFAULT
+
+    E = 256
+    k = 4096
+    n = 512
+    num_topk = 6
+    quant_mode = "nvfp4"
+    activation = "silu"
+    publish_policy = _dynamic_publish_policy_for_shape(
+        quant_mode=quant_mode,
+        activation=activation,
+        E=E,
+        k=k,
+        n=n,
+        num_topk=num_topk,
+    )
+    multipliers = {1, max(1, int(speculative_num_draft_tokens or 1))}
+    batch_sizes = _infer_graph_batch_sizes(graph_batch_sizes, max_batch_size)
+    compiled_specs: list[dict[str, object]] = []
+    seen: set[tuple[object, ...]] = set()
+
+    for bs in batch_sizes:
+        for multiplier in sorted(multipliers):
+            m = max(1, int(bs) * int(multiplier))
+            routed_rows = m * num_topk
+            effective_mac = _get_impl_mac("dynamic", routed_rows=routed_rows)
+            if not _dynamic_multicta_enabled():
+                effective_mac = 1
+            for topk_ids_dtype in topk_ids_dtypes:
+                spec_key = (effective_mac, topk_ids_dtype, fast_math, publish_policy)
+                if spec_key in seen:
+                    continue
+                seen.add(spec_key)
+                max_rows = align_up(routed_rows, _dynamic_tile_m(quant_mode))
+                _get_dynamic_kernel(
+                    E,
+                    m,
+                    k,
+                    n,
+                    num_topk,
+                    max_rows,
+                    topk_ids_dtype=topk_ids_dtype,
+                    fast_math=fast_math,
+                    mac_override=effective_mac,
+                    activation=activation,
+                    quant_mode=quant_mode,
+                    share_input_across_experts=True,
+                    publish_policy=publish_policy,
+                )
+                compiled_specs.append(
+                    {
+                        "bs": int(bs),
+                        "tokens": int(m),
+                        "routed_rows": int(routed_rows),
+                        "mac": int(effective_mac),
+                        "topk_ids_dtype": str(topk_ids_dtype),
+                        "publish_policy": publish_policy,
+                    }
+                )
+
+    _DSV4_DYNAMIC_PREWARM_HITS += len(compiled_specs)
+    return {"prewarmed": len(compiled_specs), "specs": compiled_specs}
+
+
 def _is_exact_relu2_bs1_nemotron_case(
     *,
     activation: str,
@@ -4498,16 +4637,14 @@ def _launch_dynamic(
     if not _dynamic_multicta_enabled():
         effective_mac = 1
     publish_policy = (
-        _dsv4_deepgemm_publish_policy()
-        if (
-            quant_mode == "nvfp4"
-            and activation == "silu"
-            and E == 256
-            and k == 4096
-            and n == 512
-            and num_topk == 6
+        _dynamic_publish_policy_for_shape(
+            quant_mode=quant_mode,
+            activation=activation,
+            E=E,
+            k=k,
+            n=n,
+            num_topk=num_topk,
         )
-        else "deferred"
     )
     _record_dsv4_deepgemm_schedule(
         backend="b12x_dynamic",
