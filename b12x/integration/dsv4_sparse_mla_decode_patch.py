@@ -289,15 +289,24 @@ def _env_int(env_name: str, default: int) -> int:
 
 
 def _cuda_graph_max_bs_default() -> int:
-    return max(
-        _env_int(_ENV_CUDA_GRAPH_MAX_BS, 32),
-        _env_int(_ENV_MAX_RUNNING_REQUESTS, 0),
-    )
+    raw_graph_max = os.environ.get(_ENV_CUDA_GRAPH_MAX_BS)
+    max_running = _env_int(_ENV_MAX_RUNNING_REQUESTS, 0)
+    if raw_graph_max is None or raw_graph_max.strip() == "":
+        return max(32, max_running)
+    return _env_int(_ENV_CUDA_GRAPH_MAX_BS, 32)
+
+
+def _cuda_graph_effective_max_bs() -> int:
+    max_bs = _cuda_graph_max_bs_default()
+    max_running = _env_int(_ENV_MAX_RUNNING_REQUESTS, 0)
+    if max_running > 0:
+        return min(max_bs, max_running)
+    return max_bs
 
 
 def _default_cuda_graph_bs() -> tuple[int, ...]:
     raw = os.environ.get(_ENV_CUDA_GRAPH_BS)
-    max_bs = _cuda_graph_max_bs_default()
+    max_bs = _cuda_graph_effective_max_bs()
     if raw is not None and raw.strip():
         values: list[int] = []
         for item in raw.replace(";", ",").split(","):
@@ -310,7 +319,11 @@ def _default_cuda_graph_bs() -> tuple[int, ...]:
                 raise ValueError(f"{_ENV_CUDA_GRAPH_BS} contains non-integer value {item!r}") from exc
             if value <= 0:
                 raise ValueError(f"{_ENV_CUDA_GRAPH_BS} values must be positive, got {value}")
+            if value > max_bs:
+                continue
             values.append(value)
+        if not values:
+            values.append(max_bs)
         return tuple(dict.fromkeys(values))
     if max_bs == 64:
         return (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64)
