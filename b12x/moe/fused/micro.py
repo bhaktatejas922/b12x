@@ -350,6 +350,18 @@ def _token_wait_fc1_ready(
     cute.arch.sync_threads()
 
 
+@cute.jit
+def _safe_route_eid(eid: Int32, router_w: Float32, num_experts: Int32) -> Tuple[Int32, Int32]:
+    safe_eid = Int32(0)
+    route_active = Int32(0)
+    if eid >= Int32(0):
+        if eid < num_experts:
+            if router_w != Float32(0.0):
+                safe_eid = eid
+                route_active = Int32(1)
+    return safe_eid, route_active
+
+
 class MoEMicroKernelBackend:
     """Decode-focused compact MoE kernel for SM120."""
 
@@ -583,13 +595,19 @@ class MoEMicroKernelBackend:
 
         for kk in cutlass.range_constexpr(cfg.num_topk):
             eid_addr = Int32(kk)
-            eid = Int32(topk_ids[eid_addr])
-            router_w = topk_weights[eid_addr]
-            if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
-                scale_lane = router_w
-            else:
-                alpha_fc2 = w2_alphas[eid]
-                scale_lane = alpha_fc2 * router_w
+            eid, route_active = _safe_route_eid(
+                Int32(topk_ids[eid_addr]),
+                Float32(topk_weights[eid_addr]),
+                Int32(cfg.weight_E),
+            )
+            router_w = Float32(topk_weights[eid_addr])
+            scale_lane = Float32(0.0)
+            if route_active > Int32(0):
+                if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
+                    scale_lane = router_w
+                else:
+                    alpha_fc2 = w2_alphas[eid]
+                    scale_lane = alpha_fc2 * router_w
 
             ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
             ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
@@ -608,18 +626,18 @@ class MoEMicroKernelBackend:
             xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
             xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
 
-            u_packed0 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row0) * Int64(cfg.n_half) + lane_byte_off)
+            u_packed0 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row0) * Int64(cfg.n_half) + lane_byte_off) if route_active > Int32(0) else Uint32(0)
             bsf_off0 = Int64(row_rb0) * Int64(sf_cols * 128) + Int64(lane_cb) * Int64(512) + Int64(row_mode_32_0) * Int64(16) + Int64(row_mode_a0) * Int64(4)
-            sf_word0 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+            sf_word0 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0) if route_active > Int32(0) else Uint32(0)
             bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f0 = cvt_e4m3_to_f32_via_f16(bsf_byte0)
+            bsf_f0 = cvt_e4m3_to_f32_via_f16(bsf_byte0) if route_active > Int32(0) else Float32(0.0)
             out_acc0 = out_acc0 + bsf_f0 * self._fp4_dot4_for_math(u_packed0, xh0, xh1, xh2, xh3) * scale_lane
 
-            u_packed1 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row1) * Int64(cfg.n_half) + lane_byte_off)
+            u_packed1 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row1) * Int64(cfg.n_half) + lane_byte_off) if route_active > Int32(0) else Uint32(0)
             bsf_off1 = Int64(row_rb1) * Int64(sf_cols * 128) + Int64(lane_cb) * Int64(512) + Int64(row_mode_32_1) * Int64(16) + Int64(row_mode_a1) * Int64(4)
-            sf_word1 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+            sf_word1 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1) if route_active > Int32(0) else Uint32(0)
             bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f1 = cvt_e4m3_to_f32_via_f16(bsf_byte1)
+            bsf_f1 = cvt_e4m3_to_f32_via_f16(bsf_byte1) if route_active > Int32(0) else Float32(0.0)
             out_acc1 = out_acc1 + bsf_f1 * self._fp4_dot4_for_math(u_packed1, xh0, xh1, xh2, xh3) * scale_lane
 
         sum_warp0 = cute.arch.warp_reduction_sum(out_acc0)
@@ -659,13 +677,19 @@ class MoEMicroKernelBackend:
 
         for kk in cutlass.range_constexpr(cfg.num_topk):
             eid_addr = Int32(kk)
-            eid = Int32(topk_ids[eid_addr])
-            router_w = topk_weights[eid_addr]
-            if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
-                scale_lane = router_w
-            else:
-                alpha_fc2 = w2_alphas[eid]
-                scale_lane = alpha_fc2 * router_w
+            eid, route_active = _safe_route_eid(
+                Int32(topk_ids[eid_addr]),
+                Float32(topk_weights[eid_addr]),
+                Int32(cfg.weight_E),
+            )
+            router_w = Float32(topk_weights[eid_addr])
+            scale_lane = Float32(0.0)
+            if route_active > Int32(0):
+                if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
+                    scale_lane = router_w
+                else:
+                    alpha_fc2 = w2_alphas[eid]
+                    scale_lane = alpha_fc2 * router_w
 
             ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
             ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
@@ -688,6 +712,8 @@ class MoEMicroKernelBackend:
 
                 cb_idx = Int32(nc) * Int32(4) + lane_cb
                 w_valid = Int32(1) if cb_idx < num_cb else Int32(0)
+                if route_active == Int32(0):
+                    w_valid = Int32(0)
                 u_packed0 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row0) * Int64(cfg.n_half) + Int64(chunk_base) + lane_byte_off) if w_valid > Int32(0) else Uint32(0)
                 bsf_off0 = Int64(row_rb0) * Int64(sf_cols * 128) + Int64(cb_idx) * Int64(512) + Int64(row_mode_32_0) * Int64(16) + Int64(row_mode_a0) * Int64(4)
                 sf_word0 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0) if w_valid > Int32(0) else Uint32(0)
@@ -763,13 +789,19 @@ class MoEMicroKernelBackend:
 
         for kk in cutlass.range_constexpr(cfg.num_topk):
             eid_addr = t * Int32(cfg.num_topk) + Int32(kk)
-            eid = Int32(topk_ids[eid_addr])
-            router_w = topk_weights[eid_addr]
-            if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
-                scale_lane = router_w
-            else:
-                alpha_fc2 = w2_alphas[eid]
-                scale_lane = alpha_fc2 * router_w
+            eid, route_active = _safe_route_eid(
+                Int32(topk_ids[eid_addr]),
+                Float32(topk_weights[eid_addr]),
+                Int32(cfg.weight_E),
+            )
+            router_w = Float32(topk_weights[eid_addr])
+            scale_lane = Float32(0.0)
+            if route_active > Int32(0):
+                if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
+                    scale_lane = router_w
+                else:
+                    alpha_fc2 = w2_alphas[eid]
+                    scale_lane = alpha_fc2 * router_w
 
             ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
             ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
@@ -781,32 +813,32 @@ class MoEMicroKernelBackend:
             xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
             xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
 
-            u_packed0 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row0) * Int64(cfg.n_half) + lane_byte_off)
+            u_packed0 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row0) * Int64(cfg.n_half) + lane_byte_off) if route_active > Int32(0) else Uint32(0)
             bsf_off0 = Int64(row_rb0) * Int64(sf_cols * 128) + Int64(lane_cb) * Int64(512) + Int64(row_mode_32_0) * Int64(16) + Int64(row_mode_a0) * Int64(4)
-            sf_word0 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+            sf_word0 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0) if route_active > Int32(0) else Uint32(0)
             bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f0 = cvt_e4m3_to_f32_via_f16(bsf_byte0)
+            bsf_f0 = cvt_e4m3_to_f32_via_f16(bsf_byte0) if route_active > Int32(0) else Float32(0.0)
             out_acc0 = out_acc0 + bsf_f0 * self._fp4_dot4_for_math(u_packed0, xh0, xh1, xh2, xh3) * scale_lane
 
-            u_packed1 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row1) * Int64(cfg.n_half) + lane_byte_off)
+            u_packed1 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row1) * Int64(cfg.n_half) + lane_byte_off) if route_active > Int32(0) else Uint32(0)
             bsf_off1 = Int64(row_rb1) * Int64(sf_cols * 128) + Int64(lane_cb) * Int64(512) + Int64(row_mode_32_1) * Int64(16) + Int64(row_mode_a1) * Int64(4)
-            sf_word1 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+            sf_word1 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1) if route_active > Int32(0) else Uint32(0)
             bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f1 = cvt_e4m3_to_f32_via_f16(bsf_byte1)
+            bsf_f1 = cvt_e4m3_to_f32_via_f16(bsf_byte1) if route_active > Int32(0) else Float32(0.0)
             out_acc1 = out_acc1 + bsf_f1 * self._fp4_dot4_for_math(u_packed1, xh0, xh1, xh2, xh3) * scale_lane
 
-            u_packed2 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row2) * Int64(cfg.n_half) + lane_byte_off)
+            u_packed2 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row2) * Int64(cfg.n_half) + lane_byte_off) if route_active > Int32(0) else Uint32(0)
             bsf_off2 = Int64(row_rb2) * Int64(sf_cols * 128) + Int64(lane_cb) * Int64(512) + Int64(row_mode_32_2) * Int64(16) + Int64(row_mode_a2) * Int64(4)
-            sf_word2 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off2)
+            sf_word2 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off2) if route_active > Int32(0) else Uint32(0)
             bsf_byte2 = (sf_word2 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f2 = cvt_e4m3_to_f32_via_f16(bsf_byte2)
+            bsf_f2 = cvt_e4m3_to_f32_via_f16(bsf_byte2) if route_active > Int32(0) else Float32(0.0)
             out_acc2 = out_acc2 + bsf_f2 * self._fp4_dot4_for_math(u_packed2, xh0, xh1, xh2, xh3) * scale_lane
 
-            u_packed3 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row3) * Int64(cfg.n_half) + lane_byte_off)
+            u_packed3 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row3) * Int64(cfg.n_half) + lane_byte_off) if route_active > Int32(0) else Uint32(0)
             bsf_off3 = Int64(row_rb3) * Int64(sf_cols * 128) + Int64(lane_cb) * Int64(512) + Int64(row_mode_32_3) * Int64(16) + Int64(row_mode_a3) * Int64(4)
-            sf_word3 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off3)
+            sf_word3 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off3) if route_active > Int32(0) else Uint32(0)
             bsf_byte3 = (sf_word3 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f3 = cvt_e4m3_to_f32_via_f16(bsf_byte3)
+            bsf_f3 = cvt_e4m3_to_f32_via_f16(bsf_byte3) if route_active > Int32(0) else Float32(0.0)
             out_acc3 = out_acc3 + bsf_f3 * self._fp4_dot4_for_math(u_packed3, xh0, xh1, xh2, xh3) * scale_lane
 
         sum_warp0 = cute.arch.warp_reduction_sum(out_acc0)
@@ -860,13 +892,19 @@ class MoEMicroKernelBackend:
 
         for kk in cutlass.range_constexpr(cfg.num_topk):
             eid_addr = t * Int32(cfg.num_topk) + Int32(kk)
-            eid = Int32(topk_ids[eid_addr])
-            router_w = topk_weights[eid_addr]
-            if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
-                scale_lane = router_w
-            else:
-                alpha_fc2 = w2_alphas[eid]
-                scale_lane = alpha_fc2 * router_w
+            eid, route_active = _safe_route_eid(
+                Int32(topk_ids[eid_addr]),
+                Float32(topk_weights[eid_addr]),
+                Int32(cfg.weight_E),
+            )
+            router_w = Float32(topk_weights[eid_addr])
+            scale_lane = Float32(0.0)
+            if route_active > Int32(0):
+                if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
+                    scale_lane = router_w
+                else:
+                    alpha_fc2 = w2_alphas[eid]
+                    scale_lane = alpha_fc2 * router_w
 
             ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
             ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
@@ -877,18 +915,18 @@ class MoEMicroKernelBackend:
             xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
             xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
 
-            u_packed0 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row0) * Int64(cfg.n_half) + lane_byte_off)
+            u_packed0 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row0) * Int64(cfg.n_half) + lane_byte_off) if route_active > Int32(0) else Uint32(0)
             bsf_off0 = Int64(row_rb0) * Int64(sf_cols * 128) + Int64(lane_cb) * Int64(512) + Int64(row_mode_32_0) * Int64(16) + Int64(row_mode_a0) * Int64(4)
-            sf_word0 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+            sf_word0 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0) if route_active > Int32(0) else Uint32(0)
             bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f0 = cvt_e4m3_to_f32_via_f16(bsf_byte0)
+            bsf_f0 = cvt_e4m3_to_f32_via_f16(bsf_byte0) if route_active > Int32(0) else Float32(0.0)
             out_acc0 = out_acc0 + bsf_f0 * self._fp4_dot4_for_math(u_packed0, xh0, xh1, xh2, xh3) * scale_lane
 
-            u_packed1 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row1) * Int64(cfg.n_half) + lane_byte_off)
+            u_packed1 = ld_global_nc_u32(w2_base_addr + ebase_w + Int64(k_row1) * Int64(cfg.n_half) + lane_byte_off) if route_active > Int32(0) else Uint32(0)
             bsf_off1 = Int64(row_rb1) * Int64(sf_cols * 128) + Int64(lane_cb) * Int64(512) + Int64(row_mode_32_1) * Int64(16) + Int64(row_mode_a1) * Int64(4)
-            sf_word1 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+            sf_word1 = ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1) if route_active > Int32(0) else Uint32(0)
             bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f1 = cvt_e4m3_to_f32_via_f16(bsf_byte1)
+            bsf_f1 = cvt_e4m3_to_f32_via_f16(bsf_byte1) if route_active > Int32(0) else Float32(0.0)
             out_acc1 = out_acc1 + bsf_f1 * self._fp4_dot4_for_math(u_packed1, xh0, xh1, xh2, xh3) * scale_lane
 
         sum_warp0 = cute.arch.warp_reduction_sum(out_acc0)
@@ -950,13 +988,19 @@ class MoEMicroKernelBackend:
 
         for kk in cutlass.range_constexpr(cfg.num_topk):
             eid_addr = t * Int32(cfg.num_topk) + Int32(kk)
-            eid = Int32(topk_ids[eid_addr])
-            router_w = topk_weights[eid_addr]
-            if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
-                scale_lane = router_w
-            else:
-                alpha_fc2 = w2_alphas[eid]
-                scale_lane = alpha_fc2 * router_w
+            eid, route_active = _safe_route_eid(
+                Int32(topk_ids[eid_addr]),
+                Float32(topk_weights[eid_addr]),
+                Int32(cfg.weight_E),
+            )
+            router_w = Float32(topk_weights[eid_addr])
+            scale_lane = Float32(0.0)
+            if route_active > Int32(0):
+                if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
+                    scale_lane = router_w
+                else:
+                    alpha_fc2 = w2_alphas[eid]
+                    scale_lane = alpha_fc2 * router_w
 
             ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
             ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
@@ -966,49 +1010,57 @@ class MoEMicroKernelBackend:
                 chunk_base = Int32(nc) * Int32(128)
                 cb_idx = Int32(nc) * Int32(4) + lane_cb
                 w_valid = Int32(1) if cb_idx < num_cb else Int32(0)
+                if route_active == Int32(0):
+                    w_valid = Int32(0)
                 if cutlass.const_expr(nc + 1 < cfg.fc2_n_chunks):
                     next_cb_idx = Int32(nc + 1) * Int32(4) + lane_cb
                     if next_cb_idx < num_cb:
-                        next_chunk_base = Int32(nc + 1) * Int32(128)
-                        prefetch_global_l2(
-                            w2_base_addr + ebase_w + Int64(k_row0) * Int64(cfg.n_half) + Int64(next_chunk_base) + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr + ebase_w + Int64(k_row1) * Int64(cfg.n_half) + Int64(next_chunk_base) + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr + ebase_w + Int64(k_row2) * Int64(cfg.n_half) + Int64(next_chunk_base) + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr + ebase_w + Int64(k_row3) * Int64(cfg.n_half) + Int64(next_chunk_base) + lane_byte_off,
-                        )
+                        if route_active > Int32(0):
+                            next_chunk_base = Int32(nc + 1) * Int32(128)
+                            prefetch_global_l2(
+                                w2_base_addr + ebase_w + Int64(k_row0) * Int64(cfg.n_half) + Int64(next_chunk_base) + lane_byte_off,
+                            )
+                            prefetch_global_l2(
+                                w2_base_addr + ebase_w + Int64(k_row1) * Int64(cfg.n_half) + Int64(next_chunk_base) + lane_byte_off,
+                            )
+                            prefetch_global_l2(
+                                w2_base_addr + ebase_w + Int64(k_row2) * Int64(cfg.n_half) + Int64(next_chunk_base) + lane_byte_off,
+                            )
+                            prefetch_global_l2(
+                                w2_base_addr + ebase_w + Int64(k_row3) * Int64(cfg.n_half) + Int64(next_chunk_base) + lane_byte_off,
+                            )
                 elif cutlass.const_expr(kk + 1 < cfg.num_topk):
                     next_eid_addr = t * Int32(cfg.num_topk) + Int32(kk + 1)
-                    next_eid = Int32(topk_ids[next_eid_addr])
+                    next_eid, next_route_active = _safe_route_eid(
+                        Int32(topk_ids[next_eid_addr]),
+                        Float32(topk_weights[next_eid_addr]),
+                        Int32(cfg.weight_E),
+                    )
                     next_ebase_w = Int64(next_eid) * Int64(cfg.k_dim * cfg.n_half)
                     next_ebase_sf = Int64(next_eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
                     next_cb_idx = lane_cb
                     if next_cb_idx < num_cb:
-                        prefetch_global_l2(
-                            w2_base_addr + next_ebase_w + Int64(k_row0) * Int64(cfg.n_half) + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr + next_ebase_w + Int64(k_row1) * Int64(cfg.n_half) + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr + next_ebase_w + Int64(k_row2) * Int64(cfg.n_half) + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr + next_ebase_w + Int64(k_row3) * Int64(cfg.n_half) + lane_byte_off,
-                        )
-                        next_bsf_off0 = Int64(row_rb0) * Int64(sf_cols * 128) + Int64(next_cb_idx) * Int64(512) + Int64(row_mode_32_0) * Int64(16) + Int64(row_mode_a0) * Int64(4)
-                        next_bsf_off1 = Int64(row_rb1) * Int64(sf_cols * 128) + Int64(next_cb_idx) * Int64(512) + Int64(row_mode_32_1) * Int64(16) + Int64(row_mode_a1) * Int64(4)
-                        next_bsf_off2 = Int64(row_rb2) * Int64(sf_cols * 128) + Int64(next_cb_idx) * Int64(512) + Int64(row_mode_32_2) * Int64(16) + Int64(row_mode_a2) * Int64(4)
-                        next_bsf_off3 = Int64(row_rb3) * Int64(sf_cols * 128) + Int64(next_cb_idx) * Int64(512) + Int64(row_mode_32_3) * Int64(16) + Int64(row_mode_a3) * Int64(4)
-                        prefetch_global_l2(w2s_base_addr + next_ebase_sf + next_bsf_off0)
-                        prefetch_global_l2(w2s_base_addr + next_ebase_sf + next_bsf_off1)
-                        prefetch_global_l2(w2s_base_addr + next_ebase_sf + next_bsf_off2)
-                        prefetch_global_l2(w2s_base_addr + next_ebase_sf + next_bsf_off3)
+                        if next_route_active > Int32(0):
+                            prefetch_global_l2(
+                                w2_base_addr + next_ebase_w + Int64(k_row0) * Int64(cfg.n_half) + lane_byte_off,
+                            )
+                            prefetch_global_l2(
+                                w2_base_addr + next_ebase_w + Int64(k_row1) * Int64(cfg.n_half) + lane_byte_off,
+                            )
+                            prefetch_global_l2(
+                                w2_base_addr + next_ebase_w + Int64(k_row2) * Int64(cfg.n_half) + lane_byte_off,
+                            )
+                            prefetch_global_l2(
+                                w2_base_addr + next_ebase_w + Int64(k_row3) * Int64(cfg.n_half) + lane_byte_off,
+                            )
+                            next_bsf_off0 = Int64(row_rb0) * Int64(sf_cols * 128) + Int64(next_cb_idx) * Int64(512) + Int64(row_mode_32_0) * Int64(16) + Int64(row_mode_a0) * Int64(4)
+                            next_bsf_off1 = Int64(row_rb1) * Int64(sf_cols * 128) + Int64(next_cb_idx) * Int64(512) + Int64(row_mode_32_1) * Int64(16) + Int64(row_mode_a1) * Int64(4)
+                            next_bsf_off2 = Int64(row_rb2) * Int64(sf_cols * 128) + Int64(next_cb_idx) * Int64(512) + Int64(row_mode_32_2) * Int64(16) + Int64(row_mode_a2) * Int64(4)
+                            next_bsf_off3 = Int64(row_rb3) * Int64(sf_cols * 128) + Int64(next_cb_idx) * Int64(512) + Int64(row_mode_32_3) * Int64(16) + Int64(row_mode_a3) * Int64(4)
+                            prefetch_global_l2(w2s_base_addr + next_ebase_sf + next_bsf_off0)
+                            prefetch_global_l2(w2s_base_addr + next_ebase_sf + next_bsf_off1)
+                            prefetch_global_l2(w2s_base_addr + next_ebase_sf + next_bsf_off2)
+                            prefetch_global_l2(w2s_base_addr + next_ebase_sf + next_bsf_off3)
                 kk_off = token_inter_base + Int32(kk) * n_u32_per_expert + chunk_base
                 xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
                 xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
@@ -1113,7 +1165,14 @@ class MoEMicroKernelBackend:
                 route_idx_0 = fc1_task // Int32(cfg.fc1_chunks)
                 t0 = route_idx_0 // Int32(cfg.num_topk)
                 eid_addr_0 = t0 * Int32(cfg.num_topk) + (route_idx_0 - t0 * Int32(cfg.num_topk))
-                gs_fc1_0 = input_gs[Int32(topk_ids[eid_addr_0])]
+                safe_eid_0, route_active_0 = _safe_route_eid(
+                    Int32(topk_ids[eid_addr_0]),
+                    Float32(topk_weights[eid_addr_0]),
+                    Int32(cfg.weight_E),
+                )
+                gs_fc1_0 = Float32(1.0)
+                if route_active_0 > Int32(0):
+                    gs_fc1_0 = input_gs[safe_eid_0]
                 in_blk = tidx
                 while in_blk < Int32(cfg.k_dim // _BLOCK_SIZE):
                     x_base = t0 * Int32(cfg.k_dim) + in_blk * Int32(_BLOCK_SIZE)
@@ -1164,15 +1223,25 @@ class MoEMicroKernelBackend:
             i_chunk_off = chunk_idx * Int32(cfg.i_chunk)
 
             eid_addr = t * Int32(cfg.num_topk) + k_idx
-            eid = Int32(topk_ids[eid_addr])
+            eid, route_active = _safe_route_eid(
+                Int32(topk_ids[eid_addr]),
+                Float32(topk_weights[eid_addr]),
+                Int32(cfg.weight_E),
+            )
             if cutlass.const_expr(self.w4a16_mode and (not self.is_gated) and cfg.k_dim == 2688 and cfg.n == 1856):
                 alpha_fc1 = Float32(1.0)
                 gs_fc1 = Float32(1.0)
                 gs_fc2 = Float32(1.0)
+                if route_active == Int32(0):
+                    alpha_fc1 = Float32(0.0)
             else:
-                alpha_fc1 = w1_alphas[eid]
-                gs_fc1 = input_gs[eid]
-                gs_fc2 = down_input_scale[eid]
+                alpha_fc1 = Float32(0.0)
+                gs_fc1 = Float32(1.0)
+                gs_fc2 = Float32(1.0)
+                if route_active > Int32(0):
+                    alpha_fc1 = w1_alphas[eid]
+                    gs_fc1 = input_gs[eid]
+                    gs_fc2 = down_input_scale[eid]
 
             # ---- Input quantization ----
             if cutlass.const_expr(cfg.k_segments != 2):
@@ -1776,7 +1845,14 @@ class MoEMicroKernelBackend:
                         need_quant_next = Int32(1) if t_next != t else Int32(0)
                 if need_quant_next > Int32(0):
                     next_eid_addr = t_next * Int32(cfg.num_topk) + (next_route - t_next * Int32(cfg.num_topk))
-                    gs_fc1_next = input_gs[Int32(topk_ids[next_eid_addr])]
+                    next_eid, next_route_active = _safe_route_eid(
+                        Int32(topk_ids[next_eid_addr]),
+                        Float32(topk_weights[next_eid_addr]),
+                        Int32(cfg.weight_E),
+                    )
+                    gs_fc1_next = Float32(1.0)
+                    if next_route_active > Int32(0):
+                        gs_fc1_next = input_gs[next_eid]
                     next_buf_base = (Int32(1) - buf_idx) * Int32(cfg.smem_xh_size)
                     in_blk = tidx
                     while in_blk < Int32(cfg.k_dim // _BLOCK_SIZE):

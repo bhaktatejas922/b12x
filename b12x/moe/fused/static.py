@@ -937,43 +937,52 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                         weight = topk_weights[token_loop_idx * num_topk + topk_slot].to(cutlass.Float32)
                         local_expert_id = Int32(0)
                         row = Int32(0)
-                        prior_local_expert_id = atomic_cas_global_i32(
-                            get_ptr_as_int64(global_to_local_expert, expert_id),
-                            Int32(-1),
-                            Int32(-2),
-                        )
-                        if prior_local_expert_id == Int32(-1):
-                            local_expert_id = atomic_add_global_i32(
-                                get_ptr_as_int64(active_expert_count, Int32(0)),
-                                Int32(1),
-                            )
-                            weight_expert_ids[local_expert_id] = expert_id
-                            st_global_release_i32(
-                                get_ptr_as_int64(global_to_local_expert, expert_id),
-                                local_expert_id,
-                            )
+                        if weight != cutlass.Float32(0.0):
+                            if expert_id >= Int32(0):
+                                if expert_id < num_global_experts:
+                                    prior_local_expert_id = atomic_cas_global_i32(
+                                        get_ptr_as_int64(global_to_local_expert, expert_id),
+                                        Int32(-1),
+                                        Int32(-2),
+                                    )
+                                    if prior_local_expert_id == Int32(-1):
+                                        local_expert_id = atomic_add_global_i32(
+                                            get_ptr_as_int64(active_expert_count, Int32(0)),
+                                            Int32(1),
+                                        )
+                                        weight_expert_ids[local_expert_id] = expert_id
+                                        st_global_release_i32(
+                                            get_ptr_as_int64(global_to_local_expert, expert_id),
+                                            local_expert_id,
+                                        )
+                                    else:
+                                        if prior_local_expert_id == Int32(-2):
+                                            spin_wait_global_eq_i32(
+                                                get_ptr_as_int64(global_to_local_expert, expert_id),
+                                                Int32(-2),
+                                            )
+                                            prior_local_expert_id = ld_global_acquire_i32(
+                                                get_ptr_as_int64(global_to_local_expert, expert_id),
+                                            )
+                                        local_expert_id = prior_local_expert_id
+                                    row = atomic_add_global_i32(
+                                        get_ptr_as_int64(row_counts, local_expert_id),
+                                        Int32(1),
+                                    )
+                                    map_idx = local_expert_id * max_rows + row
+                                    st_global_i32(get_ptr_as_int64(token_map, map_idx), token_loop_idx)
+                                    st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
+                                    if cutlass.const_expr(self.deterministic_reduce):
+                                        st_global_i32(
+                                            get_ptr_as_int64(pair_map, map_idx),
+                                            token_loop_idx * num_topk + topk_slot,
+                                        )
+                                else:
+                                    local_expert_id = Int32(-1)
+                            else:
+                                local_expert_id = Int32(-1)
                         else:
-                            if prior_local_expert_id == Int32(-2):
-                                spin_wait_global_eq_i32(
-                                    get_ptr_as_int64(global_to_local_expert, expert_id),
-                                    Int32(-2),
-                                )
-                                prior_local_expert_id = ld_global_acquire_i32(
-                                    get_ptr_as_int64(global_to_local_expert, expert_id),
-                                )
-                            local_expert_id = prior_local_expert_id
-                        row = atomic_add_global_i32(
-                            get_ptr_as_int64(row_counts, local_expert_id),
-                            Int32(1),
-                        )
-                        map_idx = local_expert_id * max_rows + row
-                        st_global_i32(get_ptr_as_int64(token_map, map_idx), token_loop_idx)
-                        st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
-                        if cutlass.const_expr(self.deterministic_reduce):
-                            st_global_i32(
-                                get_ptr_as_int64(pair_map, map_idx),
-                                token_loop_idx * num_topk + topk_slot,
-                            )
+                            local_expert_id = Int32(-1)
                         st_shared_i32(
                             route_local_expert_base_addr + topk_slot * Int32(4),
                             local_expert_id,
@@ -1010,30 +1019,31 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                         local_expert_id = ld_shared_i32_relaxed(
                             route_local_expert_base_addr + topk_slot * Int32(4)
                         )
-                        row = ld_shared_i32_relaxed(
-                            route_row_base_addr + topk_slot * Int32(4)
-                        )
-                        output_offset = (
-                            local_expert_id * max_rows * output_bytes_per_row
-                            + row * output_bytes_per_row
-                            + sf_idx * Int32(8)
-                        )
-                        st_global_u64(get_ptr_as_int64(packed_a_storage, output_offset), packed64)
+                        if local_expert_id >= Int32(0):
+                            row = ld_shared_i32_relaxed(
+                                route_row_base_addr + topk_slot * Int32(4)
+                            )
+                            output_offset = (
+                                local_expert_id * max_rows * output_bytes_per_row
+                                + row * output_bytes_per_row
+                                + sf_idx * Int32(8)
+                            )
+                            st_global_u64(get_ptr_as_int64(packed_a_storage, output_offset), packed64)
 
-                        m_tile_idx = row // Int32(32 * 4)
-                        k_tile_idx = sf_idx // Int32(4)
-                        outer_m_idx = row % Int32(32)
-                        inner_m_idx = (row % Int32(32 * 4)) // Int32(32)
-                        inner_k_idx = sf_idx % Int32(4)
-                        scale_offset = (
-                            local_expert_id * expert_scale_stride
-                            + m_tile_idx * num_k_tiles * Int32(32 * 4 * 4)
-                            + k_tile_idx * Int32(32 * 4 * 4)
-                            + outer_m_idx * Int32(4 * 4)
-                            + inner_m_idx * Int32(4)
-                            + inner_k_idx
-                        )
-                        scale_storage[scale_offset] = scale_byte
+                            m_tile_idx = row // Int32(32 * 4)
+                            k_tile_idx = sf_idx // Int32(4)
+                            outer_m_idx = row % Int32(32)
+                            inner_m_idx = (row % Int32(32 * 4)) // Int32(32)
+                            inner_k_idx = sf_idx % Int32(4)
+                            scale_offset = (
+                                local_expert_id * expert_scale_stride
+                                + m_tile_idx * num_k_tiles * Int32(32 * 4 * 4)
+                                + k_tile_idx * Int32(32 * 4 * 4)
+                                + outer_m_idx * Int32(4 * 4)
+                                + inner_m_idx * Int32(4)
+                                + inner_k_idx
+                            )
+                            scale_storage[scale_offset] = scale_byte
                         topk_slot += Int32(1)
                     sf_idx += Int32(self.threads_per_cta)
 
@@ -1111,10 +1121,16 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
             while pair_idx < total_pairs:
                 token_idx = Int32(0)
                 weight = cutlass.Float32(0.0)
+                route_pair_active = Int32(1)
                 if cutlass.const_expr(not self.single_token):
                     expert_id = topk_ids[pair_idx].to(Int32)
                     token_idx = pair_idx // num_topk
                     weight = topk_weights[pair_idx].to(cutlass.Float32)
+                    route_pair_active = Int32(0)
+                    if weight != cutlass.Float32(0.0):
+                        if expert_id >= Int32(0):
+                            if expert_id < num_global_experts:
+                                route_pair_active = Int32(1)
 
                 local_expert_id = Int32(0)
                 row = Int32(0)
@@ -1123,42 +1139,46 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
                     expert_id = topk_ids[local_expert_id].to(Int32)
                 else:
                     if is_cta_leader > Int32(0):
-                        prior_local_expert_id = atomic_cas_global_i32(
-                            get_ptr_as_int64(global_to_local_expert, expert_id),
-                            Int32(-1),
-                            Int32(-2),
-                        )
-                        if prior_local_expert_id == Int32(-1):
-                            local_expert_id = atomic_add_global_i32(
-                                get_ptr_as_int64(active_expert_count, Int32(0)),
+                        if route_pair_active == Int32(0):
+                            st_shared_i32(ctrl_base_addr + Int32(0), Int32(-1))
+                            st_shared_i32(ctrl_base_addr + Int32(4), Int32(0))
+                        else:
+                            prior_local_expert_id = atomic_cas_global_i32(
+                                get_ptr_as_int64(global_to_local_expert, expert_id),
+                                Int32(-1),
+                                Int32(-2),
+                            )
+                            if prior_local_expert_id == Int32(-1):
+                                local_expert_id = atomic_add_global_i32(
+                                    get_ptr_as_int64(active_expert_count, Int32(0)),
+                                    Int32(1),
+                                )
+                                weight_expert_ids[local_expert_id] = expert_id
+                                st_global_release_i32(
+                                    get_ptr_as_int64(global_to_local_expert, expert_id),
+                                    local_expert_id,
+                                )
+                            else:
+                                if prior_local_expert_id == Int32(-2):
+                                    spin_wait_global_eq_i32(
+                                        get_ptr_as_int64(global_to_local_expert, expert_id),
+                                        Int32(-2),
+                                    )
+                                    prior_local_expert_id = ld_global_acquire_i32(
+                                        get_ptr_as_int64(global_to_local_expert, expert_id),
+                                    )
+                                local_expert_id = prior_local_expert_id
+                            row = atomic_add_global_i32(
+                                get_ptr_as_int64(row_counts, local_expert_id),
                                 Int32(1),
                             )
-                            weight_expert_ids[local_expert_id] = expert_id
-                            st_global_release_i32(
-                                get_ptr_as_int64(global_to_local_expert, expert_id),
-                                local_expert_id,
-                            )
-                        else:
-                            if prior_local_expert_id == Int32(-2):
-                                spin_wait_global_eq_i32(
-                                    get_ptr_as_int64(global_to_local_expert, expert_id),
-                                    Int32(-2),
-                                )
-                                prior_local_expert_id = ld_global_acquire_i32(
-                                    get_ptr_as_int64(global_to_local_expert, expert_id),
-                                )
-                            local_expert_id = prior_local_expert_id
-                        row = atomic_add_global_i32(
-                            get_ptr_as_int64(row_counts, local_expert_id),
-                            Int32(1),
-                        )
-                        map_idx = local_expert_id * max_rows + row
-                        st_global_i32(get_ptr_as_int64(token_map, map_idx), token_idx)
-                        st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
-                        if cutlass.const_expr(self.deterministic_reduce):
-                            st_global_i32(get_ptr_as_int64(pair_map, map_idx), pair_idx)
-                        st_shared_i32(ctrl_base_addr + Int32(0), local_expert_id)
-                        st_shared_i32(ctrl_base_addr + Int32(4), row)
+                            map_idx = local_expert_id * max_rows + row
+                            st_global_i32(get_ptr_as_int64(token_map, map_idx), token_idx)
+                            st_global_f32(get_ptr_as_int64(token_weights, map_idx), weight)
+                            if cutlass.const_expr(self.deterministic_reduce):
+                                st_global_i32(get_ptr_as_int64(pair_map, map_idx), pair_idx)
+                            st_shared_i32(ctrl_base_addr + Int32(0), local_expert_id)
+                            st_shared_i32(ctrl_base_addr + Int32(4), row)
                     cute.arch.sync_threads()
                     local_expert_id = ld_shared_i32_relaxed(ctrl_base_addr + Int32(0))
                     row = ld_shared_i32_relaxed(ctrl_base_addr + Int32(4))
@@ -1175,6 +1195,9 @@ class MoEStaticKernelBackend(_MoEStaticKernelBase):
 
                 # Distribute quantization across ALL CTA threads, not just leader.
                 # Each FP4 block (16 elements) is independent — perfect parallelism.
+                if local_expert_id < Int32(0):
+                    should_quantize = Int32(0)
+
                 if should_quantize > Int32(0):
                     scale_idx = Int32(0) if cutlass.const_expr(self.share_expert_scales) else quant_expert_id
                     gs_value = input_global_scale[scale_idx].to(cutlass.Float32)

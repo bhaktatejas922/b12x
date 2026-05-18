@@ -16,7 +16,7 @@ import os
 import pathlib
 import statistics
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Iterator
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -47,6 +47,19 @@ class Metrics:
 
 
 @dataclass
+class RoutingInvariants:
+    implementation: str | None
+    expected_routed_rows: int
+    row_count_sum: int | None
+    active_expert_count: int | None
+    routed_rows_capacity: int | None
+    padded_output_norm: float
+    row_count_matches: bool | None
+    row_count_applicable: bool
+    padded_output_zero: bool
+
+
+@dataclass
 class Result:
     active: int
     capacity: int
@@ -59,6 +72,7 @@ class Result:
     pad_weight_mode: str
     force_dynamic: bool
     metrics: Metrics
+    routing_invariants: RoutingInvariants
     active_median_us: float
     capacity_median_us: float
     counters: dict[str, int]
@@ -268,6 +282,51 @@ def compare(active: torch.Tensor, capacity: torch.Tensor, *, active_rows: int) -
     )
 
 
+def summarize_routing_invariants(
+    workspace_pool,
+    capacity_output: torch.Tensor,
+    *,
+    active_rows: int,
+    topk: int,
+) -> RoutingInvariants:
+    workspaces = list(getattr(workspace_pool, "workspaces", {}).values())
+    workspace = workspaces[-1] if workspaces else None
+    expected_routed_rows = active_rows * topk
+    row_count_sum = None
+    active_expert_count = None
+    routed_rows_capacity = None
+    implementation = None
+
+    if workspace is not None:
+        implementation = getattr(workspace, "implementation", None)
+        row_counts = getattr(workspace, "row_counts", None)
+        if row_counts is not None:
+            row_count_sum = int(row_counts.sum().item())
+        active_count = getattr(workspace, "active_expert_count", None)
+        if active_count is not None:
+            active_expert_count = int(active_count[0].item())
+        routed_rows_capacity = getattr(workspace, "routed_rows_capacity", None)
+        if routed_rows_capacity is not None:
+            routed_rows_capacity = int(routed_rows_capacity)
+
+    padded = capacity_output[active_rows:].float().reshape(-1)
+    padded_output_norm = float(torch.linalg.vector_norm(padded).item()) if padded.numel() else 0.0
+    row_count_matches = (
+        None if row_count_sum is None else row_count_sum == expected_routed_rows
+    )
+    return RoutingInvariants(
+        implementation=implementation,
+        expected_routed_rows=expected_routed_rows,
+        row_count_sum=row_count_sum,
+        active_expert_count=active_expert_count,
+        routed_rows_capacity=routed_rows_capacity,
+        padded_output_norm=padded_output_norm,
+        row_count_matches=row_count_matches,
+        row_count_applicable=row_count_sum is not None,
+        padded_output_zero=padded_output_norm <= 0.0,
+    )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--active", type=int, default=32)
@@ -300,6 +359,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iters", type=int, default=5)
     parser.add_argument("--cosine-threshold", type=float, default=0.999)
     parser.add_argument("--max-abs-threshold", type=float, default=0.0)
+    parser.add_argument(
+        "--invariant-only",
+        action="store_true",
+        help=(
+            "Pass on graph-padding invariants only: zero padded output and "
+            "B12X routed-row counters equal active*topk. This is the right "
+            "oracle for graph bucket padding; active-only/capacity launches "
+            "are separate schedules and are not expected to be bit-identical."
+        ),
+    )
     parser.add_argument("--output", type=pathlib.Path, default=None)
     return parser.parse_args()
 
@@ -316,7 +385,10 @@ def main() -> int:
     capacity_output = torch.empty((args.capacity, args.hidden), dtype=torch.bfloat16, device=device)
     active_workspace = allocate_tp_moe_workspace_pool()
     capacity_workspace = allocate_tp_moe_workspace_pool()
-    env = {"B12X_DSV4_SILU_DIRECT": "0"}
+    env = {
+        "B12X_DSV4_SILU_DIRECT": "0",
+        "B12X_DSV4_DYNAMIC_MOE_BACKEND": "b12x",
+    }
     if args.force_dynamic:
         env["B12X_STATIC_COMPACT_CUTOVER_PAIRS"] = "0"
 
@@ -376,11 +448,35 @@ def main() -> int:
         counters_after = get_tp_moe_debug_counters()
 
     metrics = compare(active_output, capacity_output, active_rows=args.active)
-    passed = (
+    routing_invariants = summarize_routing_invariants(
+        capacity_workspace,
+        capacity_output,
+        active_rows=args.active,
+        topk=args.topk,
+    )
+    counters = counter_delta(counters_before, counters_after)
+    row_count_ok = routing_invariants.row_count_matches
+    if (
+        counters.get("micro_direct_launch_hits", 0) > 0
+        and routing_invariants.implementation == "static"
+        and routing_invariants.row_count_sum == 0
+    ):
+        routing_invariants = replace(
+            routing_invariants,
+            row_count_applicable=False,
+        )
+        row_count_ok = True
+    exact_output_passed = (
         metrics.finite
         and metrics.cosine >= args.cosine_threshold
         and metrics.max_abs <= args.max_abs_threshold
     )
+    invariant_passed = bool(
+        metrics.finite
+        and routing_invariants.padded_output_zero
+        and row_count_ok
+    )
+    passed = invariant_passed if args.invariant_only else exact_output_passed
     result = Result(
         active=args.active,
         capacity=args.capacity,
@@ -393,9 +489,10 @@ def main() -> int:
         pad_weight_mode=args.pad_weight_mode,
         force_dynamic=bool(args.force_dynamic),
         metrics=metrics,
+        routing_invariants=routing_invariants,
         active_median_us=median_us(active_times),
         capacity_median_us=median_us(capacity_times),
-        counters=counter_delta(counters_before, counters_after),
+        counters=counters,
         passed=passed,
     )
 
@@ -406,8 +503,13 @@ def main() -> int:
         f"force_dynamic={args.force_dynamic} "
         f"max_abs={metrics.max_abs:.8f} mean_abs={metrics.mean_abs:.8f} "
         f"cos={metrics.cosine:.10f} active_us={result.active_median_us:.1f} "
-        f"capacity_us={result.capacity_median_us:.1f} counters={result.counters} "
-        f"pass={passed}"
+        f"capacity_us={result.capacity_median_us:.1f} "
+        f"routed_rows={routing_invariants.row_count_sum}/"
+        f"{routing_invariants.expected_routed_rows} "
+        f"row_count_applicable={routing_invariants.row_count_applicable} "
+        f"padded_norm={routing_invariants.padded_output_norm:.8f} "
+        f"counters={result.counters} exact_pass={exact_output_passed} "
+        f"invariant_pass={invariant_passed} pass={passed}"
     )
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
