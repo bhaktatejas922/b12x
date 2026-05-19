@@ -137,3 +137,19 @@ def test_end_barrier_is_enabled_by_default_and_can_opt_out(monkeypatch: pytest.M
     assert ar._end_barrier_enabled()
     monkeypatch.setenv("B12X_PCIE_AR_END_BARRIER", "0")
     assert not ar._end_barrier_enabled()
+
+
+def test_graph_and_eager_outputs_use_disjoint_pools() -> None:
+    fake_runtime = SimpleNamespace(device=torch.device("cpu"), exchange_group=object())
+    bundle = ar._RuntimeBundle(fake_runtime)
+
+    graph_out = bundle.get_output((4, 4096), torch.bfloat16, allow_alloc=True)
+    eager_out0 = bundle.get_eager_output((4, 4096), torch.bfloat16, allow_alloc=True)
+    eager_out1 = bundle.get_eager_output((4, 4096), torch.bfloat16, allow_alloc=True)
+
+    assert graph_out is not None
+    assert eager_out0 is not None
+    assert eager_out1 is not None
+    assert graph_out.data_ptr() != eager_out0.data_ptr()
+    assert eager_out0.data_ptr() != eager_out1.data_ptr()
+    assert bundle.get_output((4, 4096), torch.bfloat16, allow_alloc=False) is graph_out

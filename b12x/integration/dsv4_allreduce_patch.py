@@ -124,6 +124,7 @@ _BASE_GRAPH_ROWS = (
 _EAGLE_DRAFT_ROWS = tuple(rows * 4 for rows in (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64))
 _DEFAULT_PREWARM_ROWS = tuple(dict.fromkeys((*_BASE_GRAPH_ROWS, *_EAGLE_DRAFT_ROWS)))
 _DEFAULT_PREWARM = ";".join(f"{rows},{_DSV4_HIDDEN}" for rows in _DEFAULT_PREWARM_ROWS)
+_EAGER_OUTPUT_SLOTS = 4
 _TRACE_LOCK = threading.Lock()
 _TRACE_COUNTS: dict[Tuple[str, Tuple[int, ...], str, bool], int] = {}
 _TRACE_REGISTERED = False
@@ -398,15 +399,28 @@ class _RuntimeBundle:
     """
 
     def __init__(self, runtime: PCIeOneshotAllReduce):
+        # `runtime` is the graph/capture runtime.  CUDA graph replay is not
+        # visible to Python, so eager collectives must not share its signal
+        # counters or output buffers.
         self.runtime = runtime
+        self._eager_runtime: Optional[PCIeOneshotAllReduce] = None
+        self._eager_runtime_lock = threading.Lock()
         # Output-buffer pool keyed by ``(shape, dtype)``.  Allocated up front
         # by :meth:`warmup` so subsequent allreduce calls can reuse a stable
         # device pointer (critical for cuda graph replay).
         self._out_pool: Dict[Tuple[Tuple[int, ...], torch.dtype], torch.Tensor] = {}
+        self._eager_out_pool: Dict[
+            Tuple[Tuple[int, ...], torch.dtype], Tuple[torch.Tensor, ...]
+        ] = {}
+        self._eager_out_next_slot: Dict[Tuple[Tuple[int, ...], torch.dtype], int] = {}
         self._mhc_out_pool: Dict[
             Tuple[Tuple[int, ...], torch.dtype], Tuple[torch.Tensor, torch.Tensor]
         ] = {}
         self._mhc_out_next_slot: Dict[Tuple[Tuple[int, ...], torch.dtype], int] = {}
+        self._eager_mhc_out_pool: Dict[
+            Tuple[Tuple[int, ...], torch.dtype], Tuple[torch.Tensor, ...]
+        ] = {}
+        self._eager_mhc_out_next_slot: Dict[Tuple[Tuple[int, ...], torch.dtype], int] = {}
         # Persistent input scratch pool used during warmup so the kernel JITs
         # and registers IPC handles against device pointers that survive past
         # the warmup function.  Keeping these alive also guarantees that the
@@ -414,11 +428,29 @@ class _RuntimeBundle:
         # patch.
         self._warmup_inputs: Dict[Tuple[Tuple[int, ...], torch.dtype], torch.Tensor] = {}
         self._warmup_done: set[Tuple[Tuple[int, ...], torch.dtype]] = set()
+        self._eager_warmup_done: set[Tuple[Tuple[int, ...], torch.dtype]] = set()
         self._lock = threading.Lock()
         self._collective_lock = threading.Lock()
         self._comm_stream: Optional[torch.cuda.Stream] = None
         self._last_collective_event: Optional[torch.cuda.Event] = None
         self._event_refs: deque[torch.cuda.Event] = deque(maxlen=256)
+
+    def ensure_eager_runtime(self) -> PCIeOneshotAllReduce:
+        """Return a runtime reserved for non-captured eager collectives."""
+
+        runtime = self._eager_runtime
+        if runtime is not None:
+            return runtime
+        with self._eager_runtime_lock:
+            runtime = self._eager_runtime
+            if runtime is not None:
+                return runtime
+            exchange_group = self.runtime.exchange_group
+            if exchange_group is None:
+                raise RuntimeError("eager PCIe AR runtime requires an exchange group")
+            runtime = _create_pcie_runtime(exchange_group, self.runtime.device)
+            self._eager_runtime = runtime
+            return runtime
 
     def _get_comm_stream(self) -> torch.cuda.Stream:
         if self._comm_stream is None:
@@ -441,6 +473,7 @@ class _RuntimeBundle:
         if torch.cuda.is_current_stream_capturing():
             self.runtime.all_reduce(inp, out=out)
             return
+        runtime = self.ensure_eager_runtime()
 
         device = inp.device
         with self._collective_lock:
@@ -454,7 +487,7 @@ class _RuntimeBundle:
             comm_stream = self._get_comm_stream()
             with torch.cuda.stream(comm_stream):
                 comm_stream.wait_event(ready)
-                self.runtime.all_reduce(inp, out=out)
+                runtime.all_reduce(inp, out=out)
                 done.record(comm_stream)
             current.wait_event(done)
             self._remember_event(done)
@@ -476,6 +509,7 @@ class _RuntimeBundle:
                 comb,
                 out=out,
             )
+        runtime = self.ensure_eager_runtime()
 
         device = inp.device
         with self._collective_lock:
@@ -489,7 +523,7 @@ class _RuntimeBundle:
             comm_stream = self._get_comm_stream()
             with torch.cuda.stream(comm_stream):
                 comm_stream.wait_event(ready)
-                result = self.runtime.all_reduce_mhc_post(
+                result = runtime.all_reduce_mhc_post(
                     inp,
                     residual,
                     post,
@@ -546,6 +580,30 @@ class _RuntimeBundle:
             self._out_pool[key] = out
             return out
 
+    def get_eager_output(
+        self,
+        shape: Tuple[int, ...],
+        dtype: torch.dtype,
+        *,
+        allow_alloc: bool,
+    ) -> Optional[torch.Tensor]:
+        key = (tuple(shape), dtype)
+        with self._lock:
+            cached = self._eager_out_pool.get(key)
+            if cached is not None:
+                slot = self._eager_out_next_slot.get(key, 0)
+                self._eager_out_next_slot[key] = (slot + 1) % len(cached)
+                return cached[slot]
+            if not allow_alloc:
+                return None
+            outputs = tuple(
+                torch.empty(shape, dtype=dtype, device=self.runtime.device)
+                for _ in range(_EAGER_OUTPUT_SLOTS)
+            )
+            self._eager_out_pool[key] = outputs
+            self._eager_out_next_slot[key] = 1 % len(outputs)
+            return outputs[0]
+
     def has_output(self, shape: Tuple[int, ...], dtype: torch.dtype) -> bool:
         return (tuple(shape), dtype) in self._out_pool
 
@@ -571,6 +629,30 @@ class _RuntimeBundle:
             )
             self._mhc_out_pool[key] = outputs
             self._mhc_out_next_slot[key] = 1
+            return outputs[0]
+
+    def get_eager_mhc_output(
+        self,
+        shape: Tuple[int, ...],
+        dtype: torch.dtype,
+        *,
+        allow_alloc: bool,
+    ) -> Optional[torch.Tensor]:
+        key = (tuple(shape), dtype)
+        with self._lock:
+            cached = self._eager_mhc_out_pool.get(key)
+            if cached is not None:
+                slot = self._eager_mhc_out_next_slot.get(key, 0)
+                self._eager_mhc_out_next_slot[key] = (slot + 1) % len(cached)
+                return cached[slot]
+            if not allow_alloc:
+                return None
+            outputs = tuple(
+                torch.empty(shape, dtype=dtype, device=self.runtime.device)
+                for _ in range(_EAGER_OUTPUT_SLOTS)
+            )
+            self._eager_mhc_out_pool[key] = outputs
+            self._eager_mhc_out_next_slot[key] = 1 % len(outputs)
             return outputs[0]
 
     # ------------------------------------------------------------------
@@ -629,6 +711,42 @@ class _RuntimeBundle:
         #    caller starts a graph capture on this device.
         torch.cuda.synchronize(device=device)
 
+    def warmup_eager(
+        self,
+        shapes: Iterable[Tuple[int, int]],
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        """Pre-create the eager runtime and output rings outside capture.
+
+        Eager serving calls can overlap with graph replay.  They therefore use
+        a separate PCIe AR runtime and separate output storage from captured
+        graphs, but still get the same no-JIT/no-IPC hot path before traffic.
+        """
+
+        runtime = self.ensure_eager_runtime()
+        device = runtime.device
+        for t, h in shapes:
+            key = ((t, h), dtype)
+            with self._lock:
+                if key in self._eager_warmup_done:
+                    continue
+            shape = (t, h)
+            inp = torch.zeros(shape, dtype=dtype, device=device)
+            out = self.get_eager_output(shape, dtype, allow_alloc=True)
+            try:
+                if runtime.should_allreduce(inp):
+                    runtime.all_reduce(inp, out=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[b12x AR] eager warmup failed for shape=%s dtype=%s: %s",
+                    shape,
+                    dtype,
+                    exc,
+                )
+            with self._lock:
+                self._eager_warmup_done.add(key)
+        torch.cuda.synchronize(device=device)
+
     def warmup_mhc_post(
         self,
         shapes: Iterable[Tuple[int, int]],
@@ -665,6 +783,15 @@ class _RuntimeBundle:
                 )
         torch.cuda.synchronize(device=device)
 
+    def close(self) -> None:
+        for runtime in (self.runtime, self._eager_runtime):
+            if runtime is None:
+                continue
+            try:
+                runtime.close()
+            except Exception:  # noqa: BLE001
+                pass
+
 
 def _runtime_key(group: ProcessGroup, device: torch.device) -> Tuple[int, int, int]:
     """Stable key — id() of the group object plus the device index."""
@@ -673,6 +800,19 @@ def _runtime_key(group: ProcessGroup, device: torch.device) -> Tuple[int, int, i
     world_size = dist.get_world_size(group=group)
     device_index = device.index if device.index is not None else 0
     return (id(group), world_size, device_index)
+
+
+def _create_pcie_runtime(
+    exchange_group: ProcessGroup,
+    device: torch.device,
+) -> PCIeOneshotAllReduce:
+    return PCIeOneshotAllReduce.from_exchange_group(
+        exchange_group=exchange_group,
+        device=device,
+        eager_buffer_bytes=_DEFAULT_EAGER_BYTES,
+        max_size=_DEFAULT_EAGER_BYTES,
+        end_barrier=_end_barrier_enabled(),
+    )
 
 
 def _get_or_create_runtime(
@@ -713,13 +853,7 @@ def _get_or_create_runtime(
         if bundle is not None:
             return bundle
         try:
-            runtime = PCIeOneshotAllReduce.from_exchange_group(
-                exchange_group=group,
-                device=device,
-                eager_buffer_bytes=_DEFAULT_EAGER_BYTES,
-                max_size=_DEFAULT_EAGER_BYTES,
-                end_barrier=_end_barrier_enabled(),
-            )
+            runtime = _create_pcie_runtime(group, device)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "[b12x AR] failed to initialise PCIe oneshot runtime (world_size=%d, device=%s): %s",
@@ -831,13 +965,27 @@ def _b12x_all_reduce(group_coordinator: Any, input_: torch.Tensor) -> Optional[t
         _record_trace("reject_no_runtime", input_, capturing=capturing)
         return None
 
-    runtime = bundle.runtime
+    try:
+        runtime = bundle.runtime if capturing else bundle.ensure_eager_runtime()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[b12x AR] failed to initialise eager PCIe oneshot runtime "
+            "(shape=%s, dtype=%s): %s",
+            tuple(input_.shape),
+            input_.dtype,
+            exc,
+        )
+        _record_trace("reject_no_runtime", input_, capturing=capturing)
+        return None
     if not runtime.should_allreduce(input_):
         _record_trace("reject_runtime_should_false", input_, capturing=capturing)
         return None
 
     # Output buffer: must come from the pre-allocated pool when capturing.
-    out = bundle.get_output(tuple(input_.shape), input_.dtype, allow_alloc=not capturing)
+    if capturing:
+        out = bundle.get_output(tuple(input_.shape), input_.dtype, allow_alloc=False)
+    else:
+        out = bundle.get_eager_output(tuple(input_.shape), input_.dtype, allow_alloc=True)
     if out is None:
         # Capture-time fall-through: shape was not pre-warmed.  Logging this
         # at WARN once per (capture, shape) would be ideal but we keep it
@@ -932,9 +1080,18 @@ def b12x_all_reduce_mhc_post(
     bundle = _get_or_create_runtime(exchange_group, device, allow_create=not capturing)
     if bundle is None or not bundle.runtime.should_allreduce(input_):
         return None
+    try:
+        runtime = bundle.runtime if capturing else bundle.ensure_eager_runtime()
+    except Exception:  # noqa: BLE001
+        return None
+    if not runtime.should_allreduce(input_):
+        return None
 
     out_shape = tuple(residual.shape)
-    out = bundle.get_mhc_output(out_shape, residual.dtype, allow_alloc=not capturing)
+    if capturing:
+        out = bundle.get_mhc_output(out_shape, residual.dtype, allow_alloc=False)
+    else:
+        out = bundle.get_eager_mhc_output(out_shape, residual.dtype, allow_alloc=True)
     if out is None:
         if _verbose():
             logger.warning(
@@ -1002,6 +1159,7 @@ def _make_graph_capture_wrapper(original_graph_capture):
                 shapes = _capture_prewarm_shapes(os.environ.get(_ENV_PREWARM))
                 try:
                     bundle.warmup(shapes, dtype=torch.bfloat16)
+                    bundle.warmup_eager(shapes, dtype=torch.bfloat16)
                     if _fused_mhc_post_enabled():
                         bundle.warmup_mhc_post(
                             shapes,
@@ -1124,10 +1282,7 @@ def reset_runtime_cache() -> None:
     """Drop cached runtimes — primarily for tests."""
     with _RUNTIME_LOCK:
         for bundle in list(_RUNTIMES.values()):
-            try:
-                bundle.runtime.close()
-            except Exception:  # noqa: BLE001
-                pass
+            bundle.close()
         _RUNTIMES.clear()
 
 
