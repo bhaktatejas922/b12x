@@ -7,10 +7,12 @@ Activated by setting ``B12X_USE_PCIE_AR=1`` in the environment.  When activated,
 * ``sglang.srt.distributed.parallel_state.GroupCoordinator.all_reduce``
 * ``sglang.srt.distributed.parallel_state.GroupCoordinator.graph_capture``
 
-so that BF16 allreduces on (T, 4096) with T <= 32 are handled by
-:class:`b12x.distributed.PCIeOneshotAllReduce`.  An explicit diagnostic opt-in
-can extend this to T <= 64 after exact-shape microbench validation.  All other
-shapes/dtypes fall through to the original NCCL/sglang path.
+so that BF16 allreduces on (T, 4096) are handled by
+:class:`b12x.distributed.PCIeOneshotAllReduce` for DSv4 graph-bucketed decode
+and EAGLE draft/verify rows.  Production bs64 with draft_tokens=4 reaches
+256x4096, so these rows stay on the B12X path instead of alternating between
+custom AR and NCCL in the same hot step.  All other shapes/dtypes fall through
+to the original NCCL/sglang path.
 
 v2 changes (track-A v2):
 - The graph_capture wrapper now PRE-INITIALISES the b12x runtime and PRE-WARMS
@@ -22,10 +24,9 @@ v2 changes (track-A v2):
   ``max_bs * 4096`` per shape) and reused on the patched call.  If a request
   arrives during capture for a shape we did NOT pre-warm, we fall through to
   the original NCCL path instead of allocating a new buffer.
-- ``B12X_PCIE_AR_PREWARM_SHAPES`` env var controls the set of shapes warmed
-  before capture.  Unsupported rows are filtered out by the production
-  predicate, so the broad default is still conservative unless T64 is
-  explicitly enabled.
+- ``B12X_PCIE_AR_PREWARM_SHAPES`` env var controls additional shapes warmed
+  before capture.  DSv4 graph and EAGLE draft rows are always appended, so an
+  old short env list cannot leave 96/128/256 cold.
 - ``B12X_USE_PCIE_AR_NOGRAPH=1`` remains as a final fallback that disables
   b12x while a stream is being captured.
 - ``B12X_PCIE_AR_END_BARRIER=1`` is the production default so a custom AR call
@@ -67,15 +68,17 @@ logger = logging.getLogger(__name__)
 # 4096; MoE intermediate paths surface 2048 and 7168.
 _DSV4_HIDDEN = 4096
 _DSV4_HIDDENS_FAST_PATH = (4096,)
-# Maximum number of tokens (rows) we accept on the fast path.  The standalone
-# PCIe oneshot path has a verified small-T win, but the known T=64 broadening
-# regressed against NCCL.  Keep this ceiling conservative unless a benchmark
-# proves a new fused/overlapped path.
-_DSV4_MAX_TOKENS = 32
-_DSV4_EXTENDED_MAX_TOKENS = 64
+# Maximum number of rows accepted on the DSv4 fast path. EAGLE draft/verify
+# all-reduces use graph bucket rows multiplied by speculative draft tokens. For
+# the production bs64, draft_tokens=4 contract, the largest live shape is
+# 256x4096 BF16. TP4 graph replay microbenches cover 96 and 256 rows with rank
+# skew before this path is promoted.
+_DSV4_MAX_TOKENS = 256
+_DSV4_EXTENDED_MAX_TOKENS = 256
 # Default eager-buffer size — needs to fit the largest fast-path AR.
-# 64 tokens * 4096 hidden * 2 bytes BF16 = 512 KB.  Round up to 1 MB.
-_DEFAULT_EAGER_BYTES = 1 * 1024 * 1024  # 1 MB
+# 256 tokens * 4096 hidden * 2 bytes BF16 = 2 MB. Use 4 MB for alignment and
+# narrow diagnostic shape growth without reallocating in graph paths.
+_DEFAULT_EAGER_BYTES = 4 * 1024 * 1024  # 4 MB
 
 # Module-level latch / singletons so that the patch is idempotent and the b12x
 # runtime survives across all workers in a single process.
@@ -94,11 +97,32 @@ _ENV_FUSED_MHC_HC = "B12X_PCIE_AR_MHC_POST_HC"
 _ENV_TRACE_PATH = "B12X_PCIE_AR_TRACE_PATH"
 _ENV_ALLOW_T64 = "B12X_PCIE_AR_ALLOW_T64"
 _ENV_END_BARRIER = "B12X_PCIE_AR_END_BARRIER"
-_DEFAULT_PREWARM = (
-    "1,4096;2,4096;3,4096;4,4096;5,4096;6,4096;7,4096;8,4096;"
-    "9,4096;10,4096;12,4096;14,4096;16,4096;20,4096;24,4096;"
-    "28,4096;32,4096;40,4096;48,4096;56,4096;64,4096"
+_BASE_GRAPH_ROWS = (
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    12,
+    14,
+    16,
+    20,
+    24,
+    28,
+    32,
+    40,
+    48,
+    56,
+    64,
 )
+_EAGLE_DRAFT_ROWS = tuple(rows * 4 for rows in (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64))
+_DEFAULT_PREWARM_ROWS = tuple(dict.fromkeys((*_BASE_GRAPH_ROWS, *_EAGLE_DRAFT_ROWS)))
+_DEFAULT_PREWARM = ";".join(f"{rows},{_DSV4_HIDDEN}" for rows in _DEFAULT_PREWARM_ROWS)
 _TRACE_LOCK = threading.Lock()
 _TRACE_COUNTS: dict[Tuple[str, Tuple[int, ...], str, bool], int] = {}
 _TRACE_REGISTERED = False
@@ -226,6 +250,8 @@ def _fused_mhc_post_enabled() -> bool:
 
 
 def _allow_t64() -> bool:
+    # Backward-compatible diagnostic hook. The production DSv4 ceiling is now
+    # 256 rows, so this no longer broadens the default gate.
     return os.environ.get(_ENV_ALLOW_T64, "0") in ("1", "true", "yes")
 
 
@@ -242,7 +268,7 @@ def _fused_mhc_hc() -> int:
 
 def _max_tokens() -> int:
     raw = os.environ.get(_ENV_MAX_TOKENS)
-    default = _DSV4_EXTENDED_MAX_TOKENS if _allow_t64() else _DSV4_MAX_TOKENS
+    default = _DSV4_MAX_TOKENS
     if raw is None:
         return default
     try:
@@ -250,10 +276,10 @@ def _max_tokens() -> int:
     except ValueError:
         return default
     eager_limit = _DEFAULT_EAGER_BYTES // (_DSV4_HIDDEN * 2)
-    hard_limit = _DSV4_EXTENDED_MAX_TOKENS if _allow_t64() else _DSV4_MAX_TOKENS
+    hard_limit = _DSV4_EXTENDED_MAX_TOKENS
     # This env var may narrow the fast path for diagnostics, but it must not
-    # raise the standalone oneshot path into the historically regressing T=64
-    # bucket unless the explicit T64 opt-in is also set.
+    # raise the standalone oneshot path beyond the graph-tested production
+    # ceiling.
     return max(1, min(value, hard_limit, eager_limit))
 
 
@@ -322,24 +348,30 @@ def _is_fast_shape(shape: Tuple[int, ...], element_size: int) -> bool:
     return True
 
 
+def _append_required_prewarm_shapes(shapes: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Ensure DSv4 graph and EAGLE draft rows are warm even with old env lists."""
+
+    seen = set(shapes)
+    for rows in _DEFAULT_PREWARM_ROWS:
+        shape = (rows, _DSV4_HIDDEN)
+        if shape not in seen:
+            shapes.append(shape)
+            seen.add(shape)
+    return shapes
+
+
 def _capture_prewarm_shapes(value: Optional[str]) -> List[Tuple[int, int]]:
     """Return graph-capture warmup shapes that are eligible for oneshot AR.
 
     Warmup happens before capture, but warming unsupported rows is still
     misleading and can leave output buffers around for shapes the production
-    predicate must not use.  In particular, never warm T=64 for the standalone
-    oneshot path unless the explicit T64 opt-in and max-token gate are active.
+    predicate must not use. Always append the graph-bucket and EAGLE draft rows
+    that DSv4 can replay, because older production envs may provide a short
+    ``B12X_PCIE_AR_PREWARM_SHAPES`` list that omits 96/128/256.
     """
-    shapes = _parse_prewarm_shapes(value)
+    shapes = _append_required_prewarm_shapes(_parse_prewarm_shapes(value))
     if (1, _DSV4_HIDDEN) not in shapes:
         shapes = [(1, _DSV4_HIDDEN), *shapes]
-    if _max_tokens() >= _DSV4_EXTENDED_MAX_TOKENS:
-        seen = set(shapes)
-        for rows in (40, 48, 56, 64):
-            shape = (rows, _DSV4_HIDDEN)
-            if shape not in seen:
-                shapes.append(shape)
-                seen.add(shape)
     element_size = torch.tensor([], dtype=torch.bfloat16).element_size()
     return [shape for shape in shapes if _is_fast_shape(shape, element_size)]
 
