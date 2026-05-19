@@ -70,9 +70,35 @@ def _copy_case(dst: dict[str, torch.Tensor], src: dict[str, torch.Tensor]) -> No
             dst[key].copy_(src[key])
 
 
+def _apply_inactive_tail(case: dict[str, torch.Tensor], active_rows: int | None) -> None:
+    if active_rows is None:
+        return
+    rows = int(case["q"].shape[0])
+    if not 0 <= active_rows <= rows:
+        raise ValueError(f"active_rows must be in [0, {rows}], got {active_rows}")
+    if active_rows == rows:
+        return
+
+    tail = slice(active_rows, None)
+    case["q"][tail].zero_()
+    case["indices"][tail].fill_(-1)
+    case["active"][tail].zero_()
+    if "extra_indices" in case:
+        case["extra_indices"][tail].fill_(-1)
+    if "extra_active" in case:
+        case["extra_active"][tail].zero_()
+
+
+def _tail_is_finite(tensor: torch.Tensor, active_rows: int | None) -> bool:
+    if active_rows is None or active_rows >= int(tensor.shape[0]):
+        return True
+    return bool(torch.isfinite(tensor[active_rows:]).all().item())
+
+
 def _run_case(
     *,
     rows: int,
+    active_rows: int | None,
     heads: int,
     width: int,
     pages: int,
@@ -83,6 +109,7 @@ def _run_case(
     seed: int,
     sink_enabled: bool,
     calls_per_graph: int,
+    qk_bf16: bool,
 ) -> dict[str, Any]:
     case_a = _make_case(
         rows=rows,
@@ -106,6 +133,8 @@ def _run_case(
         extra_pages=extra_pages,
         seed=seed + 100_003,
     )
+    _apply_inactive_tail(case_a, active_rows)
+    _apply_inactive_tail(case_b, active_rows)
 
     live = {
         key: value.clone()
@@ -129,6 +158,7 @@ def _run_case(
             extra_k_cache=live.get("extra_cache"),
             extra_indices=live.get("extra_indices"),
             extra_topk_length=live.get("extra_active"),
+            qk_bf16=qk_bf16,
         )
 
     def run_live() -> tuple[torch.Tensor, torch.Tensor]:
@@ -200,9 +230,18 @@ def _run_case(
         and lse_a2_max_abs <= 0.02
         and changed > 0.0
         and out_b_cos_ref >= out_b_cos_a_ref
+        and _tail_is_finite(out_a, active_rows)
+        and _tail_is_finite(out_b, active_rows)
+        and _tail_is_finite(out_a2, active_rows)
+        and _tail_is_finite(lse_a, active_rows)
+        and _tail_is_finite(lse_b, active_rows)
+        and _tail_is_finite(lse_a2, active_rows)
     )
+    active_row_count = rows if active_rows is None else active_rows
     return {
         "rows": rows,
+        "active_rows": active_row_count,
+        "padded_rows": rows - active_row_count,
         "heads": heads,
         "width": width,
         "pages": pages,
@@ -212,6 +251,7 @@ def _run_case(
         "extra_pages": extra_pages if extra_mode != "none" else 0,
         "sink": sink_enabled,
         "calls_per_graph": calls_per_graph,
+        "b12x_qk_bf16": qk_bf16,
         "passed": bool(passed),
         "out_a_cos_ref": out_a_cos_ref,
         "out_b_cos_ref": out_b_cos_ref,
@@ -232,6 +272,14 @@ def _run_case(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rows", default="16,64")
+    parser.add_argument(
+        "--active-rows",
+        type=int,
+        help=(
+            "Live rows inside each graph-capacity row shape. Rows after this "
+            "count are zero-active padded rows with page indices set to -1."
+        ),
+    )
     parser.add_argument("--heads", type=int, default=64)
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--pages", type=int, default=508)
@@ -251,6 +299,11 @@ def main() -> int:
     parser.add_argument("--extra-pages", type=int, default=5074)
     parser.add_argument("--sink-modes", default="on")
     parser.add_argument("--calls-per-graph", type=int, default=1)
+    parser.add_argument(
+        "--b12x-qk-bf16",
+        action="store_true",
+        help="Use BF16 QK in the B12X sparse MLA path, matching serving target-verify runs.",
+    )
     parser.add_argument("--seed", type=int, default=20260512)
     parser.add_argument("--output-json", type=Path)
     parser.add_argument("--output-tsv", type=Path)
@@ -291,6 +344,7 @@ def main() -> int:
             for sink_idx, sink_enabled in enumerate(dict.fromkeys(sink_modes)):
                 result = _run_case(
                     rows=row_count,
+                    active_rows=args.active_rows,
                     heads=args.heads,
                     width=args.width,
                     pages=args.pages,
@@ -301,11 +355,14 @@ def main() -> int:
                     seed=args.seed + row_idx * 1000 + mode_idx * 100 + sink_idx * 10,
                     sink_enabled=sink_enabled,
                     calls_per_graph=args.calls_per_graph,
+                    qk_bf16=args.b12x_qk_bf16,
                 )
                 results.append(result)
                 print(
                     "RESULT "
                     f"rows={row_count} extra={extra_mode} sink={int(sink_enabled)} "
+                    f"active_rows={result['active_rows']} "
+                    f"padded_rows={result['padded_rows']} "
                     f"main_page_block={args.main_page_block} "
                     f"main_stride={args.main_physical_stride} "
                     f"calls_per_graph={args.calls_per_graph} "
@@ -327,6 +384,8 @@ def main() -> int:
             "B12X_MLA_FORCE_REFERENCE": os.environ.get("B12X_MLA_FORCE_REFERENCE"),
         },
         "calls_per_graph": args.calls_per_graph,
+        "b12x_qk_bf16": args.b12x_qk_bf16,
+        "active_rows": args.active_rows,
         "main_page_block": args.main_page_block,
         "main_physical_stride": args.main_physical_stride,
         "results": results,
@@ -339,7 +398,7 @@ def main() -> int:
         with args.output_tsv.open("w", encoding="utf-8") as handle:
             handle.write(
                 "rows\theads\twidth\tmain_page_block\tmain_physical_stride\textra_mode\textra_pages\tsink\tpassed\t"
-                "calls_per_graph\tout_a_cos_ref\tout_b_cos_ref\tout_b_cos_a_ref\tout_a2_cos_ref\t"
+                "active_rows\tpadded_rows\tcalls_per_graph\tb12x_qk_bf16\tout_a_cos_ref\tout_b_cos_ref\tout_b_cos_a_ref\tout_a2_cos_ref\t"
                 "out_b_cos_ref_real\tlse_a_max_abs\tlse_b_max_abs\tlse_a2_max_abs\t"
                 "out_b_max_abs_ref\tout_b_vs_a_max_abs\n"
             )
@@ -349,7 +408,8 @@ def main() -> int:
                     f"{result['main_page_block']}\t{result['main_physical_stride']}\t"
                     f"{result['extra_mode']}\t{result['extra_pages']}\t"
                     f"{int(result['sink'])}\t{str(result['passed']).lower()}\t"
-                    f"{result['calls_per_graph']}\t"
+                    f"{result['active_rows']}\t{result['padded_rows']}\t"
+                    f"{result['calls_per_graph']}\t{int(result['b12x_qk_bf16'])}\t"
                     f"{result['out_a_cos_ref']:.10f}\t{result['out_b_cos_ref']:.10f}\t"
                     f"{result['out_b_cos_a_ref']:.10f}\t{result['out_a2_cos_ref']:.10f}\t"
                     f"{result['out_b_cos_ref_real']:.10f}\t"

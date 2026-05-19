@@ -90,9 +90,22 @@ def _call_backend(
     *,
     sm_scale: float,
     backend: str,
+    qk_bf16: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    runner = _run_b12x if backend == "b12x" else _run_v1
-    return runner(
+    if backend == "b12x":
+        return _run_b12x(
+            q=case["q"],
+            cache=case["cache"],
+            indices=case["indices"],
+            active=case["active"],
+            sink=case["sink"],
+            extra_cache=case.get("extra_cache"),
+            extra_indices=case.get("extra_indices"),
+            extra_active=case.get("extra_active"),
+            sm_scale=sm_scale,
+            qk_bf16=qk_bf16,
+        )
+    return _run_v1(
         q=case["q"],
         cache=case["cache"],
         indices=case["indices"],
@@ -105,7 +118,12 @@ def _call_backend(
     )
 
 
-def _check_case(case: dict[str, torch.Tensor], *, sm_scale: float) -> dict[str, float]:
+def _check_case(
+    case: dict[str, torch.Tensor],
+    *,
+    sm_scale: float,
+    qk_bf16: bool,
+) -> dict[str, float]:
     v1_out, v1_lse = _run_v1(
         q=case["q"],
         cache=case["cache"],
@@ -117,7 +135,12 @@ def _check_case(case: dict[str, torch.Tensor], *, sm_scale: float) -> dict[str, 
         extra_active=case.get("extra_active"),
         sm_scale=sm_scale,
     )
-    b12x_out, b12x_lse = _call_backend(case, sm_scale=sm_scale, backend="b12x")
+    b12x_out, b12x_lse = _call_backend(
+        case,
+        sm_scale=sm_scale,
+        backend="b12x",
+        qk_bf16=qk_bf16,
+    )
     torch.cuda.synchronize()
     return {
         "out_cos_v1": _cosine(
@@ -136,13 +159,19 @@ def _run_sequence(
     start_index: int,
     max_calls: int | None,
     backend: str,
+    qk_bf16: bool,
 ) -> None:
     selected = sequence[start_index:]
     if max_calls is not None:
         selected = selected[:max_calls]
     for offset, item in enumerate(selected):
         try:
-            _call_backend(cases[item], sm_scale=sm_scale, backend=backend)
+            _call_backend(
+                cases[item],
+                sm_scale=sm_scale,
+                backend=backend,
+                qk_bf16=qk_bf16,
+            )
         except Exception as exc:
             call_index = start_index + offset
             raise RuntimeError(
@@ -173,6 +202,7 @@ def _measure_backend(
     max_calls: int | None,
     warmup: int,
     iters: int,
+    qk_bf16: bool,
 ) -> dict[str, Any]:
     for _ in range(warmup):
         _run_sequence(
@@ -182,6 +212,7 @@ def _measure_backend(
             start_index=start_index,
             max_calls=max_calls,
             backend=backend,
+            qk_bf16=qk_bf16,
         )
     torch.cuda.synchronize()
     print(f"completed {backend} eager warmup", file=sys.stderr, flush=True)
@@ -196,6 +227,7 @@ def _measure_backend(
             start_index=start_index,
             max_calls=max_calls,
             backend=backend,
+            qk_bf16=qk_bf16,
         )
     torch.cuda.synchronize()
     capture_wall_s = time.perf_counter() - capture_started
@@ -250,6 +282,11 @@ def main() -> None:
     parser.add_argument("--start-index", type=int, default=0)
     parser.add_argument("--max-calls", type=int)
     parser.add_argument("--backend", choices=("b12x", "v1", "both"), default="b12x")
+    parser.add_argument(
+        "--b12x-qk-bf16",
+        action="store_true",
+        help="Use BF16 QK in the B12X sparse MLA path, matching serving when that route is enabled.",
+    )
     parser.add_argument("--output-json", type=Path)
     args = parser.parse_args()
 
@@ -293,7 +330,11 @@ def main() -> None:
     correctness: dict[str, dict[str, float]] = {}
     if args.check_correctness:
         for item, case in cases.items():
-            check = _check_case(case, sm_scale=sm_scale)
+            check = _check_case(
+                case,
+                sm_scale=sm_scale,
+                qk_bf16=args.b12x_qk_bf16,
+            )
             correctness[f"{item[0]}:{item[1]}"] = check
             if check["out_cos_v1"] < 0.999 or check["lse_max_abs_v1"] > 0.03:
                 raise AssertionError(f"correctness failed for {item}: {check}")
@@ -311,6 +352,7 @@ def main() -> None:
             max_calls=args.max_calls,
             warmup=args.warmup,
             iters=args.iters,
+            qk_bf16=args.b12x_qk_bf16,
         )
         for backend in backends
     }
@@ -318,6 +360,7 @@ def main() -> None:
     result: dict[str, Any] = {
         "trace_path": str(args.trace_path),
         "backend": args.backend,
+        "b12x_qk_bf16": args.b12x_qk_bf16,
         "capturing_only": not args.all_hits,
         "include_compress_ratio_rejects": args.include_compress_ratio_rejects,
         "sequence_len": len(sequence),
