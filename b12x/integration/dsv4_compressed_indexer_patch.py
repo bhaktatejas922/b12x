@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import os
 import sys
+from contextlib import contextmanager
 from typing import Any
 
 import torch
 
 
 _APPLIED = False
+_PREWARM_PATCHED = False
+_PREWARMED_DEVICES: set[int] = set()
 _LOGGED_HIT = False
 _WORKSPACE_CACHE: dict[tuple[Any, ...], Any] = {}
 
@@ -82,6 +85,28 @@ def _workspace_enabled() -> bool:
     }
 
 
+def _prewarm_enabled() -> bool:
+    return os.environ.get("B12X_DSV4_COMPRESSED_INDEXER_PREWARM", "1").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _truthy(value: str | None, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    return value.lower() not in {"", "0", "false", "no"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return int(default)
+    return int(raw)
+
+
 def _row_buckets() -> tuple[int, ...]:
     raw = os.environ.get("B12X_DSV4_COMPRESSED_INDEXER_ROW_BUCKETS")
     if not raw:
@@ -107,6 +132,37 @@ def _bucket_rows(rows: int) -> int:
     return rows
 
 
+def _max_workspace_rows() -> int:
+    return max(0, _env_int("B12X_DSV4_COMPRESSED_INDEXER_MAX_ROWS", 64))
+
+
+def _workspace_rows(rows: int) -> int:
+    rows = max(int(rows), 1)
+    max_rows = _max_workspace_rows()
+    if max_rows > 0 and rows <= max_rows:
+        return _bucket_rows(max_rows)
+    return _bucket_rows(rows)
+
+
+def _workspace_key(
+    *,
+    q_rows: int,
+    num_heads: int,
+    max_pages: int,
+    page_size: int,
+    device: torch.device,
+) -> tuple[Any, ...]:
+    row_capacity = _workspace_rows(q_rows)
+    return (
+        device.type,
+        device.index,
+        int(row_capacity),
+        int(num_heads),
+        int(max_pages),
+        int(page_size),
+    )
+
+
 def _tensor_contract(tensor: torch.Tensor) -> str:
     return (
         f"shape={tuple(tensor.shape)} stride={tuple(tensor.stride())} "
@@ -124,14 +180,13 @@ def _get_workspace(
 ):
     from b12x.integration.mla import B12XAttentionWorkspace
 
-    row_bucket = _bucket_rows(q_rows)
-    key = (
-        device.type,
-        device.index,
-        int(row_bucket),
-        int(num_heads),
-        int(max_pages),
-        int(page_size),
+    row_capacity = _workspace_rows(q_rows)
+    key = _workspace_key(
+        q_rows=q_rows,
+        num_heads=num_heads,
+        max_pages=max_pages,
+        page_size=page_size,
+        device=device,
     )
     workspace = _WORKSPACE_CACHE.get(key)
     if workspace is not None:
@@ -148,9 +203,9 @@ def _get_workspace(
         v_head_dim=512,
         topk=512,
         max_page_table_width=int(max_pages),
-        max_total_q=int(row_bucket),
-        max_batch=int(row_bucket),
-        max_paged_q_rows=int(row_bucket),
+        max_total_q=int(row_capacity),
+        max_batch=int(row_capacity),
+        max_paged_q_rows=int(row_capacity),
         max_kv_rows=0,
         page_size=int(page_size),
         use_cuda_graph=True,
@@ -158,10 +213,330 @@ def _get_workspace(
     _WORKSPACE_CACHE[key] = workspace
     _log_verbose(
         "allocated paged-indexer workspace "
-        f"rows={row_bucket} heads={num_heads} pages={max_pages} page_size={page_size} "
+        f"requested_rows={q_rows} capacity_rows={row_capacity} heads={num_heads} "
+        f"pages={max_pages} page_size={page_size} "
         f"arena_bytes={getattr(workspace, 'shared_arena_nbytes', 0)}"
     )
     return workspace
+
+
+def _graph_batch_sizes(server_args: Any) -> tuple[int, ...]:
+    values: set[int] = set()
+    raw = getattr(server_args, "cuda_graph_bs", None) if server_args is not None else None
+    if raw is not None:
+        if isinstance(raw, str):
+            values.update(
+                int(item) for item in raw.replace(";", ",").split(",") if item.strip()
+            )
+        else:
+            try:
+                values.update(int(item) for item in raw)
+            except TypeError:
+                pass
+    max_bs = _max_batch_size(server_args)
+    if max_bs is not None:
+        values.add(int(max_bs))
+    if not values:
+        values.update((1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64))
+    return tuple(sorted(bs for bs in values if bs > 0))
+
+
+def _max_batch_size(server_args: Any) -> int | None:
+    if server_args is None:
+        return None
+    for name in ("cuda_graph_max_bs", "max_running_requests", "max_num_seqs"):
+        value = getattr(server_args, name, None)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _configured_max_workspace_rows(server_args: Any) -> int:
+    env_rows = _max_workspace_rows()
+    if env_rows > 0:
+        return env_rows
+    graph_bs = _graph_batch_sizes(server_args)
+    if graph_bs:
+        return max(graph_bs)
+    return 64
+
+
+def _configured_max_pages(server_args: Any) -> int:
+    env_pages = _env_int("B12X_DSV4_COMPRESSED_INDEXER_MAX_PAGES", 0)
+    if env_pages > 0:
+        return env_pages
+    if server_args is not None:
+        max_model_len = getattr(server_args, "max_model_len", None)
+        page_size = getattr(server_args, "page_size", 256)
+        try:
+            if max_model_len is not None:
+                page_size_int = max(1, int(page_size))
+                return max(1, (int(max_model_len) + page_size_int - 1) // page_size_int)
+        except (TypeError, ValueError):
+            pass
+    return 512
+
+
+def _configured_num_heads(model_runner: Any) -> int:
+    env_heads = _env_int("B12X_DSV4_COMPRESSED_INDEXER_HEADS", 0)
+    if env_heads > 0:
+        return env_heads
+
+    model_config = getattr(model_runner, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    for name in ("num_attention_heads", "n_head", "n_heads"):
+        value = getattr(hf_config, name, None)
+        if value is not None:
+            tp_size = getattr(model_runner, "tp_size", None)
+            if tp_size is None:
+                server_args = getattr(model_runner, "server_args", None)
+                tp_size = getattr(server_args, "tp_size", None)
+                if tp_size is None:
+                    tp_size = getattr(server_args, "tensor_parallel_size", None)
+            try:
+                tp = max(1, int(tp_size or 1))
+                return max(1, int(value) // tp)
+            except (TypeError, ValueError):
+                continue
+    return 64
+
+
+def _model_is_dsv4(model_runner: Any) -> bool:
+    model = getattr(model_runner, "model", None)
+    if "deepseekv4" in type(model).__name__.lower():
+        return True
+    model_config = getattr(model_runner, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    model_type = str(getattr(hf_config, "model_type", "")).lower()
+    architectures = [str(x).lower() for x in getattr(hf_config, "architectures", [])]
+    return "deepseek_v4" in model_type or any("deepseekv4" in x for x in architectures)
+
+
+def _make_prewarm_k_cache(
+    *,
+    max_pages: int,
+    page_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    return torch.zeros((int(max_pages), int(page_size) * 132), dtype=torch.uint8, device=device)
+
+
+def prewarm_dsv4_compressed_indexer_workspaces(
+    *,
+    device: torch.device | None = None,
+    max_rows: int = 64,
+    max_pages: int = 512,
+    num_heads: int = 64,
+    page_size: int = 64,
+    row_counts: tuple[int, ...] | None = None,
+    launch: bool | None = None,
+) -> dict[str, Any]:
+    """Allocate and optionally launch DSv4 compressed-indexer graph workspaces.
+
+    The serving path must not discover a larger B12X paged-indexer workspace
+    after live KV/SWA pools have consumed nearly all memory.  This function
+    materializes the production capacity up front and, by default, runs the
+    graph-bucket row counts once so host-launcher JIT work is also paid before
+    traffic.
+    """
+
+    if not _workspace_enabled():
+        return {"prewarmed": 0, "reason": "workspace_disabled", "workspaces": []}
+    if device is None:
+        if not torch.cuda.is_available():
+            return {"prewarmed": 0, "reason": "cuda_unavailable", "workspaces": []}
+        device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(device)
+    max_rows = max(1, int(max_rows))
+    max_pages = max(1, int(max_pages))
+    num_heads = max(1, int(num_heads))
+    page_size = max(1, int(page_size))
+
+    workspace = _get_workspace(
+        q_rows=max_rows,
+        num_heads=num_heads,
+        max_pages=max_pages,
+        page_size=page_size,
+        device=device,
+    )
+
+    if launch is None:
+        launch = _truthy(
+            os.environ.get("B12X_DSV4_COMPRESSED_INDEXER_PREWARM_LAUNCH"),
+            default=True,
+        )
+    launched: list[int] = []
+    if launch:
+        from b12x.integration.nsa_indexer import (
+            NSAIndexerPagedDecodeMetadata,
+            get_paged_mqa_logits_metadata,
+            sparse_nsa_index_decode_logits_paged,
+            uses_paged_mqa_schedule_metadata,
+        )
+
+        width_tokens = int(max_pages) * int(page_size)
+        q_storage = torch.zeros(
+            (max_rows, num_heads, 128),
+            dtype=torch.float8_e4m3fn,
+            device=device,
+        )
+        weights_storage = torch.ones(
+            (max_rows, num_heads),
+            dtype=torch.float32,
+            device=device,
+        )
+        page_table_storage = (
+            torch.arange(max_pages, dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(max_rows, -1)
+            .contiguous()
+        )
+        k_cache = _make_prewarm_k_cache(
+            max_pages=max_pages,
+            page_size=page_size,
+            device=device,
+        )
+        if row_counts is None:
+            row_counts = (max_rows,)
+        for rows in sorted({max(1, min(max_rows, int(rows))) for rows in row_counts}):
+            seqlens = torch.full((rows,), width_tokens, dtype=torch.int32, device=device)
+            schedule = None
+            if uses_paged_mqa_schedule_metadata(q_rows=rows, max_pages=max_pages):
+                schedule = get_paged_mqa_logits_metadata(seqlens, page_size)
+            sparse_nsa_index_decode_logits_paged(
+                q_fp8=q_storage[:rows],
+                weights=weights_storage[:rows],
+                index_k_cache=k_cache,
+                metadata=NSAIndexerPagedDecodeMetadata(
+                    real_page_table=page_table_storage[:rows],
+                    cache_seqlens_int32=seqlens,
+                    paged_mqa_schedule_metadata=schedule,
+                ),
+                page_size=page_size,
+                contract_phantoms=workspace.get_paged_indexer_contract_phantoms(),
+                workspace=workspace,
+            )
+            launched.append(rows)
+        torch.cuda.synchronize(device)
+
+    return {
+        "prewarmed": 1,
+        "workspaces": [
+            {
+                "device": str(device),
+                "max_rows": max_rows,
+                "max_pages": max_pages,
+                "num_heads": num_heads,
+                "page_size": page_size,
+                "arena_bytes": int(getattr(workspace, "shared_arena_nbytes", 0)),
+                "launched_rows": launched,
+            }
+        ],
+    }
+
+
+def _prewarm_from_model_runner(model_runner: Any) -> None:
+    if not _prewarm_enabled():
+        return
+    if not _model_is_dsv4(model_runner):
+        return
+
+    server_args = getattr(model_runner, "server_args", None)
+    max_rows = _configured_max_workspace_rows(server_args)
+    max_pages = _configured_max_pages(server_args)
+    num_heads = _configured_num_heads(model_runner)
+    graph_rows = tuple(
+        row for row in _graph_batch_sizes(server_args) if 0 < row <= max_rows
+    )
+    if max_rows not in graph_rows:
+        graph_rows = tuple(sorted((*graph_rows, max_rows)))
+    result = prewarm_dsv4_compressed_indexer_workspaces(
+        max_rows=max_rows,
+        max_pages=max_pages,
+        num_heads=num_heads,
+        page_size=64,
+        row_counts=graph_rows,
+    )
+    if result.get("prewarmed", 0):
+        sys.stderr.write(
+            "[b12x/compressed_indexer] prewarm complete before CUDA graph capture "
+            f"{result['workspaces']}\n"
+        )
+
+
+def _prewarm_current_device_once() -> bool:
+    if not _prewarm_enabled() or not torch.cuda.is_available():
+        return False
+    device_index = torch.cuda.current_device()
+    if device_index in _PREWARMED_DEVICES:
+        return False
+
+    max_rows = _configured_max_workspace_rows(None)
+    max_pages = _configured_max_pages(None)
+    num_heads = _configured_num_heads(None)
+    graph_rows = tuple(row for row in _graph_batch_sizes(None) if 0 < row <= max_rows)
+    if max_rows not in graph_rows:
+        graph_rows = tuple(sorted((*graph_rows, max_rows)))
+
+    result = prewarm_dsv4_compressed_indexer_workspaces(
+        device=torch.device("cuda", device_index),
+        max_rows=max_rows,
+        max_pages=max_pages,
+        num_heads=num_heads,
+        page_size=64,
+        row_counts=graph_rows,
+    )
+    _PREWARMED_DEVICES.add(device_index)
+    if result.get("prewarmed", 0):
+        sys.stderr.write(
+            "[b12x/compressed_indexer] prewarm complete before graph capture "
+            f"cuda:{device_index} {result['workspaces']}\n"
+        )
+    return bool(result.get("prewarmed", 0))
+
+
+def _install_cuda_graph_prewarm_hook() -> bool:
+    global _PREWARM_PATCHED
+    if _PREWARM_PATCHED:
+        return True
+    try:
+        from sglang.srt.distributed import parallel_state as ps
+    except Exception as exc:  # pragma: no cover - import depends on SGLang env
+        if _verbose():
+            sys.stderr.write(
+                f"[b12x/compressed_indexer] prewarm hook import skipped: {exc!r}\n"
+            )
+        return False
+
+    current = ps.GroupCoordinator.graph_capture
+    if getattr(current, "_b12x_compressed_indexer_prewarm_hook", False):
+        _PREWARM_PATCHED = True
+        return True
+
+    original_graph_capture = current
+
+    @contextmanager
+    def graph_capture_with_compressed_indexer_prewarm(self: Any, *args: Any, **kwargs: Any):
+        try:
+            _prewarm_current_device_once()
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"[b12x/compressed_indexer] prewarm failed: {exc!r}\n")
+            if _truthy(
+                os.environ.get("B12X_DSV4_COMPRESSED_INDEXER_PREWARM_STRICT"),
+                default=True,
+            ):
+                raise
+        with original_graph_capture(self, *args, **kwargs) as ctx:
+            yield ctx
+
+    graph_capture_with_compressed_indexer_prewarm.__wrapped__ = original_graph_capture  # type: ignore[attr-defined]
+    graph_capture_with_compressed_indexer_prewarm._b12x_compressed_indexer_prewarm_hook = True  # type: ignore[attr-defined]
+    ps.GroupCoordinator.graph_capture = graph_capture_with_compressed_indexer_prewarm
+    _PREWARM_PATCHED = True
+    return True
 
 
 def _normalize_seq_lens(seq_lens: torch.Tensor) -> torch.Tensor:
@@ -390,8 +765,14 @@ def apply_dsv4_compressed_indexer_patch() -> bool:
                 f"[b12x/compressed_indexer] tilelang patch skipped: {exc!r}\n"
             )
 
+    if _prewarm_enabled():
+        patched = _install_cuda_graph_prewarm_hook() or patched
+
     _APPLIED = patched
     return patched
 
 
-__all__ = ["apply_dsv4_compressed_indexer_patch"]
+__all__ = [
+    "apply_dsv4_compressed_indexer_patch",
+    "prewarm_dsv4_compressed_indexer_workspaces",
+]
