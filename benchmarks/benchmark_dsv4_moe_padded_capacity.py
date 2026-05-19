@@ -70,6 +70,7 @@ class Result:
     pad_input_mode: str
     pad_route_mode: str
     pad_weight_mode: str
+    mask_padded_topk: bool
     force_dynamic: bool
     metrics: Metrics
     routing_invariants: RoutingInvariants
@@ -177,6 +178,9 @@ def make_case(args: argparse.Namespace, *, device: torch.device) -> dict[str, to
 
     topk_capacity = torch.cat((topk_active, topk_pad), dim=0).contiguous()
     weights_capacity = torch.cat((weights_active, weights_pad), dim=0).contiguous()
+    if args.mask_padded_topk and pad_rows > 0:
+        topk_capacity[args.active:, :].fill_(0)
+        weights_capacity[args.active:, :].fill_(0.0)
 
     w1_fp4 = torch.randint(
         0,
@@ -354,6 +358,15 @@ def parse_args() -> argparse.Namespace:
         choices=("zero", "duplicate", "random"),
         default="zero",
     )
+    parser.add_argument(
+        "--mask-padded-topk",
+        action="store_true",
+        help=(
+            "Simulate SGLang TopK(num_token_non_padded=active): padded rows "
+            "keep capacity-shaped tensors but get topk ids 0 and weights 0. "
+            "This is the production graph-bucket contract before B12X MoE."
+        ),
+    )
     parser.add_argument("--force-dynamic", action="store_true")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--iters", type=int, default=5)
@@ -487,6 +500,7 @@ def main() -> int:
         pad_input_mode=args.pad_input_mode,
         pad_route_mode=args.pad_route_mode,
         pad_weight_mode=args.pad_weight_mode,
+        mask_padded_topk=bool(args.mask_padded_topk),
         force_dynamic=bool(args.force_dynamic),
         metrics=metrics,
         routing_invariants=routing_invariants,
@@ -500,6 +514,7 @@ def main() -> int:
         "DSv4 MoE padded-capacity | "
         f"active={args.active} capacity={args.capacity} "
         f"pad=({args.pad_input_mode},{args.pad_route_mode},{args.pad_weight_mode}) "
+        f"mask_padded_topk={args.mask_padded_topk} "
         f"force_dynamic={args.force_dynamic} "
         f"max_abs={metrics.max_abs:.8f} mean_abs={metrics.mean_abs:.8f} "
         f"cos={metrics.cosine:.10f} active_us={result.active_median_us:.1f} "
