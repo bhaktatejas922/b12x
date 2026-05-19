@@ -23,6 +23,7 @@ from b12x.integration.nsa_indexer import (
     sparse_nsa_index_extend_tiled_topk,
     uses_paged_mqa_schedule_metadata,
 )
+from b12x.integration.mla import B12XAttentionWorkspace
 
 
 _FP8_E4M3_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
@@ -449,6 +450,252 @@ def test_sparse_nsa_index_decode_logits_paged_cuda_graph_replay_tracks_live_widt
     )
     _assert_logits_close(actual1, expected1)
     assert torch.isneginf(actual1[:, 65:]).all()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA required for workspace launcher coverage",
+)
+def test_sparse_nsa_index_decode_logits_paged_workspace_reuses_fixed_capacity_launcher_across_live_rows() -> None:
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(72_125)
+
+    capacity = 8
+    num_heads = 64
+    width_blocks = 1024
+    page_size = 64
+    width_tokens = width_blocks * page_size
+    data_bytes = page_size * 128
+    scale_bytes = page_size * 4
+
+    q_fp8 = (
+        torch.randn((capacity, num_heads, 128), generator=gen, dtype=torch.float32).to(
+            device=device
+        )
+        / 2
+    ).to(torch.float8_e4m3fn)
+    weights = torch.randn(
+        (capacity, num_heads),
+        generator=gen,
+        dtype=torch.float32,
+    ).to(device=device)
+    k_quant = (
+        torch.randn((width_blocks, page_size, 128), generator=gen, dtype=torch.float32).to(
+            device=device
+        )
+        / 3
+    ).to(torch.float8_e4m3fn)
+    k_scales = torch.ones((width_blocks, page_size), dtype=torch.float32, device=device)
+    index_k_cache = torch.empty(
+        (width_blocks, data_bytes + scale_bytes),
+        dtype=torch.uint8,
+        device=device,
+    )
+    index_k_cache[:, :data_bytes].copy_(
+        k_quant.view(torch.uint8).reshape(width_blocks, data_bytes)
+    )
+    index_k_cache[:, data_bytes:].copy_(
+        k_scales.view(torch.uint8).reshape(width_blocks, scale_bytes)
+    )
+    page_table = (
+        torch.arange(width_blocks, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(capacity, -1)
+        .contiguous()
+    )
+    workspace = B12XAttentionWorkspace.for_fixed_capacity(
+        mode="decode",
+        device=device,
+        dtype=torch.bfloat16,
+        kv_dtype=torch.uint8,
+        num_q_heads=1,
+        indexer_num_q_heads=num_heads,
+        head_dim=512,
+        v_head_dim=512,
+        topk=512,
+        max_page_table_width=width_blocks,
+        max_total_q=capacity,
+        max_batch=capacity,
+        max_paged_q_rows=capacity,
+        max_kv_rows=0,
+        page_size=page_size,
+        use_cuda_graph=True,
+    )
+    phantoms = workspace.get_paged_indexer_contract_phantoms()
+    clear_nsa_indexer_caches()
+
+    for live_rows in (7, 8, 3, 5):
+        seqlens = torch.full((live_rows,), width_tokens, dtype=torch.int32, device=device)
+        schedule = get_paged_mqa_logits_metadata(seqlens, page_size)
+        actual = sparse_nsa_index_decode_logits_paged(
+            q_fp8=q_fp8[:live_rows],
+            weights=weights[:live_rows],
+            index_k_cache=index_k_cache,
+            metadata=NSAIndexerPagedDecodeMetadata(
+                real_page_table=page_table[:live_rows],
+                cache_seqlens_int32=seqlens,
+                paged_mqa_schedule_metadata=schedule,
+            ),
+            page_size=page_size,
+            contract_phantoms=phantoms,
+            workspace=workspace,
+        )
+        expected = sparse_nsa_paged_logits_reference(
+            q_fp8=q_fp8[:live_rows],
+            weights=weights[:live_rows],
+            index_k_cache=index_k_cache,
+            real_page_table=page_table[:live_rows],
+            query_row_to_batch=torch.arange(live_rows, dtype=torch.int32, device=device),
+            seqlens_per_query=seqlens,
+            page_size=page_size,
+        )
+        torch.cuda.synchronize(device)
+        _assert_logits_close(actual, expected)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA required for graph replay coverage",
+)
+def test_sparse_nsa_index_decode_logits_paged_fixed_capacity_graph_replay_padded_rows_are_inert() -> None:
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(72_126)
+
+    capacity = 8
+    num_heads = 64
+    width_blocks = 1024
+    page_size = 64
+    width_tokens = width_blocks * page_size
+    data_bytes = page_size * 128
+    scale_bytes = page_size * 4
+
+    q_storage = (
+        torch.randn((capacity, num_heads, 128), generator=gen, dtype=torch.float32).to(
+            device=device
+        )
+        / 2
+    ).to(torch.float8_e4m3fn)
+    weights_storage = torch.randn(
+        (capacity, num_heads),
+        generator=gen,
+        dtype=torch.float32,
+    ).to(device=device)
+    k_quant = (
+        torch.randn((width_blocks, page_size, 128), generator=gen, dtype=torch.float32).to(
+            device=device
+        )
+        / 3
+    ).to(torch.float8_e4m3fn)
+    k_scales = torch.ones((width_blocks, page_size), dtype=torch.float32, device=device)
+    index_k_cache = torch.empty(
+        (width_blocks, data_bytes + scale_bytes),
+        dtype=torch.uint8,
+        device=device,
+    )
+    index_k_cache[:, :data_bytes].copy_(
+        k_quant.view(torch.uint8).reshape(width_blocks, data_bytes)
+    )
+    index_k_cache[:, data_bytes:].copy_(
+        k_scales.view(torch.uint8).reshape(width_blocks, scale_bytes)
+    )
+    page_table_graph = (
+        torch.arange(width_blocks, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(capacity, -1)
+        .contiguous()
+    )
+    q_graph = q_storage.clone()
+    weights_graph = weights_storage.clone()
+    seqlens_graph = torch.empty((capacity,), dtype=torch.int32, device=device)
+    schedule_graph = torch.empty(
+        (torch.cuda.get_device_properties(device).multi_processor_count + 1, 2),
+        dtype=torch.int32,
+        device=device,
+    )
+    workspace = B12XAttentionWorkspace.for_fixed_capacity(
+        mode="decode",
+        device=device,
+        dtype=torch.bfloat16,
+        kv_dtype=torch.uint8,
+        num_q_heads=1,
+        indexer_num_q_heads=num_heads,
+        head_dim=512,
+        v_head_dim=512,
+        topk=512,
+        max_page_table_width=width_blocks,
+        max_total_q=capacity,
+        max_batch=capacity,
+        max_paged_q_rows=capacity,
+        max_kv_rows=0,
+        page_size=page_size,
+        use_cuda_graph=True,
+    )
+    phantoms = workspace.get_paged_indexer_contract_phantoms()
+
+    def prepare(live_rows: int) -> None:
+        q_graph.copy_(q_storage)
+        weights_graph.copy_(weights_storage)
+        if live_rows:
+            seqlens_graph[:live_rows].copy_(
+                torch.linspace(
+                    max(1, width_tokens // 4),
+                    width_tokens,
+                    live_rows,
+                    dtype=torch.float32,
+                    device=device,
+                ).to(torch.int32)
+            )
+        seqlens_graph[live_rows:].zero_()
+        get_paged_mqa_logits_metadata(seqlens_graph, page_size, out=schedule_graph)
+
+    metadata = NSAIndexerPagedDecodeMetadata(
+        real_page_table=page_table_graph,
+        cache_seqlens_int32=seqlens_graph,
+        paged_mqa_schedule_metadata=schedule_graph,
+    )
+    clear_nsa_indexer_caches()
+    prepare(capacity)
+    sparse_nsa_index_decode_logits_paged(
+        q_fp8=q_graph,
+        weights=weights_graph,
+        index_k_cache=index_k_cache,
+        metadata=metadata,
+        page_size=page_size,
+        contract_phantoms=phantoms,
+        workspace=workspace,
+    )
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_out = sparse_nsa_index_decode_logits_paged(
+            q_fp8=q_graph,
+            weights=weights_graph,
+            index_k_cache=index_k_cache,
+            metadata=metadata,
+            page_size=page_size,
+            contract_phantoms=phantoms,
+            workspace=workspace,
+        )
+
+    for live_rows in (8, 3, 5, 7, 1, 8):
+        prepare(live_rows)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        expected = sparse_nsa_paged_logits_reference(
+            q_fp8=q_graph,
+            weights=weights_graph,
+            index_k_cache=index_k_cache,
+            real_page_table=page_table_graph,
+            query_row_to_batch=torch.arange(capacity, dtype=torch.int32, device=device),
+            seqlens_per_query=seqlens_graph,
+            page_size=page_size,
+        )
+        _assert_logits_close(captured_out, expected)
+        if live_rows < capacity:
+            assert torch.isneginf(captured_out[live_rows:]).all()
 
 
 @pytest.mark.parametrize(

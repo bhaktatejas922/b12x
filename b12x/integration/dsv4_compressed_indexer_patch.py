@@ -18,6 +18,30 @@ import torch
 
 _APPLIED = False
 _LOGGED_HIT = False
+_WORKSPACE_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+_DEFAULT_ROW_BUCKETS = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+)
 
 
 def _enabled() -> bool:
@@ -42,6 +66,102 @@ def _log_once(message: str) -> None:
         return
     sys.stderr.write(f"[b12x/compressed_indexer] {message}\n")
     _LOGGED_HIT = True
+
+
+def _log_verbose(message: str) -> None:
+    if _verbose():
+        sys.stderr.write(f"[b12x/compressed_indexer] {message}\n")
+
+
+def _workspace_enabled() -> bool:
+    return os.environ.get("B12X_DSV4_COMPRESSED_INDEXER_WORKSPACE", "1").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _row_buckets() -> tuple[int, ...]:
+    raw = os.environ.get("B12X_DSV4_COMPRESSED_INDEXER_ROW_BUCKETS")
+    if not raw:
+        return _DEFAULT_ROW_BUCKETS
+    values = []
+    for item in raw.replace(";", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        value = int(item)
+        if value > 0:
+            values.append(value)
+    if not values:
+        return _DEFAULT_ROW_BUCKETS
+    return tuple(sorted(set(values)))
+
+
+def _bucket_rows(rows: int) -> int:
+    rows = max(int(rows), 1)
+    for bucket in _row_buckets():
+        if rows <= bucket:
+            return int(bucket)
+    return rows
+
+
+def _tensor_contract(tensor: torch.Tensor) -> str:
+    return (
+        f"shape={tuple(tensor.shape)} stride={tuple(tensor.stride())} "
+        f"dtype={tensor.dtype} device={tensor.device}"
+    )
+
+
+def _get_workspace(
+    *,
+    q_rows: int,
+    num_heads: int,
+    max_pages: int,
+    page_size: int,
+    device: torch.device,
+):
+    from b12x.integration.mla import B12XAttentionWorkspace
+
+    row_bucket = _bucket_rows(q_rows)
+    key = (
+        device.type,
+        device.index,
+        int(row_bucket),
+        int(num_heads),
+        int(max_pages),
+        int(page_size),
+    )
+    workspace = _WORKSPACE_CACHE.get(key)
+    if workspace is not None:
+        return workspace
+
+    workspace = B12XAttentionWorkspace.for_fixed_capacity(
+        mode="decode",
+        device=device,
+        dtype=torch.bfloat16,
+        kv_dtype=torch.uint8,
+        num_q_heads=1,
+        indexer_num_q_heads=int(num_heads),
+        head_dim=512,
+        v_head_dim=512,
+        topk=512,
+        max_page_table_width=int(max_pages),
+        max_total_q=int(row_bucket),
+        max_batch=int(row_bucket),
+        max_paged_q_rows=int(row_bucket),
+        max_kv_rows=0,
+        page_size=int(page_size),
+        use_cuda_graph=True,
+    )
+    _WORKSPACE_CACHE[key] = workspace
+    _log_verbose(
+        "allocated paged-indexer workspace "
+        f"rows={row_bucket} heads={num_heads} pages={max_pages} page_size={page_size} "
+        f"arena_bytes={getattr(workspace, 'shared_arena_nbytes', 0)}"
+    )
+    return workspace
 
 
 def _normalize_seq_lens(seq_lens: torch.Tensor) -> torch.Tensor:
@@ -120,18 +240,43 @@ def _b12x_fp8_paged_mqa_logits(
     index_k_cache = _normalize_index_k_cache(kvcache_fp8)
     real_page_table = _normalize_page_table(page_table)
     schedule = deep_gemm_metadata if isinstance(deep_gemm_metadata, torch.Tensor) else None
+    workspace = None
+    contract_phantoms = None
+    if _workspace_enabled():
+        workspace = _get_workspace(
+            q_rows=int(q.shape[0]),
+            num_heads=int(q.shape[1]),
+            max_pages=int(real_page_table.shape[1]),
+            page_size=64,
+            device=q.device,
+        )
+        contract_phantoms = workspace.get_paged_indexer_contract_phantoms()
 
-    logits = sparse_nsa_index_decode_logits_paged(
-        q_fp8=q,
-        weights=weight,
-        index_k_cache=index_k_cache,
-        metadata=NSAIndexerPagedDecodeMetadata(
-            real_page_table=real_page_table,
-            cache_seqlens_int32=seqlens,
-            paged_mqa_schedule_metadata=schedule,
-        ),
-        page_size=64,
-    )
+    try:
+        logits = sparse_nsa_index_decode_logits_paged(
+            q_fp8=q,
+            weights=weight,
+            index_k_cache=index_k_cache,
+            metadata=NSAIndexerPagedDecodeMetadata(
+                real_page_table=real_page_table,
+                cache_seqlens_int32=seqlens,
+                paged_mqa_schedule_metadata=schedule,
+            ),
+            page_size=64,
+            contract_phantoms=contract_phantoms,
+            workspace=workspace,
+        )
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(
+            "[b12x/compressed_indexer] paged logits failure: "
+            f"{type(exc).__name__}: {exc}; "
+            f"q={_tensor_contract(q)} weights={_tensor_contract(weight)} "
+            f"cache={_tensor_contract(index_k_cache)} "
+            f"page_table={_tensor_contract(real_page_table)} "
+            f"seq_lens={_tensor_contract(seqlens)} max_seq_len={max_seq_len} "
+            f"workspace={workspace is not None}\n"
+        )
+        raise
     if logits.shape[1] == max_seq_len:
         _log_once(f"using B12X paged logits q={tuple(q.shape)} width={max_seq_len}")
         return logits

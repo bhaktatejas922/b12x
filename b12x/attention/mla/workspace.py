@@ -659,6 +659,8 @@ class B12XAttentionWorkspace:
     paged_indexer_seqlens_per_query_runtime: torch.Tensor | None = None
     paged_indexer_active_width_runtime: torch.Tensor | None = None
     paged_indexer_schedule_metadata_runtime: torch.Tensor | None = None
+    paged_indexer_q_runtime: torch.Tensor | None = None
+    paged_indexer_weights_runtime: torch.Tensor | None = None
     tmp_output: torch.Tensor | None = None
     tmp_lse: torch.Tensor | None = None
     ragged_kv_cache: torch.Tensor | None = None
@@ -924,6 +926,19 @@ class B12XAttentionWorkspace:
             self.paged_indexer_schedule_metadata_runtime = torch.empty(
                 (int(num_sms) + 1, 2),
                 dtype=torch.int32,
+                device=self.device,
+            )
+        fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+        if fp8_dtype is not None and self.paged_indexer_q_runtime is None:
+            self.paged_indexer_q_runtime = torch.empty(
+                (self.max_paged_q_rows, self.indexer_num_q_heads, _INDEX_HEAD_DIM),
+                dtype=fp8_dtype,
+                device=self.device,
+            )
+        if self.paged_indexer_weights_runtime is None:
+            self.paged_indexer_weights_runtime = torch.empty(
+                (self.max_paged_q_rows, self.indexer_num_q_heads),
+                dtype=torch.float32,
                 device=self.device,
             )
 
@@ -1861,9 +1876,11 @@ class B12XAttentionWorkspace:
             )
 
         q_bytes = q_fp8.view(torch.uint8)
-        logits_view = self.indexer_paged_logits.narrow(0, 0, q_rows * width_tokens).view(
+        weights_kernel = weights
+        logits = self.indexer_paged_logits.narrow(0, 0, q_rows * width_tokens).view(
             q_rows, width_tokens
         )
+        logits_view = logits
         if q_rows != 0 and width_tokens != 0:
             logits_view.fill_(float("-inf"))
         real_page_table_kernel = real_page_table
@@ -1872,20 +1889,43 @@ class B12XAttentionWorkspace:
         schedule_metadata_kernel = schedule_metadata
         if self.use_cuda_graph:
             self._allocate_runtime_metadata()
+            if self.paged_indexer_q_runtime is None:
+                raise RuntimeError("fixed-capacity workspace is missing paged NSA q runtime buffer")
+            assert self.paged_indexer_weights_runtime is not None
             assert self.paged_indexer_real_page_table_runtime is not None
             assert self.paged_indexer_seqlens_per_query_runtime is not None
             assert self.paged_indexer_active_width_runtime is not None
+            self.paged_indexer_q_runtime[:q_rows].copy_(q_fp8)
+            self.paged_indexer_weights_runtime[:q_rows].copy_(weights)
             rows, page_width = real_page_table.shape
             self.paged_indexer_real_page_table_runtime[:rows, :page_width].copy_(
                 real_page_table
             )
             self.paged_indexer_seqlens_per_query_runtime[:q_rows].copy_(seqlens_per_query)
+            if q_rows < self.max_paged_q_rows:
+                self.paged_indexer_q_runtime[q_rows : self.max_paged_q_rows].zero_()
+                self.paged_indexer_weights_runtime[
+                    q_rows : self.max_paged_q_rows
+                ].zero_()
+                self.paged_indexer_real_page_table_runtime[
+                    q_rows : self.max_paged_q_rows, :page_width
+                ].fill_(-1)
+                self.paged_indexer_seqlens_per_query_runtime[q_rows : self.max_paged_q_rows].zero_()
             self.paged_indexer_active_width_runtime.copy_(active_width)
+            q_bytes = self.paged_indexer_q_runtime.view(torch.uint8)
+            weights_kernel = self.paged_indexer_weights_runtime
             real_page_table_kernel = self.paged_indexer_real_page_table_runtime[
-                :rows, :page_width
+                : self.max_paged_q_rows, :page_width
             ]
-            seqlens_per_query_kernel = self.paged_indexer_seqlens_per_query_runtime[:q_rows]
+            seqlens_per_query_kernel = self.paged_indexer_seqlens_per_query_runtime[
+                : self.max_paged_q_rows
+            ]
             active_width_kernel = self.paged_indexer_active_width_runtime
+            logits = self.indexer_paged_logits.narrow(
+                0,
+                0,
+                self.max_paged_q_rows * width_tokens,
+            ).view(self.max_paged_q_rows, width_tokens)
             if schedule_metadata is not None:
                 assert self.paged_indexer_schedule_metadata_runtime is not None
                 schedule_rows = schedule_metadata.shape[0]
@@ -1903,12 +1943,12 @@ class B12XAttentionWorkspace:
                 ]
         return {
             "q_bytes": q_bytes,
-            "weights": weights,
+            "weights": weights_kernel,
             "real_page_table": real_page_table_kernel,
             "seqlens_per_query": seqlens_per_query_kernel,
             "active_width": active_width_kernel,
             "schedule_metadata": schedule_metadata_kernel,
-            "logits": logits_view,
+            "logits": logits,
             "logits_view": logits_view,
         }
 
