@@ -2321,6 +2321,25 @@ def _make_workspace_plan(
                     tile_n=dynamic_tile_n,
                 )
             )
+            conservative_physical_tiles, _, conservative_task_capacity = (
+                _dynamic_task_geometry(
+                    state_E,
+                    n,
+                    routed_rows,
+                    tile_m=dynamic_tile_m,
+                    tile_n=dynamic_tile_n,
+                )
+            )
+            # Pool-backed eager launches are the graph-capture warmup path.  The
+            # eager route-aware plan may need fewer tiles than the conservative
+            # bucket plan captured later, so allocate the larger capacity now
+            # while still using the exact routing only for chunk safety.
+            dynamic_physical_tiles = max(
+                dynamic_physical_tiles, conservative_physical_tiles
+            )
+            dynamic_task_capacity = max(
+                dynamic_task_capacity, conservative_task_capacity
+            )
             max_tokens_per_launch = _eager_dynamic_token_chunk_limit(
                 topk_ids,
                 weight_E=weight_E,
