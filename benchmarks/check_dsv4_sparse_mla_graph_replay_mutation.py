@@ -70,7 +70,12 @@ def _copy_case(dst: dict[str, torch.Tensor], src: dict[str, torch.Tensor]) -> No
             dst[key].copy_(src[key])
 
 
-def _apply_inactive_tail(case: dict[str, torch.Tensor], active_rows: int | None) -> None:
+def _apply_inactive_tail(
+    case: dict[str, torch.Tensor],
+    active_rows: int | None,
+    *,
+    poison_tail: bool,
+) -> None:
     if active_rows is None:
         return
     rows = int(case["q"].shape[0])
@@ -81,10 +86,11 @@ def _apply_inactive_tail(case: dict[str, torch.Tensor], active_rows: int | None)
 
     tail = slice(active_rows, None)
     case["q"][tail].zero_()
-    case["indices"][tail].fill_(-1)
+    inactive_index = 2_147_483_647 if poison_tail else -1
+    case["indices"][tail].fill_(inactive_index)
     case["active"][tail].zero_()
     if "extra_indices" in case:
-        case["extra_indices"][tail].fill_(-1)
+        case["extra_indices"][tail].fill_(inactive_index)
     if "extra_active" in case:
         case["extra_active"][tail].zero_()
 
@@ -93,6 +99,24 @@ def _tail_is_finite(tensor: torch.Tensor, active_rows: int | None) -> bool:
     if active_rows is None or active_rows >= int(tensor.shape[0]):
         return True
     return bool(torch.isfinite(tensor[active_rows:]).all().item())
+
+
+def _tail_is_inert(
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    active_rows: int | None,
+    *,
+    sink_enabled: bool,
+) -> bool:
+    if active_rows is None or active_rows >= int(out.shape[0]):
+        return True
+    tail_out = out[active_rows:]
+    tail_lse = lse[active_rows:]
+    lse_ok = torch.isfinite(tail_lse) if sink_enabled else torch.isneginf(tail_lse)
+    return bool(
+        (tail_out == 0).all().item()
+        and lse_ok.all().item()
+    )
 
 
 def _run_case(
@@ -110,6 +134,7 @@ def _run_case(
     sink_enabled: bool,
     calls_per_graph: int,
     qk_bf16: bool,
+    poison_inactive_tail: bool,
 ) -> dict[str, Any]:
     case_a = _make_case(
         rows=rows,
@@ -133,8 +158,8 @@ def _run_case(
         extra_pages=extra_pages,
         seed=seed + 100_003,
     )
-    _apply_inactive_tail(case_a, active_rows)
-    _apply_inactive_tail(case_b, active_rows)
+    _apply_inactive_tail(case_a, active_rows, poison_tail=poison_inactive_tail)
+    _apply_inactive_tail(case_b, active_rows, poison_tail=poison_inactive_tail)
 
     live = {
         key: value.clone()
@@ -202,11 +227,20 @@ def _run_case(
     out_a2 = graph_out.clone()
     lse_a2 = graph_lse.clone()
 
+    active_row_count = rows if active_rows is None else active_rows
+
     def out_cos_real(out: torch.Tensor, ref: torch.Tensor) -> float:
-        return _cosine(out[..., :DSV4_V_REAL_DIM], ref.unsqueeze(1)[..., :DSV4_V_REAL_DIM])
+        if active_row_count == 0:
+            return 1.0
+        return _cosine(
+            out[:active_row_count, ..., :DSV4_V_REAL_DIM],
+            ref[:active_row_count].unsqueeze(1)[..., :DSV4_V_REAL_DIM],
+        )
 
     def out_cos_full(out: torch.Tensor, ref: torch.Tensor) -> float:
-        return _cosine(out, ref.unsqueeze(1))
+        if active_row_count == 0:
+            return 1.0
+        return _cosine(out[:active_row_count], ref[:active_row_count].unsqueeze(1))
 
     out_a_cos_ref_real = out_cos_real(out_a, ref_a)
     out_b_cos_ref_real = out_cos_real(out_b, ref_b)
@@ -219,8 +253,36 @@ def _run_case(
     lse_a_max_abs = float((lse_a[:, 0] - ref_lse_a).abs().max().item())
     lse_b_max_abs = float((lse_b[:, 0] - ref_lse_b).abs().max().item())
     lse_a2_max_abs = float((lse_a2[:, 0] - ref_lse_a).abs().max().item())
-    changed = float((out_b[..., :DSV4_V_REAL_DIM] - out_a[..., :DSV4_V_REAL_DIM]).abs().max().item())
-    max_abs_b_ref = float((out_b - ref_b.unsqueeze(1)).abs().max().item())
+    changed = float(
+        (
+            out_b[:active_row_count, ..., :DSV4_V_REAL_DIM]
+            - out_a[:active_row_count, ..., :DSV4_V_REAL_DIM]
+        )
+        .abs()
+        .max()
+        .item()
+    ) if active_row_count > 0 else 0.0
+    max_abs_b_ref = float(
+        (out_b[:active_row_count] - ref_b[:active_row_count].unsqueeze(1))
+        .abs()
+        .max()
+        .item()
+    ) if active_row_count > 0 else 0.0
+    tail_out_max_abs = (
+        float(out_b[active_rows:].abs().max().item())
+        if active_rows is not None and active_rows < rows
+        else 0.0
+    )
+    tail_lse_all_neginf = (
+        bool(torch.isneginf(lse_b[active_rows:]).all().item())
+        if active_rows is not None and active_rows < rows
+        else True
+    )
+    tail_lse_all_finite = (
+        bool(torch.isfinite(lse_b[active_rows:]).all().item())
+        if active_rows is not None and active_rows < rows
+        else True
+    )
     passed = (
         out_a_cos_ref >= 0.999
         and out_b_cos_ref >= 0.999
@@ -233,11 +295,10 @@ def _run_case(
         and _tail_is_finite(out_a, active_rows)
         and _tail_is_finite(out_b, active_rows)
         and _tail_is_finite(out_a2, active_rows)
-        and _tail_is_finite(lse_a, active_rows)
-        and _tail_is_finite(lse_b, active_rows)
-        and _tail_is_finite(lse_a2, active_rows)
+        and _tail_is_inert(out_a, lse_a, active_rows, sink_enabled=sink_enabled)
+        and _tail_is_inert(out_b, lse_b, active_rows, sink_enabled=sink_enabled)
+        and _tail_is_inert(out_a2, lse_a2, active_rows, sink_enabled=sink_enabled)
     )
-    active_row_count = rows if active_rows is None else active_rows
     return {
         "rows": rows,
         "active_rows": active_row_count,
@@ -252,6 +313,7 @@ def _run_case(
         "sink": sink_enabled,
         "calls_per_graph": calls_per_graph,
         "b12x_qk_bf16": qk_bf16,
+        "poison_inactive_tail": poison_inactive_tail,
         "passed": bool(passed),
         "out_a_cos_ref": out_a_cos_ref,
         "out_b_cos_ref": out_b_cos_ref,
@@ -266,6 +328,9 @@ def _run_case(
         "lse_a2_max_abs": lse_a2_max_abs,
         "out_b_max_abs_ref": max_abs_b_ref,
         "out_b_vs_a_max_abs": changed,
+        "tail_out_max_abs": tail_out_max_abs,
+        "tail_lse_all_neginf": tail_lse_all_neginf,
+        "tail_lse_all_finite": tail_lse_all_finite,
     }
 
 
@@ -303,6 +368,11 @@ def main() -> int:
         "--b12x-qk-bf16",
         action="store_true",
         help="Use BF16 QK in the B12X sparse MLA path, matching serving target-verify runs.",
+    )
+    parser.add_argument(
+        "--poison-inactive-tail",
+        action="store_true",
+        help="Fill graph-padded inactive rows with out-of-range page indices; the kernel must not read them.",
     )
     parser.add_argument("--seed", type=int, default=20260512)
     parser.add_argument("--output-json", type=Path)
@@ -356,6 +426,7 @@ def main() -> int:
                     sink_enabled=sink_enabled,
                     calls_per_graph=args.calls_per_graph,
                     qk_bf16=args.b12x_qk_bf16,
+                    poison_inactive_tail=args.poison_inactive_tail,
                 )
                 results.append(result)
                 print(
@@ -366,6 +437,7 @@ def main() -> int:
                     f"main_page_block={args.main_page_block} "
                     f"main_stride={args.main_physical_stride} "
                     f"calls_per_graph={args.calls_per_graph} "
+                    f"poison_tail={int(args.poison_inactive_tail)} "
                     f"passed={result['passed']} "
                     f"b_cos={result['out_b_cos_ref']:.6f} "
                     f"b_cos_real={result['out_b_cos_ref_real']:.6f} "
@@ -385,6 +457,7 @@ def main() -> int:
         },
         "calls_per_graph": args.calls_per_graph,
         "b12x_qk_bf16": args.b12x_qk_bf16,
+        "poison_inactive_tail": args.poison_inactive_tail,
         "active_rows": args.active_rows,
         "main_page_block": args.main_page_block,
         "main_physical_stride": args.main_physical_stride,
@@ -398,9 +471,9 @@ def main() -> int:
         with args.output_tsv.open("w", encoding="utf-8") as handle:
             handle.write(
                 "rows\theads\twidth\tmain_page_block\tmain_physical_stride\textra_mode\textra_pages\tsink\tpassed\t"
-                "active_rows\tpadded_rows\tcalls_per_graph\tb12x_qk_bf16\tout_a_cos_ref\tout_b_cos_ref\tout_b_cos_a_ref\tout_a2_cos_ref\t"
+                "active_rows\tpadded_rows\tcalls_per_graph\tb12x_qk_bf16\tpoison_inactive_tail\tout_a_cos_ref\tout_b_cos_ref\tout_b_cos_a_ref\tout_a2_cos_ref\t"
                 "out_b_cos_ref_real\tlse_a_max_abs\tlse_b_max_abs\tlse_a2_max_abs\t"
-                "out_b_max_abs_ref\tout_b_vs_a_max_abs\n"
+                "out_b_max_abs_ref\tout_b_vs_a_max_abs\ttail_out_max_abs\ttail_lse_all_neginf\ttail_lse_all_finite\n"
             )
             for result in results:
                 handle.write(
@@ -410,12 +483,14 @@ def main() -> int:
                     f"{int(result['sink'])}\t{str(result['passed']).lower()}\t"
                     f"{result['active_rows']}\t{result['padded_rows']}\t"
                     f"{result['calls_per_graph']}\t{int(result['b12x_qk_bf16'])}\t"
+                    f"{int(result['poison_inactive_tail'])}\t"
                     f"{result['out_a_cos_ref']:.10f}\t{result['out_b_cos_ref']:.10f}\t"
                     f"{result['out_b_cos_a_ref']:.10f}\t{result['out_a2_cos_ref']:.10f}\t"
                     f"{result['out_b_cos_ref_real']:.10f}\t"
                     f"{result['lse_a_max_abs']:.8f}\t{result['lse_b_max_abs']:.8f}\t"
                     f"{result['lse_a2_max_abs']:.8f}\t{result['out_b_max_abs_ref']:.8f}\t"
-                    f"{result['out_b_vs_a_max_abs']:.8f}\n"
+                    f"{result['out_b_vs_a_max_abs']:.8f}\t{result['tail_out_max_abs']:.8f}\t"
+                    f"{int(result['tail_lse_all_neginf'])}\t{int(result['tail_lse_all_finite'])}\n"
                 )
     return 0 if all(result["passed"] for result in results) else 1
 

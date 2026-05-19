@@ -1538,6 +1538,36 @@ def _literal_pv_mma_into_ofrag_bf16(
 
 
 @cute.jit
+def _store_inert_output_tile(
+    out_tensor: cute.Tensor,
+    lse_tensor: cute.Tensor | None,
+    out_row_idx: Int32,
+    head_tile_start: Int32,
+    lane: Int32,
+):
+    linear = lane
+    total = Int32(_MLA_HEADS_PER_TILE * _MLA_OUTPUT_DIM)
+    while linear < total:
+        head_local = linear // Int32(_MLA_OUTPUT_DIM)
+        dim_idx = linear - head_local * Int32(_MLA_OUTPUT_DIM)
+        head_idx = head_tile_start + head_local
+        if head_idx < Int32(out_tensor.shape[1]):
+            out_tensor[out_row_idx, head_idx, dim_idx] = Float32(0.0).to(
+                out_tensor.element_type
+            )
+        linear += Int32(_MLA_WARP_THREADS)
+
+    if cutlass.const_expr(lse_tensor is not None):
+        if lane % Int32(4) == Int32(0):
+            lane_group = lane // Int32(4)
+            for row_slot in cutlass.range_constexpr(2):
+                head_local = lane_group + Int32(8) * row_slot
+                head_idx = head_tile_start + head_local
+                if head_idx < Int32(lse_tensor.shape[1]):
+                    lse_tensor[out_row_idx, head_idx] = Float32(-Float32.inf)
+
+
+@cute.jit
 def _store_output_group(
     out_tensor: cute.Tensor,
     o_frag: cute.Tensor,
@@ -2932,37 +2962,40 @@ class SparseMLAKernel:
         head_tile_start = Int32(head_tile_idx * _MLA_HEADS_PER_TILE)
         token_end = _clamp_active_token_count(active_token_counts, q_idx, Int32(page_table_1.shape[1]))
 
-        smem = cutlass.utils.SmemAllocator()
-        SharedStorage = get_sparse_mla_shared_storage_cls()
-        storage = smem.allocate(SharedStorage)
-        sTokenIdx = storage.token_idx.get_tensor(cute.make_layout((_MLA_TOKEN_TILE,), stride=(1,)))
-        sScale = storage.token_scale_a.get_tensor(
-            cute.make_layout((_MLA_SCALE_STAGE_ELEMS,), stride=(1,)))
-        q_base_addr = shared_ptr_to_u32(storage.q_stage.data_ptr())
-        kv_base_addr = shared_ptr_to_u32(storage.kv_stage_a.data_ptr())
+        if token_end <= Int32(0):
+            _store_inert_output_tile(output, lse_output, q_idx, head_tile_start, lane)
+        else:
+            smem = cutlass.utils.SmemAllocator()
+            SharedStorage = get_sparse_mla_shared_storage_cls()
+            storage = smem.allocate(SharedStorage)
+            sTokenIdx = storage.token_idx.get_tensor(cute.make_layout((_MLA_TOKEN_TILE,), stride=(1,)))
+            sScale = storage.token_scale_a.get_tensor(
+                cute.make_layout((_MLA_SCALE_STAGE_ELEMS,), stride=(1,)))
+            q_base_addr = shared_ptr_to_u32(storage.q_stage.data_ptr())
+            kv_base_addr = shared_ptr_to_u32(storage.kv_stage_a.data_ptr())
 
-        _run_one_pass_sparse_mla_tile(
-            q_u32,
-            kv_rows_u32,
-            kv_scales,
-            page_table_1,
-            sTokenIdx,
-            sScale,
-            q_base_addr,
-            kv_base_addr,
-            q_idx,
-            head_tile_start,
-            Int32(0),
-            token_end,
-            Float32(_DSV4_DEFAULT_SM_SCALE_LOG2),
-            self.qk_bf16,
-            self.extra_bf16_n16_cost,
-            lane,
-            output,
-            q_idx,
-            Int32(0),
-            lse_output,
-        )
+            _run_one_pass_sparse_mla_tile(
+                q_u32,
+                kv_rows_u32,
+                kv_scales,
+                page_table_1,
+                sTokenIdx,
+                sScale,
+                q_base_addr,
+                kv_base_addr,
+                q_idx,
+                head_tile_start,
+                Int32(0),
+                token_end,
+                Float32(_DSV4_DEFAULT_SM_SCALE_LOG2),
+                self.qk_bf16,
+                self.extra_bf16_n16_cost,
+                lane,
+                output,
+                q_idx,
+                Int32(0),
+                lse_output,
+            )
 
 
 class DSv4PageMajorLoaderProbe:
