@@ -634,6 +634,7 @@ class SparseNSAPagedLogitsKernel:
         SharedStorage = self._get_shared_storage_cls()
 
         width_tokens = Int32(real_page_table.shape[1]) * Int32(_PAGE_SIZE)
+        num_cache_pages = Int32(k_scales.shape[0])
         live_width = Int32(active_width[Int32(0)])
         if live_width > width_tokens:
             live_width = width_tokens
@@ -709,7 +710,7 @@ class SparseNSAPagedLogitsKernel:
                 page_base = page_col * Int32(_PAGE_SIZE)
                 if page_base < seq_len:
                     page_id = Int32(real_page_table[q_idx, page_col])
-                    if page_id >= Int32(0):
+                    if page_id >= Int32(0) and page_id < num_cache_pages:
                         if warp_idx == Int32(0):
                             _issue_index_k_tma_copy(
                                 load_k_tma,
@@ -915,6 +916,7 @@ class SparseNSAScheduledSingleRowLogitsKernel:
         SharedStorage = self._get_shared_storage_cls()
 
         width_tokens = Int32(real_page_table.shape[1]) * Int32(_PAGE_SIZE)
+        num_cache_pages = Int32(k_scales.shape[0])
         live_width = Int32(active_width[Int32(0)])
         if live_width > width_tokens:
             live_width = width_tokens
@@ -1006,7 +1008,7 @@ class SparseNSAScheduledSingleRowLogitsKernel:
                 page_base = page_col * Int32(_PAGE_SIZE)
                 if page_base < seq_len:
                     page_id = Int32(real_page_table[Int32(0), page_col])
-                    if page_id >= Int32(0):
+                    if page_id >= Int32(0) and page_id < num_cache_pages:
                         if warp_idx == Int32(0):
                             _issue_index_k_tma_copy(
                                 load_k_tma,
@@ -1182,6 +1184,7 @@ class SparseNSAScheduledMultiRowLogitsKernel:
         SharedStorage = self._get_shared_storage_cls()
 
         width_tokens = Int32(real_page_table.shape[1]) * Int32(_PAGE_SIZE)
+        num_cache_pages = Int32(k_scales.shape[0])
         live_width = Int32(active_width[Int32(0)])
         if live_width > width_tokens:
             live_width = width_tokens
@@ -1286,7 +1289,7 @@ class SparseNSAScheduledMultiRowLogitsKernel:
                         page_base = page_col * Int32(_PAGE_SIZE)
                         if page_base < seq_len:
                             page_id = Int32(real_page_table[current_q_idx, page_col])
-                            if page_id >= Int32(0):
+                            if page_id >= Int32(0) and page_id < num_cache_pages:
                                 if warp_idx == Int32(0):
                                     _issue_index_k_tma_copy(
                                         load_k_tma,

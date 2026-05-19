@@ -146,11 +146,12 @@ def _capture_valid_graph(
     real_page_table: torch.Tensor,
     seqlens: torch.Tensor,
     warmup: int,
-) -> torch.cuda.CUDAGraph:
+) -> tuple[torch.cuda.CUDAGraph, torch.Tensor]:
     clear_nsa_indexer_caches()
+    logits_holder: dict[str, torch.Tensor] = {}
 
     def run() -> None:
-        _run_logits(
+        logits_holder["logits"] = _run_logits(
             q=q,
             weights=weights,
             index_k_cache=index_k_cache,
@@ -167,7 +168,7 @@ def _capture_valid_graph(
         run()
     graph.replay()
     torch.cuda.synchronize()
-    return graph
+    return graph, logits_holder["logits"]
 
 
 def _inject_invalid_page(
@@ -199,6 +200,26 @@ def _inject_invalid_page(
         "seq_len": int(seqlens[row].item()),
         "live": live,
     }
+
+
+def _assert_page_is_neg_inf(
+    *,
+    logits: torch.Tensor,
+    row: int,
+    page_col: int,
+    seq_len: int,
+) -> None:
+    start = page_col * PAGE_SIZE
+    end = min(start + PAGE_SIZE, seq_len, logits.shape[1])
+    if end <= start:
+        return
+    page = logits[row, start:end]
+    if not bool(torch.isneginf(page).all().item()):
+        finite = int(torch.isfinite(page).sum().item())
+        raise AssertionError(
+            f"invalid page logits were not all -inf for row={row} "
+            f"page_col={page_col} range=[{start}, {end}); finite={finite}"
+        )
 
 
 def main() -> None:
@@ -275,7 +296,7 @@ def main() -> None:
             real_page_table=real_page_table,
             seqlens=seqlens,
         )
-        graph = _capture_valid_graph(
+        graph, graph_logits = _capture_valid_graph(
             q=q,
             weights=weights,
             index_k_cache=index_k_cache,
@@ -286,6 +307,20 @@ def main() -> None:
         for _ in range(args.replays):
             graph.replay()
         torch.cuda.synchronize()
+        expected = sparse_nsa_paged_logits_reference(
+            q_fp8=q,
+            weights=weights,
+            index_k_cache=index_k_cache,
+            real_page_table=real_page_table,
+            query_row_to_batch=torch.arange(
+                real_page_table.shape[0], dtype=torch.int32, device=q.device
+            ),
+            seqlens_per_query=seqlens,
+            page_size=PAGE_SIZE,
+        )
+        if not torch.equal(graph_logits, expected):
+            mismatch = int((graph_logits != expected).sum().item())
+            raise AssertionError(f"valid graph case mismatch: {mismatch} logits differ")
         print(json.dumps({"status": "ok"}), flush=True)
         return
 
@@ -300,7 +335,7 @@ def main() -> None:
             bad_page=bad_page,
         )
         print(json.dumps({"inject": detail}), flush=True)
-        _run_logits(
+        logits = _run_logits(
             q=q,
             weights=weights,
             index_k_cache=index_k_cache,
@@ -308,10 +343,16 @@ def main() -> None:
             seqlens=seqlens,
         )
         torch.cuda.synchronize()
-        print(json.dumps({"status": "unexpected_ok"}), flush=True)
+        _assert_page_is_neg_inf(
+            logits=logits,
+            row=row,
+            page_col=page_col,
+            seq_len=int(seqlens[row].item()),
+        )
+        print(json.dumps({"status": "ok"}), flush=True)
         return
 
-    graph = _capture_valid_graph(
+    graph, graph_logits = _capture_valid_graph(
         q=q,
         weights=weights,
         index_k_cache=index_k_cache,
@@ -332,8 +373,14 @@ def main() -> None:
     for _ in range(args.replays):
         graph.replay()
     torch.cuda.synchronize()
-    expected = "ok" if args.case == "invalid-padded-graph" else "unexpected_ok"
-    print(json.dumps({"status": expected}), flush=True)
+    if args.case == "invalid-live-graph":
+        _assert_page_is_neg_inf(
+            logits=graph_logits,
+            row=row,
+            page_col=page_col,
+            seq_len=int(seqlens[row].item()),
+        )
+    print(json.dumps({"status": "ok"}), flush=True)
 
 
 if __name__ == "__main__":
