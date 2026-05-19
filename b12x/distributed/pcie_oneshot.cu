@@ -163,11 +163,19 @@ DINLINE P packed_reduce(const P* ptrs[], int idx) {
   return downcast<P>(tmp);
 }
 
-// 1-stage allreduce with staggered peer reads and start-barrier-only.
-// The end barrier is avoided by alternating between two eager IPC buffers.
+// 1-stage allreduce with staggered peer reads.  Production serving may mix this
+// kernel with NCCL fallbacks on the same stream, so the optional end barrier is
+// the safe default: every rank has finished reading peer scratch before a later
+// collective can reuse buffers or enter NCCL.
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1) pcie_allreduce_kernel(
-    RankData* _dp, RankSignals sg, Signal* self_sg, T* __restrict__ result, int rank, int size) {
+    RankData* _dp,
+    RankSignals sg,
+    Signal* self_sg,
+    T* __restrict__ result,
+    int rank,
+    int size,
+    bool end_barrier) {
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
   auto dp = *_dp;
@@ -179,6 +187,9 @@ __global__ void __launch_bounds__(512, 1) pcie_allreduce_kernel(
   multi_gpu_barrier<ngpus, true>(sg, self_sg, rank);
   for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size; idx += gridDim.x * blockDim.x) {
     ((P*)result)[idx] = packed_reduce<P, ngpus, A>(rotated, idx);
+  }
+  if (end_barrier) {
+    multi_gpu_barrier<ngpus, false>(sg, self_sg, rank);
   }
 }
 
@@ -200,7 +211,8 @@ __global__ void __launch_bounds__(512, 1) pcie_allreduce_mhc_post_kernel(
     int tokens,
     int hidden,
     int hc,
-    int size_packed) {
+    int size_packed,
+    bool end_barrier) {
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
   auto dp = *_dp;
@@ -241,6 +253,9 @@ __global__ void __launch_bounds__(512, 1) pcie_allreduce_mhc_post_kernel(
       }
       out_p[(token * hc + j) * hidden_packs + h_pack] = downcast<P>(acc);
     }
+  }
+  if (end_barrier) {
+    multi_gpu_barrier<ngpus, false>(sg, self_sg, rank);
   }
 }
 
@@ -357,7 +372,14 @@ class PCIeAllreduce {
   }
 
   template <typename T>
-  void allreduce(cudaStream_t stream, T* input, T* output, int size, int threads = 512, int block_limit = 36) {
+  void allreduce(
+      cudaStream_t stream,
+      T* input,
+      T* output,
+      int size,
+      bool end_barrier,
+      int threads = 512,
+      int block_limit = 36) {
     auto d = packed_t<T>::P::size;
     if (size % d != 0)
       throw std::runtime_error("allreduce requires input length to be multiple of " + std::to_string(d));
@@ -389,7 +411,8 @@ class PCIeAllreduce {
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
     blocks = std::max(blocks, 1);
 
-#define KL(ngpus) pcie_allreduce_kernel<T, ngpus><<<blocks, threads, 0, stream>>>(ptrs, sg_, self_sg_, output, rank_, size);
+#define KL(ngpus) \
+  pcie_allreduce_kernel<T, ngpus><<<blocks, threads, 0, stream>>>(ptrs, sg_, self_sg_, output, rank_, size, end_barrier);
     switch (world_size_) {
       case 2:
         KL(2);
@@ -420,6 +443,7 @@ class PCIeAllreduce {
       int tokens,
       int hidden,
       int hc,
+      bool end_barrier,
       int threads = 512,
       int block_limit = 36) {
     auto d = packed_t<T>::P::size;
@@ -458,7 +482,7 @@ class PCIeAllreduce {
 
 #define KL(ngpus)                                                                                                      \
   pcie_allreduce_mhc_post_kernel<T, ngpus><<<blocks, threads, 0, stream>>>(                                            \
-      ptrs, sg_, self_sg_, residual, post, comb, output, rank_, tokens, hidden, hc, size_packed);
+      ptrs, sg_, self_sg_, residual, post, comb, output, rank_, tokens, hidden, hc, size_packed, end_barrier);
     switch (world_size_) {
       case 2:
         KL(2);
@@ -503,7 +527,13 @@ static bool _is_weak_contiguous(torch::Tensor& t) {
          (t.storage().nbytes() - t.storage_offset() * t.element_size() == t.numel() * t.element_size());
 }
 
-static void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, fptr_t _reg_buffer, int64_t reg_buffer_sz_bytes) {
+static void all_reduce(
+    fptr_t _fa,
+    torch::Tensor& inp,
+    torch::Tensor& out,
+    fptr_t _reg_buffer,
+    int64_t reg_buffer_sz_bytes,
+    bool end_barrier) {
   auto fa = reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -529,14 +559,15 @@ static void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, fptr_
 
   switch (out.scalar_type()) {
     case at::ScalarType::Float:
-      fa->allreduce<float>(stream, (float*)reg_buffer, (float*)out.data_ptr(), out.numel());
+      fa->allreduce<float>(stream, (float*)reg_buffer, (float*)out.data_ptr(), out.numel(), end_barrier);
       break;
     case at::ScalarType::Half:
-      fa->allreduce<half>(stream, (half*)reg_buffer, (half*)out.data_ptr(), out.numel());
+      fa->allreduce<half>(stream, (half*)reg_buffer, (half*)out.data_ptr(), out.numel(), end_barrier);
       break;
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case at::ScalarType::BFloat16:
-      fa->allreduce<nv_bfloat16>(stream, (nv_bfloat16*)reg_buffer, (nv_bfloat16*)out.data_ptr(), out.numel());
+      fa->allreduce<nv_bfloat16>(
+          stream, (nv_bfloat16*)reg_buffer, (nv_bfloat16*)out.data_ptr(), out.numel(), end_barrier);
       break;
 #endif
     default:
@@ -550,7 +581,8 @@ static void all_reduce_mhc_post(
     torch::Tensor& residual,
     torch::Tensor& post,
     torch::Tensor& comb,
-    torch::Tensor& out) {
+    torch::Tensor& out,
+    bool end_barrier) {
   auto fa = reinterpret_cast<pcie_allreduce::PCIeAllreduce*>(_fa);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -592,7 +624,8 @@ static void all_reduce_mhc_post(
       reinterpret_cast<nv_bfloat16*>(out.data_ptr()),
       tokens,
       hidden,
-      hc);
+      hc,
+      end_barrier);
 }
 
 static void dispose(fptr_t _fa) {

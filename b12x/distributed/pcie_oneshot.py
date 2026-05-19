@@ -204,6 +204,7 @@ class PCIeOneshotAllReduce:
         max_size: int = DEFAULT_MAX_SIZE,
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
+        end_barrier: bool = True,
     ):
         if world_size not in SUPPORTED_WORLD_SIZES:
             raise ValueError(f"unsupported world size {world_size}")
@@ -226,6 +227,7 @@ class PCIeOneshotAllReduce:
         # `process_group`.
         self.process_group = self.exchange_group
         self.max_size = int(max_size)
+        self.end_barrier = bool(end_barrier)
         self._ipc = ipc
         if self._ipc is None and (ext_module is None or owned_buffers):
             self._ipc = CudaRTLibrary()
@@ -268,6 +270,7 @@ class PCIeOneshotAllReduce:
         max_size: int = DEFAULT_MAX_SIZE,
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
+        end_barrier: bool = True,
     ) -> "PCIeOneshotAllReduce":
         return cls(
             rank=rank,
@@ -281,6 +284,7 @@ class PCIeOneshotAllReduce:
             max_size=max_size,
             rank_data_bytes=rank_data_bytes,
             ext_module=ext_module,
+            end_barrier=end_barrier,
         )
 
     @classmethod
@@ -293,6 +297,7 @@ class PCIeOneshotAllReduce:
         max_size: int = DEFAULT_MAX_SIZE,
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
+        end_barrier: bool = True,
     ) -> "PCIeOneshotAllReduce":
         rank = dist.get_rank(group=exchange_group)
         world_size = dist.get_world_size(group=exchange_group)
@@ -342,6 +347,7 @@ class PCIeOneshotAllReduce:
             max_size=max_size,
             rank_data_bytes=rank_data_bytes,
             ext_module=ext,
+            end_barrier=end_barrier,
         )
 
     @classmethod
@@ -355,6 +361,7 @@ class PCIeOneshotAllReduce:
         max_size: int = DEFAULT_MAX_SIZE,
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
+        end_barrier: bool = True,
     ) -> "PCIeOneshotAllReduce":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -363,6 +370,7 @@ class PCIeOneshotAllReduce:
             max_size=max_size,
             rank_data_bytes=rank_data_bytes,
             ext_module=ext_module,
+            end_barrier=end_barrier,
         )
 
     @staticmethod
@@ -496,7 +504,7 @@ class PCIeOneshotAllReduce:
                 "or this input was already registered"
             )
 
-        self._ext.all_reduce(self._ptr, inp, out, 0, 0)
+        self._ext.all_reduce(self._ptr, inp, out, 0, 0, self.end_barrier)
         return out
 
     def all_reduce_mhc_post(
@@ -553,7 +561,9 @@ class PCIeOneshotAllReduce:
                 "peer_input_ptrs registration or eager IPC buffers are required before fused allreduce"
             )
 
-        self._ext.all_reduce_mhc_post(self._ptr, inp, residual, post, comb, out)
+        self._ext.all_reduce_mhc_post(
+            self._ptr, inp, residual, post, comb, out, self.end_barrier
+        )
         return out
 
     @contextmanager
@@ -595,7 +605,9 @@ class PCIeOneshotAllReduce:
                 graph_out = torch.zeros_like(graph_inp)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream):
-                self._ext.all_reduce(self._ptr, graph_inp, graph_out, 0, 0)
+                self._ext.all_reduce(
+                    self._ptr, graph_inp, graph_out, 0, 0, self.end_barrier
+                )
             self.register_graph_buffers()
             dist.barrier(group=nccl_group)
             with torch.cuda.stream(stream):

@@ -14,10 +14,13 @@ def _load_ar_module():
     if module_name in sys.modules:
         return sys.modules[module_name]
 
-    pcie_stub = type(sys)("b12x.distributed.pcie_oneshot")
-    pcie_stub.PCIeOneshotAllReduce = object
-    pcie_stub.SUPPORTED_WORLD_SIZES = (2, 4, 6, 8)
-    sys.modules.setdefault("b12x.distributed.pcie_oneshot", pcie_stub)
+    pcie_module_name = "b12x.distributed.pcie_oneshot"
+    previous_pcie_module = sys.modules.get(pcie_module_name)
+    if previous_pcie_module is None:
+        pcie_stub = type(sys)(pcie_module_name)
+        pcie_stub.PCIeOneshotAllReduce = object
+        pcie_stub.SUPPORTED_WORLD_SIZES = (2, 4, 6, 8)
+        sys.modules[pcie_module_name] = pcie_stub
 
     spec = importlib.util.spec_from_file_location(
         module_name,
@@ -27,7 +30,11 @@ def _load_ar_module():
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     assert spec.loader is not None
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if previous_pcie_module is None:
+            sys.modules.pop(pcie_module_name, None)
     return module
 
 
@@ -62,6 +69,7 @@ def _clear_ar_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("B12X_PCIE_AR_ALLOW_T64", raising=False)
     monkeypatch.delenv("B12X_PCIE_AR_MAX_TOKENS", raising=False)
     monkeypatch.delenv("B12X_PCIE_AR_PREWARM_SHAPES", raising=False)
+    monkeypatch.delenv("B12X_PCIE_AR_END_BARRIER", raising=False)
 
 
 @pytest.mark.parametrize("tokens", [1, 4, 5, 8, 16, 32])
@@ -115,3 +123,9 @@ def test_t64_opt_in_capture_prewarm_includes_profile_rows(monkeypatch: pytest.Mo
     shapes = ar._capture_prewarm_shapes(None)
     for shape in ((40, 4096), (48, 4096), (56, 4096), (64, 4096)):
         assert shape in shapes
+
+
+def test_end_barrier_is_enabled_by_default_and_can_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert ar._end_barrier_enabled()
+    monkeypatch.setenv("B12X_PCIE_AR_END_BARRIER", "0")
+    assert not ar._end_barrier_enabled()

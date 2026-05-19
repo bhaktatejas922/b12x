@@ -28,6 +28,8 @@ v2 changes (track-A v2):
   explicitly enabled.
 - ``B12X_USE_PCIE_AR_NOGRAPH=1`` remains as a final fallback that disables
   b12x while a stream is being captured.
+- ``B12X_PCIE_AR_END_BARRIER=1`` is the production default so a custom AR call
+  cannot leave peer scratch live when the next larger shape falls back to NCCL.
 
 The patch is idempotent (safe to call repeatedly) and tolerant of sglang or
 torch.distributed not being initialized yet — the b12x runtime is constructed
@@ -91,6 +93,7 @@ _ENV_FUSED_MHC_POST = "B12X_USE_PCIE_AR_MHC_POST"
 _ENV_FUSED_MHC_HC = "B12X_PCIE_AR_MHC_POST_HC"
 _ENV_TRACE_PATH = "B12X_PCIE_AR_TRACE_PATH"
 _ENV_ALLOW_T64 = "B12X_PCIE_AR_ALLOW_T64"
+_ENV_END_BARRIER = "B12X_PCIE_AR_END_BARRIER"
 _DEFAULT_PREWARM = (
     "1,4096;2,4096;3,4096;4,4096;5,4096;6,4096;7,4096;8,4096;"
     "9,4096;10,4096;12,4096;14,4096;16,4096;20,4096;24,4096;"
@@ -257,6 +260,17 @@ def _max_tokens() -> int:
 def _graph_disabled() -> bool:
     """If set, b12x AR is only used in eager mode (no graph capture)."""
     return os.environ.get(_ENV_ENABLE_NOGRAPH, "0") in ("1", "true", "yes")
+
+
+def _end_barrier_enabled() -> bool:
+    """Keep custom AR safe when serving mixes B12X AR with NCCL fallbacks."""
+
+    return os.environ.get(_ENV_END_BARRIER, "1").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def _parse_prewarm_shapes(value: Optional[str]) -> List[Tuple[int, int]]:
@@ -564,6 +578,7 @@ def _get_or_create_runtime(
                 device=device,
                 eager_buffer_bytes=_DEFAULT_EAGER_BYTES,
                 max_size=_DEFAULT_EAGER_BYTES,
+                end_barrier=_end_barrier_enabled(),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(

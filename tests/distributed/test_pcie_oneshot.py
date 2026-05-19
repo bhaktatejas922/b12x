@@ -31,9 +31,21 @@ class _FakeExt:
     def register_buffer(self, ptr, peer_input_ptrs):
         self.register_buffer_calls.append((ptr, tuple(peer_input_ptrs)))
 
-    def all_reduce(self, ptr, inp, out, reg_buffer, reg_buffer_bytes):
-        self.all_reduce_calls.append((ptr, int(inp.data_ptr()), int(out.data_ptr()), reg_buffer, reg_buffer_bytes))
+    def all_reduce(self, ptr, inp, out, reg_buffer, reg_buffer_bytes, end_barrier):
+        self.all_reduce_calls.append(
+            (
+                ptr,
+                int(inp.data_ptr()),
+                int(out.data_ptr()),
+                reg_buffer,
+                reg_buffer_bytes,
+                end_barrier,
+            )
+        )
         out.copy_(inp)
+
+    def all_reduce_mhc_post(self, ptr, inp, residual, post, comb, out, end_barrier):
+        out.copy_(residual)
 
     def dispose(self, ptr):
         self.dispose_calls.append(ptr)
@@ -121,6 +133,18 @@ def test_all_reduce_registers_explicit_peer_ptrs_once():
     assert torch.equal(out1, inp)
     assert ext.register_buffer_calls == [(12345, (inp.data_ptr(), 222))]
     assert len(ext.all_reduce_calls) == 2
+    assert [call[-1] for call in ext.all_reduce_calls] == [True, True]
+
+
+def test_all_reduce_can_opt_out_of_end_barrier_for_benchmarks():
+    runtime = _make_runtime()
+    runtime.end_barrier = False
+    ext = runtime._ext
+    inp = torch.arange(8, dtype=torch.bfloat16)
+
+    runtime.all_reduce(inp, peer_input_ptrs=(inp.data_ptr(), 222))
+
+    assert ext.all_reduce_calls[-1][-1] is False
 
 
 def test_all_reduce_requires_registration_without_eager_buffers():
