@@ -47,6 +47,7 @@ from pathlib import Path
 import signal
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -178,6 +179,11 @@ def _append_trace_event(reason: str, inp: torch.Tensor, *, capturing: bool) -> N
             "dtype": str(inp.dtype),
             "capturing": bool(capturing),
         }
+        if inp.device.type == "cuda":
+            try:
+                payload["stream"] = int(torch.cuda.current_stream(inp.device).cuda_stream)
+            except Exception:  # noqa: BLE001
+                pass
         with output.open("a") as handle:
             handle.write(json.dumps(payload, sort_keys=True) + "\n")
     except Exception as exc:  # noqa: BLE001
@@ -409,6 +415,108 @@ class _RuntimeBundle:
         self._warmup_inputs: Dict[Tuple[Tuple[int, ...], torch.dtype], torch.Tensor] = {}
         self._warmup_done: set[Tuple[Tuple[int, ...], torch.dtype]] = set()
         self._lock = threading.Lock()
+        self._collective_lock = threading.Lock()
+        self._comm_stream: Optional[torch.cuda.Stream] = None
+        self._last_collective_event: Optional[torch.cuda.Event] = None
+        self._event_refs: deque[torch.cuda.Event] = deque(maxlen=256)
+
+    def _get_comm_stream(self) -> torch.cuda.Stream:
+        if self._comm_stream is None:
+            self._comm_stream = torch.cuda.Stream(device=self.runtime.device)
+        return self._comm_stream
+
+    def _remember_event(self, event: torch.cuda.Event) -> None:
+        self._last_collective_event = event
+        self._event_refs.append(event)
+
+    def run_all_reduce_ordered(self, inp: torch.Tensor, out: torch.Tensor) -> None:
+        """Launch eager PCIe AR on one ordered stream.
+
+        SGLang can issue DSv4 target/draft/verify work from different CUDA
+        streams.  PCIe oneshot AR and NCCL fallbacks are both TP collectives, so
+        eager calls must share one per-rank ordering timeline.  Captured CUDA
+        graphs keep their captured stream order and do not use this eager fence.
+        """
+
+        if torch.cuda.is_current_stream_capturing():
+            self.runtime.all_reduce(inp, out=out)
+            return
+
+        device = inp.device
+        with self._collective_lock:
+            current = torch.cuda.current_stream(device)
+            if self._last_collective_event is not None:
+                current.wait_event(self._last_collective_event)
+
+            ready = torch.cuda.Event()
+            done = torch.cuda.Event()
+            ready.record(current)
+            comm_stream = self._get_comm_stream()
+            with torch.cuda.stream(comm_stream):
+                comm_stream.wait_event(ready)
+                self.runtime.all_reduce(inp, out=out)
+                done.record(comm_stream)
+            current.wait_event(done)
+            self._remember_event(done)
+
+    def run_mhc_post_ordered(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        *,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        if torch.cuda.is_current_stream_capturing():
+            return self.runtime.all_reduce_mhc_post(
+                inp,
+                residual,
+                post,
+                comb,
+                out=out,
+            )
+
+        device = inp.device
+        with self._collective_lock:
+            current = torch.cuda.current_stream(device)
+            if self._last_collective_event is not None:
+                current.wait_event(self._last_collective_event)
+
+            ready = torch.cuda.Event()
+            done = torch.cuda.Event()
+            ready.record(current)
+            comm_stream = self._get_comm_stream()
+            with torch.cuda.stream(comm_stream):
+                comm_stream.wait_event(ready)
+                result = self.runtime.all_reduce_mhc_post(
+                    inp,
+                    residual,
+                    post,
+                    comb,
+                    out=out,
+                )
+                done.record(comm_stream)
+            current.wait_event(done)
+            self._remember_event(done)
+            return result
+
+    @contextmanager
+    def nccl_fallback_ordering(self, device: torch.device):
+        """Fence eager NCCL fallbacks into the same order as B12X AR."""
+
+        if torch.cuda.is_current_stream_capturing():
+            yield
+            return
+
+        with self._collective_lock:
+            current = torch.cuda.current_stream(device)
+            if self._last_collective_event is not None:
+                current.wait_event(self._last_collective_event)
+            yield
+            done = torch.cuda.Event()
+            done.record(current)
+            self._remember_event(done)
 
     # ------------------------------------------------------------------
     # Buffer-pool helpers
@@ -631,6 +739,21 @@ def _get_or_create_runtime(
         return bundle
 
 
+def _get_existing_runtime_for_coordinator(group_coordinator: Any) -> Optional[_RuntimeBundle]:
+    exchange_group = getattr(group_coordinator, "cpu_group", None)
+    if exchange_group is None:
+        exchange_group = getattr(group_coordinator, "device_group", None)
+    device = getattr(group_coordinator, "device", None)
+    if (
+        exchange_group is None
+        or device is None
+        or not isinstance(device, torch.device)
+        or device.type != "cuda"
+    ):
+        return None
+    return _get_or_create_runtime(exchange_group, device, allow_create=False)
+
+
 # ---------------------------------------------------------------------------
 # Fast-path predicate
 # ---------------------------------------------------------------------------
@@ -730,7 +853,7 @@ def _b12x_all_reduce(group_coordinator: Any, input_: torch.Tensor) -> Optional[t
         return None
 
     try:
-        runtime.all_reduce(input_, out=out)
+        bundle.run_all_reduce_ordered(input_, out)
     except Exception as exc:  # noqa: BLE001
         # Surface the first failure loudly but continue via fall-through.
         logger.warning(
@@ -822,7 +945,7 @@ def b12x_all_reduce_mhc_post(
         return None
 
     try:
-        return bundle.runtime.all_reduce_mhc_post(
+        return bundle.run_mhc_post_ordered(
             input_,
             residual,
             post,
@@ -962,12 +1085,20 @@ def apply_dsv4_allreduce_patch(force: bool = False) -> bool:
             result = _b12x_all_reduce(group, input_)
             if result is not None:
                 return result
+            bundle = _get_existing_runtime_for_coordinator(group)
+            if bundle is not None and input_.device.type == "cuda":
+                with bundle.nccl_fallback_ordering(input_.device):
+                    return original_tmp_ar(input_)
             return original_tmp_ar(input_)
 
         def patched_group_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
             result = _b12x_all_reduce(self, input_)
             if result is not None:
                 return result
+            bundle = _get_existing_runtime_for_coordinator(self)
+            if bundle is not None and input_.device.type == "cuda":
+                with bundle.nccl_fallback_ordering(input_.device):
+                    return original_group_all_reduce(self, input_)
             return original_group_all_reduce(self, input_)
 
         comm_op.tensor_model_parallel_all_reduce = patched_tmp_ar

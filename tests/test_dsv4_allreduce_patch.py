@@ -77,23 +77,29 @@ def test_fast_path_keeps_verified_small_t_buckets(tokens: int) -> None:
     assert ar._is_fast_path(_FakeTensor((tokens, 4096)))
 
 
-def test_fast_path_rejects_t64_regression_bucket_by_default() -> None:
-    assert not ar._is_fast_path(_FakeTensor((64, 4096)))
+@pytest.mark.parametrize("tokens", [40, 48, 56, 64, 96, 128, 160, 192, 224, 256])
+def test_fast_path_keeps_eagle_graph_rows_by_default(tokens: int) -> None:
+    assert ar._is_fast_path(_FakeTensor((tokens, 4096)))
 
 
-def test_max_tokens_env_can_narrow_but_not_broaden_to_t64(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_max_tokens_env_can_narrow_but_not_broaden_past_production_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("B12X_PCIE_AR_MAX_TOKENS", "8")
     assert ar._is_fast_path(_FakeTensor((8, 4096)))
     assert not ar._is_fast_path(_FakeTensor((16, 4096)))
 
     monkeypatch.setenv("B12X_PCIE_AR_MAX_TOKENS", "64")
-    assert ar._is_fast_path(_FakeTensor((32, 4096)))
-    assert not ar._is_fast_path(_FakeTensor((64, 4096)))
+    assert ar._is_fast_path(_FakeTensor((64, 4096)))
+    assert not ar._is_fast_path(_FakeTensor((96, 4096)))
+
+    monkeypatch.setenv("B12X_PCIE_AR_MAX_TOKENS", "512")
+    assert ar._is_fast_path(_FakeTensor((256, 4096)))
+    assert not ar._is_fast_path(_FakeTensor((320, 4096)))
 
 
-def test_t64_opt_in_extends_exact_profile_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_t64_opt_in_is_backward_compatible_noop(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("B12X_PCIE_AR_ALLOW_T64", "1")
-    monkeypatch.setenv("B12X_PCIE_AR_MAX_TOKENS", "64")
     for tokens in (40, 48, 56, 64):
         assert ar._is_fast_path(_FakeTensor((tokens, 4096)))
 
@@ -107,14 +113,16 @@ def test_fast_path_rejects_non_dsv4_shapes_and_dtypes() -> None:
 
 def test_capture_prewarm_shapes_filter_to_fast_path() -> None:
     shapes = ar._capture_prewarm_shapes("4,4096;32,4096;64,4096;1,2048;bad")
-    assert shapes == [(1, 4096), (4, 4096), (32, 4096)]
+    assert (1, 2048) not in shapes
+    for shape in ((1, 4096), (4, 4096), (32, 4096), (64, 4096), (96, 4096), (256, 4096)):
+        assert shape in shapes
 
 
-def test_default_capture_prewarm_includes_t32_and_excludes_t64() -> None:
+def test_default_capture_prewarm_includes_eagle_rows_through_t256() -> None:
     shapes = ar._capture_prewarm_shapes(None)
-    assert (32, 4096) in shapes
-    assert (40, 4096) not in shapes
-    assert (64, 4096) not in shapes
+    for shape in ((32, 4096), (40, 4096), (64, 4096), (96, 4096), (128, 4096), (256, 4096)):
+        assert shape in shapes
+    assert (320, 4096) not in shapes
 
 
 def test_t64_opt_in_capture_prewarm_includes_profile_rows(monkeypatch: pytest.MonkeyPatch) -> None:
