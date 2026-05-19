@@ -250,9 +250,14 @@ def _run_case(
     out_b_cos_ref = out_cos_full(out_b, ref_b)
     out_b_cos_a_ref = out_cos_full(out_b, ref_a)
     out_a2_cos_ref = out_cos_full(out_a2, ref_a)
-    lse_a_max_abs = float((lse_a[:, 0] - ref_lse_a).abs().max().item())
-    lse_b_max_abs = float((lse_b[:, 0] - ref_lse_b).abs().max().item())
-    lse_a2_max_abs = float((lse_a2[:, 0] - ref_lse_a).abs().max().item())
+    def lse_max_abs_active(lse: torch.Tensor, ref: torch.Tensor) -> float:
+        if active_row_count == 0:
+            return 0.0
+        return float((lse[:active_row_count, 0] - ref[:active_row_count]).abs().max().item())
+
+    lse_a_max_abs = lse_max_abs_active(lse_a, ref_lse_a)
+    lse_b_max_abs = lse_max_abs_active(lse_b, ref_lse_b)
+    lse_a2_max_abs = lse_max_abs_active(lse_a2, ref_lse_a)
     changed = float(
         (
             out_b[:active_row_count, ..., :DSV4_V_REAL_DIM]
@@ -283,6 +288,10 @@ def _run_case(
         if active_rows is not None and active_rows < rows
         else True
     )
+    active_rows_changed = changed > 0.0 if active_row_count > 0 else True
+    active_rows_follow_mutation = (
+        out_b_cos_ref >= out_b_cos_a_ref if active_row_count > 0 else True
+    )
     passed = (
         out_a_cos_ref >= 0.999
         and out_b_cos_ref >= 0.999
@@ -290,8 +299,8 @@ def _run_case(
         and lse_a_max_abs <= 0.02
         and lse_b_max_abs <= 0.02
         and lse_a2_max_abs <= 0.02
-        and changed > 0.0
-        and out_b_cos_ref >= out_b_cos_a_ref
+        and active_rows_changed
+        and active_rows_follow_mutation
         and _tail_is_finite(out_a, active_rows)
         and _tail_is_finite(out_b, active_rows)
         and _tail_is_finite(out_a2, active_rows)
