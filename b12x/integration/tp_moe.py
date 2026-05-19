@@ -2608,6 +2608,7 @@ def _resolve_workspace(
     a2_gscale: torch.Tensor,
     input_scales_static: bool,
 ) -> object:
+    capturing = bool(torch.cuda.is_current_stream_capturing())
     if isinstance(workspace, (TPMoEWorkspace, TPW4A16Workspace)):
         _validate_workspace(workspace, plan=plan)
         if isinstance(workspace, TPDynamicWorkspace):
@@ -2638,7 +2639,7 @@ def _resolve_workspace(
         activation=plan.activation,
     )
     resolved = workspace.workspaces.get(key)
-    if resolved is None and torch.cuda.is_current_stream_capturing():
+    if resolved is None and capturing:
         capture_static = _lookup_capture_static_workspace(workspace, plan=plan)
         if capture_static is not None:
             # Capture may switch to a dedicated stream, but the compact static
@@ -2647,10 +2648,19 @@ def _resolve_workspace(
             workspace.workspaces[key] = capture_static
             resolved = capture_static
     if resolved is None:
-        if plan.implementation == "w4a16" and torch.cuda.is_current_stream_capturing():
+        if capturing:
             raise RuntimeError(
-                "W4A16 workspace is not initialized for CUDA graph capture; "
-                "run a warmup with the workspace pool or allocate a sufficient workspace before capture"
+                "B12X MoE workspace is not initialized for CUDA graph capture; "
+                f"implementation={plan.implementation!r} quant_mode={plan.quant_mode!r} "
+                f"activation={plan.activation!r} tokens={plan.routed_rows // max(plan.num_topk, 1)} "
+                f"routed_rows={plan.routed_rows} max_rows={plan.max_rows} "
+                f"weight_E={plan.weight_E} k={plan.k} n={plan.n} topk={plan.num_topk}. "
+                "Run B12X DSv4 graph-contract prewarm before capture."
+            )
+        if workspace.frozen:
+            raise RuntimeError(
+                "B12X MoE workspace pool is frozen and missing a required workspace; "
+                f"key={key!r}"
             )
         resolved = _alloc_workspace(
             plan.implementation,
@@ -2704,10 +2714,19 @@ def _resolve_workspace(
         )
     )
     if needs_growth:
-        if plan.implementation == "w4a16" and torch.cuda.is_current_stream_capturing():
+        if capturing:
             raise RuntimeError(
-                "W4A16 workspace capacity is too small for CUDA graph capture; "
-                "run an eager warmup with a larger routed-row budget before capture"
+                "B12X MoE workspace capacity is too small for CUDA graph capture; "
+                f"implementation={plan.implementation!r} quant_mode={plan.quant_mode!r} "
+                f"activation={plan.activation!r} tokens={plan.routed_rows // max(plan.num_topk, 1)} "
+                f"routed_rows={plan.routed_rows} max_rows={plan.max_rows} "
+                f"weight_E={plan.weight_E} k={plan.k} n={plan.n} topk={plan.num_topk}. "
+                "Run B12X DSv4 graph-contract prewarm with the largest graph bucket."
+            )
+        if workspace.frozen:
+            raise RuntimeError(
+                "B12X MoE workspace pool is frozen and a required workspace would grow; "
+                f"key={key!r}"
             )
         dynamic_tiles = plan.dynamic_physical_tiles
         dynamic_tasks = plan.dynamic_task_capacity
@@ -2932,6 +2951,16 @@ def _get_kernel_cache(impl: str) -> Dict[Tuple, Tuple]:
     raise ValueError(f"unsupported implementation {impl!r}")
 
 
+def _raise_if_moe_kernel_cache_miss_during_capture(kind: str, cache_key: object) -> None:
+    if not torch.cuda.is_current_stream_capturing():
+        return
+    raise RuntimeError(
+        "B12X MoE kernel cache miss during CUDA graph capture; "
+        f"kind={kind}; key={cache_key!r}. "
+        "Run B12X DSv4 graph-contract prewarm before capture."
+    )
+
+
 def _get_impl_mac(impl: str, *, routed_rows: int | None = None) -> int:
     dev_idx = torch.cuda.current_device()
     key = (dev_idx, impl)
@@ -3112,6 +3141,7 @@ def _get_static_kernel(
         if cached is not None:
             _LAST_KERNEL = (cache_key, cached)
             return cached
+    _raise_if_moe_kernel_cache_miss_during_capture("static", cache_key)
 
     weight_dtype = cutlass.Float4E2M1FN
     a_scratch_dtype = weight_dtype
@@ -3345,6 +3375,7 @@ def _get_partial_reduce_kernel(
     cached = _PARTIAL_REDUCE_KERNEL_CACHE.get(cache_key)
     if cached is not None:
         return cached
+    _raise_if_moe_kernel_cache_miss_during_capture("partial_reduce", cache_key)
 
     kernel = MoEPartialReduceKernel(
         tokens=m,
@@ -3423,6 +3454,7 @@ def _get_w4a16_micro_compact_kernel(
         if cached is not None:
             _LAST_KERNEL = (cache_key, cached)
             return cached
+    _raise_if_moe_kernel_cache_miss_during_capture("w4a16_micro_compact", cache_key)
 
     weight_dtype = cutlass.Float4E2M1FN
     sf_dtype = cutlass.Float8E4M3FN
@@ -3583,6 +3615,7 @@ def _get_micro_kernel(
         if cached is not None:
             _LAST_KERNEL = (cache_key, cached)
             return cached
+    _raise_if_moe_kernel_cache_miss_during_capture("micro_direct", cache_key)
 
     kernel_kwargs = dict(
         sf_vec_size=16,
@@ -3916,6 +3949,7 @@ def _get_dynamic_kernel(
         if cached is not None:
             _LAST_KERNEL = (cache_key, cached)
             return cached
+    _raise_if_moe_kernel_cache_miss_during_capture("dynamic", cache_key)
 
     weight_dtype = cutlass.Float4E2M1FN
     a_scratch_dtype = weight_dtype
@@ -4187,6 +4221,7 @@ def prewarm_dsv4_dynamic_moe_kernels(
     graph_batch_sizes: tuple[int, ...] | list[int] | None = None,
     max_batch_size: int | None = None,
     speculative_num_draft_tokens: int = 4,
+    speculative_token_multipliers: tuple[int, ...] | list[int] | None = None,
     topk_ids_dtypes: tuple[torch.dtype, ...] = (torch.int32,),
     fast_math: bool | None = None,
 ) -> dict[str, object]:
@@ -4219,6 +4254,10 @@ def prewarm_dsv4_dynamic_moe_kernels(
         num_topk=num_topk,
     )
     multipliers = {1, max(1, int(speculative_num_draft_tokens or 1))}
+    if speculative_token_multipliers is not None:
+        multipliers.update(
+            max(1, int(multiplier)) for multiplier in speculative_token_multipliers
+        )
     batch_sizes = _infer_graph_batch_sizes(graph_batch_sizes, max_batch_size)
     compiled_specs: list[dict[str, object]] = []
     seen: set[tuple[object, ...]] = set()
