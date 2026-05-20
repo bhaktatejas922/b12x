@@ -10,7 +10,9 @@ import pytest
 import torch
 
 from .dsv4_rows4_test_utils import (
+    assert_dsv4_close,
     case_to_sglang_indices,
+    dsv4_reference_for_case,
     make_dsv4_rows4_case,
     skip_if_known_rows4_compile_failure,
 )
@@ -205,22 +207,38 @@ def test_rows4_prefill_records_capture_workspace_miss(
 
 
 @pytest.mark.parametrize(
-    "mode_name",
-    ["TARGET_VERIFY", "DRAFT_EXTEND", "DRAFT_EXTEND_V2"],
+    ("mode_name", "allow_env"),
+    [
+        ("TARGET_VERIFY", "B12X_MLA_DSV4_ALLOW_TARGET_VERIFY"),
+        ("DRAFT_EXTEND", "B12X_MLA_DSV4_ALLOW_DRAFT_EXTEND"),
+        ("DRAFT_EXTEND_V2", "B12X_MLA_DSV4_ALLOW_DRAFT_EXTEND"),
+    ],
 )
-def test_rows4_prefill_does_not_route_speculative_modes(
+def test_rows4_prefill_speculative_modes_require_matching_flag(
     monkeypatch: pytest.MonkeyPatch,
     mode_name: str,
+    allow_env: str,
 ) -> None:
     module = _import_sglang_dsv4_backend()
     monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+    monkeypatch.delenv("B12X_MLA_DSV4_ALLOW_TARGET_VERIFY", raising=False)
+    monkeypatch.delenv("B12X_MLA_DSV4_ALLOW_DRAFT_EXTEND", raising=False)
     _clear_routes(module)
     backend = _make_backend(module)
     kwargs = _base_call_kwargs(module)
     kwargs["forward_batch"] = _forward_batch(module, mode=getattr(module.ForwardMode, mode_name))
 
     assert backend._try_run_b12x_rows4_prefill_direct(**kwargs) is None
-    assert _routes(module) == {}
+    assert _routes(module) == {"fallback_mode_not_allowed": 1}
+
+    monkeypatch.setenv(allow_env, "1")
+    _clear_routes(module)
+    kwargs = _base_call_kwargs(module, rows=1)
+    kwargs["q"] = torch.zeros((1, 1, 63, 512), dtype=torch.bfloat16)
+    kwargs["forward_batch"] = _forward_batch(module, mode=getattr(module.ForwardMode, mode_name))
+
+    assert backend._try_run_b12x_rows4_prefill_direct(**kwargs) is None
+    assert _routes(module) == {"fallback_shape": 1}
 
 
 @pytest.mark.parametrize(
@@ -269,9 +287,92 @@ def test_rows4_prefill_extend_routes_on_sm120(
 
     assert out is not None
     assert out.shape == (rows, 64, 512)
+    expected, expected_lse = dsv4_reference_for_case(case)
+    assert_dsv4_close(
+        actual=out,
+        actual_lse=backend._rows4_prefill_workspace[
+            (
+                "rows4_prefill",
+                module.ForwardMode.EXTEND,
+                compress_ratio,
+                128,
+                0 if compress_ratio == 0 else (512 if compress_ratio == 4 else 320),
+                "direct_q" if rows == 4 else "q_ws",
+            )
+        ].lse[:rows],
+        expected=expected,
+        expected_lse=expected_lse,
+    )
     routes = _routes(module)
     assert routes[f"rows4_kernel_cr{compress_ratio}"] == 1
     assert routes[expected_q_route] == 1
+
+
+@pytest.mark.parametrize(
+    ("mode_name", "allow_env"),
+    [
+        ("TARGET_VERIFY", "B12X_MLA_DSV4_ALLOW_TARGET_VERIFY"),
+        ("DRAFT_EXTEND", "B12X_MLA_DSV4_ALLOW_DRAFT_EXTEND"),
+        ("DRAFT_EXTEND_V2", "B12X_MLA_DSV4_ALLOW_DRAFT_EXTEND"),
+    ],
+)
+def test_rows4_prefill_speculative_modes_route_on_sm120(
+    monkeypatch: pytest.MonkeyPatch,
+    mode_name: str,
+    allow_env: str,
+) -> None:
+    device = require_sm120()
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION", "1")
+    monkeypatch.setenv(allow_env, "1")
+    _clear_routes(module)
+    backend = _make_backend(module)
+    rows = 5
+    case = make_dsv4_rows4_case(
+        rows=rows,
+        width=128,
+        compress_ratio=0,
+        seed=20260520 + rows,
+        device=device,
+    )
+    metadata = case_to_sglang_indices(case)
+
+    try:
+        out = backend._try_run_b12x_rows4_prefill_direct(
+            q=case["q"],
+            swa_k_cache=case["cache"],
+            swa_page_indices=metadata["swa_page_indices"],
+            swa_topk_lengths=metadata["swa_topk_lengths"],
+            attn_sink=case["sink"],
+            compress_ratio=0,
+            forward_batch=_forward_batch(
+                module,
+                mode=getattr(module.ForwardMode, mode_name),
+                rows=rows,
+            ),
+            extra_k_cache=None,
+            extra_indices=None,
+            extra_topk_lengths=None,
+        )
+    except Exception as exc:
+        skip_if_known_rows4_compile_failure(exc)
+    torch.cuda.synchronize(device)
+
+    assert out is not None
+    expected, expected_lse = dsv4_reference_for_case(case)
+    ws = backend._rows4_prefill_workspace[
+        ("rows4_prefill", getattr(module.ForwardMode, mode_name), 0, 128, 0, "q_ws")
+    ]
+    assert_dsv4_close(
+        actual=out,
+        actual_lse=ws.lse[:rows],
+        expected=expected,
+        expected_lse=expected_lse,
+    )
+    routes = _routes(module)
+    assert routes["rows4_kernel_cr0"] == 1
+    assert routes["rows4_q_ws_cr0"] == 1
 
 
 def test_rows4_prefill_routes_local_heads_on_sm120(
