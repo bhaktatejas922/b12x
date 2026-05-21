@@ -241,6 +241,92 @@ def test_rows4_prefill_speculative_modes_require_matching_flag(
     assert _routes(module) == {"fallback_shape": 1}
 
 
+def _decode_reject_kwargs(module, *, rows: int = 32, mode=None) -> dict[str, object]:
+    return {
+        "q": torch.zeros((rows, 1, 64, 512), dtype=torch.bfloat16),
+        "k_cache": torch.empty((1, 128, 1, 584), dtype=torch.uint8),
+        "indices": torch.zeros((rows, 1, 128), dtype=torch.int32),
+        "extra_k_cache": None,
+        "extra_indices": None,
+        "extra_topk_lengths": None,
+        "head_dim_v": 512,
+        "is_fp8_kvcache": True,
+        "compress_ratio": 0,
+        "forward_batch": _forward_batch(
+            module,
+            mode=module.ForwardMode.DRAFT_EXTEND_V2 if mode is None else mode,
+            rows=rows,
+        ),
+        "is_draft_worker": True,
+    }
+
+
+def test_mla_decode_target_only_does_not_override_enabled_draft_extend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_CUTE", "1")
+    monkeypatch.setenv("B12X_MLA_DSV4_ALLOW_DRAFT_EXTEND", "1")
+    monkeypatch.delenv("B12X_MLA_DEBUG_QK_BF16", raising=False)
+
+    reason = module._b12x_dsv4_mla_decode_reject_reason(
+        **_decode_reject_kwargs(module)
+    )
+
+    assert reason is None
+    assert module._b12x_dsv4_mla_use_bf16_qk(
+        is_draft_worker=True,
+        compress_ratio=0,
+    )
+
+
+def test_mla_decode_rejects_draft_worker_without_explicit_draft_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_CUTE", "1")
+    monkeypatch.delenv("B12X_MLA_DSV4_ALLOW_DRAFT_EXTEND", raising=False)
+
+    reason = module._b12x_dsv4_mla_decode_reject_reason(
+        **_decode_reject_kwargs(module)
+    )
+
+    assert reason == "reject_draft_worker"
+
+
+def test_mla_decode_auto_uses_bf16_qk_for_extra_tier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_CUTE", "1")
+    monkeypatch.setenv("B12X_MLA_DSV4_ALLOW_TARGET_VERIFY", "1")
+    monkeypatch.setenv("B12X_MLA_DECODE_CUTE_ALLOW_EXTRA", "1")
+    monkeypatch.delenv("B12X_MLA_DEBUG_QK_BF16", raising=False)
+    rows = 32
+    kwargs = _decode_reject_kwargs(
+        module,
+        rows=rows,
+        mode=module.ForwardMode.TARGET_VERIFY,
+    )
+    kwargs.update(
+        {
+            "compress_ratio": 4,
+            "is_draft_worker": False,
+            "extra_k_cache": torch.empty((1, 64, 1, 584), dtype=torch.uint8),
+            "extra_indices": torch.zeros((rows, 1, 512), dtype=torch.int32),
+            "extra_topk_lengths": torch.ones((rows,), dtype=torch.int32),
+        }
+    )
+
+    reason = module._b12x_dsv4_mla_decode_reject_reason(**kwargs)
+
+    assert reason is None
+    assert module._b12x_dsv4_mla_use_bf16_qk(
+        is_draft_worker=False,
+        compress_ratio=4,
+    )
+
+
 @pytest.mark.parametrize(
     ("rows", "compress_ratio", "expected_q_route"),
     [(4, 0, "rows4_direct_q_cr0"), (5, 4, "rows4_q_ws_cr4"), (5, 128, "rows4_q_ws_cr128")],
@@ -369,6 +455,135 @@ def test_rows4_prefill_speculative_modes_route_on_sm120(
         actual_lse=ws.lse[:rows],
         expected=expected,
         expected_lse=expected_lse,
+    )
+    routes = _routes(module)
+    assert routes["rows4_kernel_cr0"] == 1
+    assert routes["rows4_q_ws_cr0"] == 1
+
+
+@pytest.mark.parametrize(
+    ("compress_ratio", "extra_width"),
+    [(0, 0), (4, 512), (128, 320)],
+)
+def test_rows4_prefill_uses_direct_q_for_graph_padded_live_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    compress_ratio: int,
+    extra_width: int,
+) -> None:
+    device = require_sm120()
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION", "1")
+    if compress_ratio != 0:
+        monkeypatch.setenv("B12X_MLA_DECODE_CUTE_ALLOW_EXTRA", "1")
+    _clear_routes(module)
+    backend = _make_backend(module)
+    raw_rows = 8
+    live_rows = 5
+    case = make_dsv4_rows4_case(
+        rows=raw_rows,
+        width=128,
+        compress_ratio=compress_ratio,
+        seed=20260520 + raw_rows + live_rows + compress_ratio,
+        device=device,
+    )
+    case["active"][live_rows:] = 0
+    if "extra_active" in case:
+        case["extra_active"][live_rows:] = 0
+    metadata = case_to_sglang_indices(case)
+
+    try:
+        out = backend._try_run_b12x_rows4_prefill_direct(
+            q=case["q"],
+            swa_k_cache=case["cache"],
+            swa_page_indices=metadata["swa_page_indices"],
+            swa_topk_lengths=metadata["swa_topk_lengths"],
+            attn_sink=case["sink"],
+            compress_ratio=compress_ratio,
+            forward_batch=_forward_batch(module, rows=live_rows),
+            extra_k_cache=case.get("extra_cache"),
+            extra_indices=metadata["extra_indices"],
+            extra_topk_lengths=metadata["extra_topk_lengths"],
+        )
+    except Exception as exc:
+        skip_if_known_rows4_compile_failure(exc)
+    torch.cuda.synchronize(device)
+
+    assert out is not None
+    expected, expected_lse = dsv4_reference_for_case(case)
+    ws = backend._rows4_prefill_workspace[
+        (
+            "rows4_prefill",
+            module.ForwardMode.EXTEND,
+            compress_ratio,
+            128,
+            extra_width,
+            "direct_q",
+        )
+    ]
+    assert ws.q_ws is None
+    assert_dsv4_close(
+        actual=out[:live_rows],
+        actual_lse=ws.lse[:live_rows],
+        expected=expected[:live_rows],
+        expected_lse=expected_lse[:live_rows],
+    )
+    routes = _routes(module)
+    assert routes[f"rows4_kernel_cr{compress_ratio}"] == 1
+    assert routes[f"rows4_direct_q_cr{compress_ratio}"] == 1
+
+
+def test_rows4_prefill_q_workspace_copies_only_live_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = require_sm120()
+    module = _import_sglang_dsv4_backend()
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION", "1")
+    _clear_routes(module)
+    backend = _make_backend(module)
+    raw_rows = 5
+    live_rows = 3
+    case = make_dsv4_rows4_case(
+        rows=raw_rows,
+        width=128,
+        compress_ratio=0,
+        seed=20260521 + raw_rows + live_rows,
+        device=device,
+    )
+    case["q"][live_rows:] = 4096
+    case["active"][live_rows:] = 0
+    metadata = case_to_sglang_indices(case)
+
+    try:
+        out = backend._try_run_b12x_rows4_prefill_direct(
+            q=case["q"],
+            swa_k_cache=case["cache"],
+            swa_page_indices=metadata["swa_page_indices"],
+            swa_topk_lengths=metadata["swa_topk_lengths"],
+            attn_sink=case["sink"],
+            compress_ratio=0,
+            forward_batch=_forward_batch(module, rows=live_rows),
+            extra_k_cache=None,
+            extra_indices=None,
+            extra_topk_lengths=None,
+        )
+    except Exception as exc:
+        skip_if_known_rows4_compile_failure(exc)
+    torch.cuda.synchronize(device)
+
+    assert out is not None
+    expected, expected_lse = dsv4_reference_for_case(case)
+    ws = backend._rows4_prefill_workspace[
+        ("rows4_prefill", module.ForwardMode.EXTEND, 0, 128, 0, "q_ws")
+    ]
+    assert ws.q_ws is not None
+    assert torch.count_nonzero(ws.q_ws[live_rows:raw_rows]).item() == 0
+    assert_dsv4_close(
+        actual=out[:live_rows],
+        actual_lse=ws.lse[:live_rows],
+        expected=expected[:live_rows],
+        expected_lse=expected_lse[:live_rows],
     )
     routes = _routes(module)
     assert routes["rows4_kernel_cr0"] == 1
