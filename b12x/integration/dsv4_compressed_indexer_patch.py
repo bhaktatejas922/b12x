@@ -195,9 +195,6 @@ def _configured_prefill_rows(server_args: Any) -> int | None:
 
 def _workspace_rows(rows: int) -> int:
     rows = max(int(rows), 1)
-    max_rows = _max_workspace_rows()
-    if max_rows > 0 and rows <= max_rows:
-        return _bucket_rows(max_rows)
     return _bucket_rows(rows)
 
 
