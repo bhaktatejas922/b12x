@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -153,3 +154,73 @@ def test_graph_and_eager_outputs_use_disjoint_pools() -> None:
     assert graph_out.data_ptr() != eager_out0.data_ptr()
     assert eager_out0.data_ptr() != eager_out1.data_ptr()
     assert bundle.get_output((4, 4096), torch.bfloat16, allow_alloc=False) is graph_out
+
+
+def test_graph_capture_wrapper_registers_only_after_clean_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class _Runtime:
+        def register_graph_buffers(self) -> None:
+            calls.append("register")
+
+    fake_bundle = SimpleNamespace(
+        warmup=lambda *args, **kwargs: None,
+        warmup_eager=lambda *args, **kwargs: None,
+        warmup_mhc_post=lambda *args, **kwargs: None,
+        runtime=_Runtime(),
+    )
+
+    monkeypatch.setattr(ar, "_get_or_create_runtime", lambda *args, **kwargs: fake_bundle)
+
+    @contextmanager
+    def original_graph_capture(_self, *args, **kwargs):
+        calls.append("enter_original")
+        yield "ctx"
+        calls.append("exit_original")
+
+    wrapper = ar._make_graph_capture_wrapper(original_graph_capture)
+    fake_group = object()
+    fake_self = SimpleNamespace(cpu_group=fake_group, device=torch.device("cuda", 0))
+
+    with wrapper(fake_self) as ctx:
+        assert ctx == "ctx"
+        calls.append("body")
+
+    assert calls == ["enter_original", "body", "exit_original", "register"]
+
+
+def test_graph_capture_wrapper_skips_registration_when_capture_unwinds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class _Runtime:
+        def register_graph_buffers(self) -> None:
+            calls.append("register")
+
+    fake_bundle = SimpleNamespace(
+        warmup=lambda *args, **kwargs: None,
+        warmup_eager=lambda *args, **kwargs: None,
+        warmup_mhc_post=lambda *args, **kwargs: None,
+        runtime=_Runtime(),
+    )
+
+    monkeypatch.setattr(ar, "_get_or_create_runtime", lambda *args, **kwargs: fake_bundle)
+
+    @contextmanager
+    def original_graph_capture(_self, *args, **kwargs):
+        calls.append("enter_original")
+        yield "ctx"
+        calls.append("exit_original")
+
+    wrapper = ar._make_graph_capture_wrapper(original_graph_capture)
+    fake_self = SimpleNamespace(cpu_group=object(), device=torch.device("cuda", 0))
+
+    with pytest.raises(RuntimeError, match="capture failed"):
+        with wrapper(fake_self):
+            calls.append("body")
+            raise RuntimeError("capture failed")
+
+    assert calls == ["enter_original", "body"]

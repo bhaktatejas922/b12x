@@ -87,6 +87,7 @@ _PATCH_LOCK = threading.Lock()
 _PATCH_APPLIED = False
 _RUNTIME_LOCK = threading.Lock()
 _RUNTIMES: dict[Tuple[int, int, int], "_RuntimeBundle"] = {}
+_EXCHANGE_GROUPS: dict[int, ProcessGroup] = {}
 
 _ENV_ENABLE = "B12X_USE_PCIE_AR"
 _ENV_ENABLE_NOGRAPH = "B12X_USE_PCIE_AR_NOGRAPH"
@@ -802,6 +803,53 @@ def _runtime_key(group: ProcessGroup, device: torch.device) -> Tuple[int, int, i
     return (id(group), world_size, device_index)
 
 
+def _get_or_create_exchange_group(
+    group: ProcessGroup, *, allow_create: bool
+) -> Optional[ProcessGroup]:
+    """Return a B12X-private CPU exchange group for graph metadata collectives.
+
+    SGLang uses ``GroupCoordinator.cpu_group`` for in-capture barriers.  B12X
+    also needs CPU collectives to exchange IPC metadata after graph capture.
+    Reusing SGLang's group can mis-order those collectives when one rank exits
+    the graph-capture context while peers are still at an in-capture barrier.
+    A private Gloo group keeps B12X metadata exchange independent from SGLang's
+    graph-capture synchronization order.
+    """
+
+    import torch.distributed as dist
+
+    key = id(group)
+    exchange_group = _EXCHANGE_GROUPS.get(key)
+    if exchange_group is not None:
+        return exchange_group
+    if not allow_create:
+        return None
+
+    with _RUNTIME_LOCK:
+        exchange_group = _EXCHANGE_GROUPS.get(key)
+        if exchange_group is not None:
+            return exchange_group
+
+        if hasattr(dist, "get_process_group_ranks"):
+            ranks = list(dist.get_process_group_ranks(group))
+        else:
+            ranks = list(range(dist.get_world_size(group=group)))
+        backend = "gloo"
+        try:
+            exchange_group = dist.new_group(ranks=ranks, backend=backend)
+        except TypeError:
+            exchange_group = dist.new_group(ranks=ranks)
+        _EXCHANGE_GROUPS[key] = exchange_group
+        if _verbose():
+            logger.info(
+                "[b12x AR] created private exchange group (world_size=%d ranks=%s backend=%s)",
+                dist.get_world_size(group=exchange_group),
+                ranks,
+                backend,
+            )
+        return exchange_group
+
+
 def _create_pcie_runtime(
     exchange_group: ProcessGroup,
     device: torch.device,
@@ -829,7 +877,11 @@ def _get_or_create_runtime(
             )
         return None
 
-    key = _runtime_key(group, device)
+    exchange_group = _get_or_create_exchange_group(group, allow_create=allow_create)
+    if exchange_group is None:
+        return None
+
+    key = _runtime_key(exchange_group, device)
     bundle = _RUNTIMES.get(key)
     if bundle is not None:
         return bundle
@@ -853,7 +905,7 @@ def _get_or_create_runtime(
         if bundle is not None:
             return bundle
         try:
-            runtime = _create_pcie_runtime(group, device)
+            runtime = _create_pcie_runtime(exchange_group, device)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "[b12x AR] failed to initialise PCIe oneshot runtime (world_size=%d, device=%s): %s",
@@ -1180,20 +1232,21 @@ def _make_graph_capture_wrapper(original_graph_capture):
                     )
 
         with original_graph_capture(self, *args, **kwargs) as ctx:
+            yield ctx
+
+        # Register only after the SGLang capture context exits cleanly.  Do
+        # not run distributed metadata exchange from the yield/finally path:
+        # if one rank unwinds early while peers are still inside SGLang's
+        # in-capture barriers, the B12X collective can mask the real failure
+        # as a rank-coordination deadlock.
+        if bundle is not None:
             try:
-                yield ctx
-            finally:
-                # After capture, register graph buffers so future replays can
-                # resolve peer pointers.  This is a CPU-side IPC handle
-                # exchange (broadcast_object_list) — safe outside capture.
-                if bundle is not None:
-                    try:
-                        bundle.runtime.register_graph_buffers()
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            "[b12x AR] register_graph_buffers failed: %s",
-                            exc,
-                        )
+                bundle.runtime.register_graph_buffers()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[b12x AR] register_graph_buffers failed: %s",
+                    exc,
+                )
 
     return graph_capture_wrapper
 
