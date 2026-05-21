@@ -21,6 +21,7 @@ _APPLIED = False
 _PREWARM_PATCHED = False
 _PREWARMED_DEVICES: set[int] = set()
 _LOGGED_HIT = False
+_LOGGED_ROW_LIMIT_FALLBACK = False
 _WORKSPACE_CACHE: dict[tuple[Any, ...], Any] = {}
 _INDEXER_PAGE_SIZE = 64
 _WORKSPACE_MIN_ROWS = 0
@@ -196,6 +197,39 @@ def _configured_prefill_rows(server_args: Any) -> int | None:
 def _workspace_rows(rows: int) -> int:
     rows = max(int(rows), 1)
     return _bucket_rows(rows)
+
+
+def _workspace_row_limit() -> int:
+    return _max_workspace_rows()
+
+
+def _q_rows_from_logits_call(args: tuple[Any, ...], kwargs: dict[str, Any]) -> int | None:
+    q_fp8 = kwargs.get("q_fp8")
+    if q_fp8 is None and args:
+        q_fp8 = args[0]
+    if not isinstance(q_fp8, torch.Tensor) or q_fp8.ndim < 1:
+        return None
+    return int(q_fp8.shape[0])
+
+
+def _rows_exceed_workspace_limit(q_rows: int | None) -> bool:
+    if q_rows is None:
+        return False
+    row_limit = _workspace_row_limit()
+    return row_limit > 0 and int(q_rows) > int(row_limit)
+
+
+def _log_row_limit_fallback(q_rows: int | None) -> None:
+    global _LOGGED_ROW_LIMIT_FALLBACK
+    if _LOGGED_ROW_LIMIT_FALLBACK:
+        return
+    _LOGGED_ROW_LIMIT_FALLBACK = True
+    sys.stderr.write(
+        "[b12x/compressed_indexer] falling back to native logits path because "
+        f"q_rows={q_rows} exceeds B12X_DSV4_COMPRESSED_INDEXER_MAX_ROWS="
+        f"{_workspace_row_limit()}; reduce piecewise graph tokens or raise the "
+        "workspace cap only when memory headroom supports it.\n"
+    )
 
 
 def _workspace_pages(max_pages: int) -> int:
@@ -789,6 +823,10 @@ def _wrap_logits_function(owner: Any, name: str) -> bool:
 
     def wrapper(*args, **kwargs):
         if _enabled():
+            q_rows = _q_rows_from_logits_call(args, kwargs)
+            if _rows_exceed_workspace_limit(q_rows):
+                _log_row_limit_fallback(q_rows)
+                return original(*args, **kwargs)
             return _b12x_fp8_paged_mqa_logits(*args, **kwargs)
         return original(*args, **kwargs)
 
