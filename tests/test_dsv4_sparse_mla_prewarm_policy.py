@@ -104,6 +104,17 @@ def test_rows4_prefill_integration_sets_internal_union_kernel_flag(
     assert patch.os.environ["B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION"] == "1"
 
 
+def test_rows4_prefill_direct_enables_dispatch_and_internal_union(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_ROWS4_DIRECT", "1")
+
+    patch._prepare_prefill_rows4_union_runtime()
+
+    assert patch._prefill_rows4_dispatch_enabled()
+    assert patch.os.environ["B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION"] == "1"
+
+
 def test_rows4_prefill_conflicting_internal_union_flag_fails_early(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

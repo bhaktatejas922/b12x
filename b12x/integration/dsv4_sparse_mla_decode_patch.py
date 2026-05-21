@@ -148,6 +148,10 @@ def _prefill_rows4_direct_enabled() -> bool:
     return os.environ.get(_ENV_PREFILL_ROWS4_DIRECT, "0") in ("1", "true", "yes", "on")
 
 
+def _prefill_rows4_dispatch_enabled() -> bool:
+    return _prefill_rows4_union_enabled() or _prefill_rows4_direct_enabled()
+
+
 def _truthy_env(name: str) -> bool:
     return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
 
@@ -1552,7 +1556,7 @@ def _make_wrapper(original: Callable, schedmeta_cls: Any) -> Callable:
             extra_k_cache=extra_k_cache,
             extra_indices_in_kvcache=extra_indices_in_kvcache,
         )
-        rows4_prefill_eligible = eligible and _prefill_rows4_union_enabled() and (
+        rows4_prefill_eligible = eligible and _prefill_rows4_dispatch_enabled() and (
             _matches_dsv4_prefill_rows4_union_contract(
                 q,
                 indices,
