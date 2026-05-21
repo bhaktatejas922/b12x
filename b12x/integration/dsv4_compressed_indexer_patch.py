@@ -22,6 +22,9 @@ _PREWARM_PATCHED = False
 _PREWARMED_DEVICES: set[int] = set()
 _LOGGED_HIT = False
 _WORKSPACE_CACHE: dict[tuple[Any, ...], Any] = {}
+_INDEXER_PAGE_SIZE = 64
+_WORKSPACE_MIN_ROWS = 0
+_WORKSPACE_MIN_PAGES = 0
 
 
 _DEFAULT_ROW_BUCKETS = (
@@ -133,7 +136,61 @@ def _bucket_rows(rows: int) -> int:
 
 
 def _max_workspace_rows() -> int:
-    return max(0, _env_int("B12X_DSV4_COMPRESSED_INDEXER_MAX_ROWS", 64))
+    return max(
+        _WORKSPACE_MIN_ROWS,
+        _env_int("B12X_DSV4_COMPRESSED_INDEXER_MAX_ROWS", 0),
+        0,
+    )
+
+
+def _max_workspace_pages() -> int:
+    return max(
+        _WORKSPACE_MIN_PAGES,
+        _env_int("B12X_DSV4_COMPRESSED_INDEXER_MAX_PAGES", 0),
+        0,
+    )
+
+
+def _env_context_length() -> int | None:
+    for name in (
+        "B12X_DSV4_COMPRESSED_INDEXER_CONTEXT_LENGTH",
+        "CONTEXT_LENGTH",
+        "MAX_MODEL_LEN",
+    ):
+        raw = os.environ.get(name)
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError:
+                continue
+            if value > 0:
+                return value
+    return None
+
+
+def _configured_prefill_rows(server_args: Any) -> int | None:
+    candidates: list[int] = []
+    for name in ("CHUNKED_PREFILL_SIZE", "MAX_PREFILL_TOKENS"):
+        raw = os.environ.get(name)
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError:
+                continue
+            if value > 0:
+                candidates.append(value)
+    if server_args is not None:
+        for name in ("chunked_prefill_size", "max_prefill_tokens"):
+            value = getattr(server_args, name, None)
+            if value is None:
+                continue
+            try:
+                value_int = int(value)
+            except (TypeError, ValueError):
+                continue
+            if value_int > 0:
+                candidates.append(value_int)
+    return min(candidates) if candidates else None
 
 
 def _workspace_rows(rows: int) -> int:
@@ -142,6 +199,14 @@ def _workspace_rows(rows: int) -> int:
     if max_rows > 0 and rows <= max_rows:
         return _bucket_rows(max_rows)
     return _bucket_rows(rows)
+
+
+def _workspace_pages(max_pages: int) -> int:
+    pages = max(int(max_pages), 1)
+    max_pages_floor = _max_workspace_pages()
+    if max_pages_floor > 0 and pages <= max_pages_floor:
+        return max_pages_floor
+    return pages
 
 
 def _workspace_key(
@@ -181,10 +246,11 @@ def _get_workspace(
     from b12x.integration.mla import B12XAttentionWorkspace
 
     row_capacity = _workspace_rows(q_rows)
+    page_capacity = _workspace_pages(max_pages)
     key = _workspace_key(
         q_rows=q_rows,
         num_heads=num_heads,
-        max_pages=max_pages,
+        max_pages=page_capacity,
         page_size=page_size,
         device=device,
     )
@@ -202,7 +268,7 @@ def _get_workspace(
         head_dim=512,
         v_head_dim=512,
         topk=512,
-        max_page_table_width=int(max_pages),
+        max_page_table_width=int(page_capacity),
         max_total_q=int(row_capacity),
         max_batch=int(row_capacity),
         max_paged_q_rows=int(row_capacity),
@@ -214,7 +280,7 @@ def _get_workspace(
     _log_verbose(
         "allocated paged-indexer workspace "
         f"requested_rows={q_rows} capacity_rows={row_capacity} heads={num_heads} "
-        f"pages={max_pages} page_size={page_size} "
+        f"pages={page_capacity} requested_pages={max_pages} page_size={page_size} "
         f"arena_bytes={getattr(workspace, 'shared_arena_nbytes', 0)}"
     )
     return workspace
@@ -258,6 +324,9 @@ def _configured_max_workspace_rows(server_args: Any) -> int:
     env_rows = _max_workspace_rows()
     if env_rows > 0:
         return env_rows
+    prefill_rows = _configured_prefill_rows(server_args)
+    if prefill_rows is not None:
+        return prefill_rows
     graph_bs = _graph_batch_sizes(server_args)
     if graph_bs:
         return max(graph_bs)
@@ -265,16 +334,26 @@ def _configured_max_workspace_rows(server_args: Any) -> int:
 
 
 def _configured_max_pages(server_args: Any) -> int:
-    env_pages = _env_int("B12X_DSV4_COMPRESSED_INDEXER_MAX_PAGES", 0)
+    env_pages = _max_workspace_pages()
     if env_pages > 0:
         return env_pages
+    max_model_len = _env_context_length()
     if server_args is not None:
-        max_model_len = getattr(server_args, "max_model_len", None)
-        page_size = getattr(server_args, "page_size", 256)
+        for attr in ("context_length", "max_model_len"):
+            value = getattr(server_args, attr, None)
+            if value is None:
+                continue
+            try:
+                max_model_len = int(value)
+                break
+            except (TypeError, ValueError):
+                continue
+    if max_model_len is not None:
         try:
-            if max_model_len is not None:
-                page_size_int = max(1, int(page_size))
-                return max(1, (int(max_model_len) + page_size_int - 1) // page_size_int)
+            return max(
+                1,
+                (int(max_model_len) + _INDEXER_PAGE_SIZE - 1) // _INDEXER_PAGE_SIZE,
+            )
         except (TypeError, ValueError):
             pass
     return 512
@@ -354,6 +433,9 @@ def prewarm_dsv4_compressed_indexer_workspaces(
     max_pages = max(1, int(max_pages))
     num_heads = max(1, int(num_heads))
     page_size = max(1, int(page_size))
+    global _WORKSPACE_MIN_ROWS, _WORKSPACE_MIN_PAGES
+    _WORKSPACE_MIN_ROWS = max(_WORKSPACE_MIN_ROWS, max_rows)
+    _WORKSPACE_MIN_PAGES = max(_WORKSPACE_MIN_PAGES, max_pages)
 
     workspace = _get_workspace(
         q_rows=max_rows,
