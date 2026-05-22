@@ -48,12 +48,6 @@ The committed files are intentionally small and focused:
 - `tests/test_track_f2_dsv4_silu_direct.py`
 - `tests/track_f2_dsv4_silu_direct_validate.py`
 
-The branch is pushed to the private org repo:
-
-```text
-https://github.com/morphllm/b12x
-branch: dsv4-sm120-c8-700-moe-m2
-```
 
 ### PCIe One-Shot AllReduce
 
