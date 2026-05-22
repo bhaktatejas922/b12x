@@ -266,7 +266,7 @@ def _parse_positive_int_list(
 ) -> tuple[int, ...]:
     raw = os.environ.get(env_name, default)
     values: list[int] = []
-    for item in raw.replace(";", ",").split(","):
+    for item in raw.replace(";", " ").replace(",", " ").split():
         item = item.strip()
         if not item:
             continue
@@ -313,7 +313,7 @@ def _default_cuda_graph_bs() -> tuple[int, ...]:
     max_bs = _cuda_graph_effective_max_bs()
     if raw is not None and raw.strip():
         values: list[int] = []
-        for item in raw.replace(";", ",").split(","):
+        for item in raw.replace(";", " ").replace(",", " ").split():
             item = item.strip()
             if not item:
                 continue
@@ -1080,6 +1080,7 @@ def _run_dsv4_sparse_mla_prefill_rows4_workspace(
     page_table[:rows].copy_(page_src)
     active[:rows].copy_(active_src)
     if rows < bucket_rows:
+        page_table[rows:bucket_rows].fill_(-1)
         active[rows:bucket_rows].zero_()
 
     build_sparse_mla_prefill_rows4_union_tables_cuda_into(
@@ -1113,6 +1114,7 @@ def _run_dsv4_sparse_mla_prefill_rows4_workspace(
         extra_page_table[:rows].copy_(extra_page_src)
         extra_active[:rows].copy_(extra_active_src)
         if rows < bucket_rows:
+            extra_page_table[rows:bucket_rows].fill_(-1)
             extra_active[rows:bucket_rows].zero_()
         build_sparse_mla_prefill_rows4_union_tables_cuda_into(
             page_table_1=extra_page_table,

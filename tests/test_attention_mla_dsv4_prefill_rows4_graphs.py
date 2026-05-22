@@ -92,14 +92,14 @@ class _Rows4GraphHarness:
         rows = int(case["q"].shape[0])
         self.q_all.zero_()
         self.q_all[:rows].copy_(case["q"][:, 0])
-        self.page_ws.zero_()
+        self.page_ws.fill_(-1)
         self.active_ws.zero_()
         self.page_ws[:rows].copy_(case["indices"])
         self.active_ws[:rows].copy_(case["active"])
         if self.compress_ratio != 0:
             assert self.extra_page_ws is not None
             assert self.extra_active_ws is not None
-            self.extra_page_ws.zero_()
+            self.extra_page_ws.fill_(-1)
             self.extra_active_ws.zero_()
             self.extra_page_ws[:rows].copy_(case["extra_indices"])
             self.extra_active_ws[:rows].copy_(case["extra_active"])
@@ -254,6 +254,9 @@ def test_rows4_prefill_padded_q_workspace_replays_with_smaller_live_rows(
     expected_a, expected_lse_a = dsv4_reference_for_case(case_a, attn_sink=case_a["sink"])
 
     harness.prepare(case_b)
+    harness.page_ws[3:].fill_(2_147_483_647)
+    assert harness.extra_page_ws is not None
+    harness.extra_page_ws[3:].fill_(2_147_483_647)
     assert int(harness.active_ws[3:].sum().item()) == 0
     assert int(harness.extra_active_ws[3:].sum().item()) == 0
     try:
@@ -272,3 +275,48 @@ def test_rows4_prefill_padded_q_workspace_replays_with_smaller_live_rows(
     assert_dsv4_close(actual=out_a, actual_lse=lse_a, expected=expected_a, expected_lse=expected_lse_a)
     assert_dsv4_close(actual=out_b, actual_lse=lse_b, expected=expected_b, expected_lse=expected_lse_b)
     _assert_changed(out_a[:3], out_b)
+
+
+def test_rows4_prefill_graph_replay_masks_positive_oob_token_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = require_sm120()
+    monkeypatch.setenv("B12X_MLA_DSV4_PREFILL_MULTIQ4_UNION", "1")
+    case_valid = make_dsv4_rows4_case(
+        rows=4, width=128, compress_ratio=0, seed=947, device=device
+    )
+    case_poison = make_dsv4_rows4_case(
+        rows=4, width=128, compress_ratio=0, seed=947, device=device
+    )
+    case_expected = make_dsv4_rows4_case(
+        rows=4, width=128, compress_ratio=0, seed=947, device=device
+    )
+    case_poison["indices"][2, -1] = 2_147_483_647
+    case_expected["active"][2] = case_expected["active"][2] - 1
+    harness = _Rows4GraphHarness(
+        capacity_rows=4,
+        width=128,
+        compress_ratio=0,
+        cache_case=case_valid,
+        direct_q=True,
+    )
+    harness.prepare(case_valid)
+    try:
+        graph = _capture_and_replay_once(harness)
+    except Exception as exc:
+        skip_if_known_rows4_compile_failure(exc)
+
+    harness.prepare(case_poison)
+    try:
+        graph.replay()
+    except Exception as exc:
+        skip_if_known_rows4_compile_failure(exc)
+    torch.cuda.synchronize(device)
+    out = harness.output[:4].clone()
+    lse = harness.lse[:4].clone()
+    expected, expected_lse = dsv4_reference_for_case(
+        case_expected,
+        attn_sink=case_valid["sink"],
+        cache_case=case_valid,
+    )
+    assert_dsv4_close(actual=out, actual_lse=lse, expected=expected, expected_lse=expected_lse)

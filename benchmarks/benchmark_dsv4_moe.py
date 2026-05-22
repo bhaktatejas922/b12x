@@ -302,6 +302,7 @@ def make_launch(
     candidate_dynamic_backend: str | None,
     candidate_dynamic_publish_policy: str | None,
     candidate_dynamic_task_order: str | None,
+    candidate_dsv4_prefill_megamoe: bool,
     tp_size: int,
     tp_rank: int,
 ) -> Callable[[], torch.Tensor]:
@@ -367,6 +368,8 @@ def make_launch(
                 stack.enter_context(
                     _env("B12X_DSV4_DYNAMIC_TASK_ORDER", candidate_dynamic_task_order)
                 )
+            if direct and candidate_dsv4_prefill_megamoe:
+                stack.enter_context(_env("B12X_DSV4_PREFILL_MEGAMOE", "1"))
             return b12x_moe_fp4(
                 case.x,
                 a1_gscale,
@@ -414,6 +417,7 @@ def candidate_changes_backend_plan(args: argparse.Namespace) -> bool:
         or args.candidate_dynamic_backend is not None
         or args.candidate_dynamic_publish_policy is not None
         or args.candidate_dynamic_task_order is not None
+        or args.candidate_dsv4_prefill_megamoe
         or args.candidate_quant_mode != "nvfp4"
     )
 
@@ -496,6 +500,7 @@ def benchmark_shape(
         candidate_dynamic_backend=None,
         candidate_dynamic_publish_policy=None,
         candidate_dynamic_task_order=None,
+        candidate_dsv4_prefill_megamoe=False,
         tp_size=args.tp_size,
         tp_rank=args.tp_rank,
     )
@@ -522,6 +527,7 @@ def benchmark_shape(
         candidate_dynamic_backend=args.candidate_dynamic_backend,
         candidate_dynamic_publish_policy=args.candidate_dynamic_publish_policy,
         candidate_dynamic_task_order=args.candidate_dynamic_task_order,
+        candidate_dsv4_prefill_megamoe=args.candidate_dsv4_prefill_megamoe,
         tp_size=args.tp_size,
         tp_rank=args.tp_rank,
     )
@@ -610,6 +616,7 @@ def benchmark_shape(
         or args.candidate_static_scatter_last_slice_only
         or args.candidate_dynamic_publish_policy is not None
         or args.candidate_dynamic_task_order is not None
+        or args.candidate_dsv4_prefill_megamoe
     )
     passed = correctness.passed and speedup >= args.min_speedup and candidate_dispatched
     return BenchmarkRow(
@@ -666,6 +673,7 @@ def profile_direct_eager_shape(
         candidate_dynamic_backend=args.candidate_dynamic_backend,
         candidate_dynamic_publish_policy=args.candidate_dynamic_publish_policy,
         candidate_dynamic_task_order=args.candidate_dynamic_task_order,
+        candidate_dsv4_prefill_megamoe=args.candidate_dsv4_prefill_megamoe,
         tp_size=args.tp_size,
         tp_rank=args.tp_rank,
     )
@@ -975,6 +983,15 @@ def parse_args() -> argparse.Namespace:
         choices=("auto", "expert_wave", "producer_ready"),
         default=None,
         help="Set B12X_DSV4_DYNAMIC_TASK_ORDER only for the candidate leg.",
+    )
+    parser.add_argument(
+        "--candidate-dsv4-prefill-megamoe",
+        action="store_true",
+        help=(
+            "Set B12X_DSV4_PREFILL_MEGAMOE=1 only for the candidate leg. "
+            "This keeps the default dynamic kernel on deferred publication and "
+            "selects full-tile publication only through the DSv4 large-M prefill gate."
+        ),
     )
     parser.add_argument(
         "--candidate-quant-mode",

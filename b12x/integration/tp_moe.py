@@ -893,12 +893,15 @@ def _dsv4_flashinfer_dynamic_max_m() -> int:
         raise ValueError("B12X_DSV4_DYNAMIC_MOE_FLASHINFER_MAX_M must be an integer") from exc
 
 
-def _dsv4_deepgemm_publish_policy() -> str:
-    raw = os.environ.get("B12X_DSV4_DYNAMIC_PUBLISH_POLICY", "deferred").strip().lower()
+def _dsv4_dynamic_publish_policy_override() -> str | None:
+    raw_value = os.environ.get("B12X_DSV4_DYNAMIC_PUBLISH_POLICY")
+    if raw_value is None:
+        return None
+    raw = raw_value.strip().lower()
+    if raw in ("", "auto", "default"):
+        return None
     aliases = {
-        "": "deferred",
         "0": "deferred",
-        "default": "deferred",
         "defer": "deferred",
         "deferred": "deferred",
         "1": "full_tile",
@@ -913,6 +916,36 @@ def _dsv4_deepgemm_publish_policy() -> str:
         raise ValueError(
             "B12X_DSV4_DYNAMIC_PUBLISH_POLICY must be 'deferred' or 'full_tile'"
         ) from exc
+
+
+def _dsv4_deepgemm_publish_policy() -> str:
+    return _dsv4_dynamic_publish_policy_override() or "deferred"
+
+
+def _dsv4_prefill_megamoe_enabled() -> bool:
+    return _env_flag("B12X_DSV4_PREFILL_MEGAMOE", default=False)
+
+
+def _dsv4_prefill_megamoe_min_m() -> int:
+    raw = os.environ.get("B12X_DSV4_PREFILL_MEGAMOE_MIN_M", "256").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError as exc:
+        raise ValueError("B12X_DSV4_PREFILL_MEGAMOE_MIN_M must be an integer") from exc
+
+
+def _dsv4_prefill_megamoe_prewarm_tokens() -> tuple[int, ...]:
+    if not _dsv4_prefill_megamoe_enabled():
+        return ()
+    raw = os.environ.get("B12X_DSV4_PREFILL_MEGAMOE_PREWARM_TOKENS")
+    if raw is None:
+        raw = "256,512,1024,2048"
+    values: list[int] = []
+    for item in raw.replace(";", ",").split(","):
+        item = item.strip()
+        if item:
+            values.append(max(1, int(item)))
+    return tuple(sorted(set(values)))
 
 
 def _dsv4_deepgemm_task_order_policy(publish_policy: str | None = None) -> str:
@@ -1201,6 +1234,8 @@ def get_tp_moe_debug_counters() -> dict[str, object]:
         "dsv4_dynamic_prewarm_hits": int(_DSV4_DYNAMIC_PREWARM_HITS),
         "dsv4_dynamic_publish_policy": _dsv4_deepgemm_publish_policy(),
         "dsv4_dynamic_task_order_policy": _dsv4_deepgemm_task_order_policy(),
+        "dsv4_prefill_megamoe_enabled": bool(_dsv4_prefill_megamoe_enabled()),
+        "dsv4_prefill_megamoe_min_m": int(_dsv4_prefill_megamoe_min_m()),
         "dsv4_deepgemm_last_schedule": dict(_DSV4_DEEPGEMM_LAST_SCHEDULE),
     }
 
@@ -4186,6 +4221,7 @@ def _get_dynamic_kernel(
 
 def _dynamic_publish_policy_for_shape(
     *,
+    m: int | None = None,
     quant_mode: str,
     activation: str,
     E: int,
@@ -4193,18 +4229,28 @@ def _dynamic_publish_policy_for_shape(
     n: int,
     num_topk: int,
 ) -> str:
-    return (
-        _dsv4_deepgemm_publish_policy()
-        if (
-            quant_mode == "nvfp4"
-            and activation == "silu"
-            and E == 256
-            and k == 4096
-            and n == 512
-            and num_topk == 6
-        )
-        else "deferred"
+    is_dsv4_dynamic_silu = (
+        quant_mode == "nvfp4"
+        and activation == "silu"
+        and E == 256
+        and k == 4096
+        and n == 512
+        and num_topk == 6
     )
+    if not is_dsv4_dynamic_silu:
+        return "deferred"
+
+    explicit_policy = _dsv4_dynamic_publish_policy_override()
+    if explicit_policy is not None:
+        return explicit_policy
+
+    if (
+        m is not None
+        and int(m) >= _dsv4_prefill_megamoe_min_m()
+        and _dsv4_prefill_megamoe_enabled()
+    ):
+        return "full_tile"
+    return "deferred"
 
 
 def _infer_graph_batch_sizes(
@@ -4217,7 +4263,7 @@ def _infer_graph_batch_sizes(
         values = []
         raw = os.environ.get("CUDA_GRAPH_BS") or os.environ.get("SGLANG_CUDA_GRAPH_BS")
         if raw:
-            for item in raw.replace(";", ",").split(","):
+            for item in raw.replace(";", " ").replace(",", " ").split():
                 item = item.strip()
                 if item:
                     values.append(int(item))
@@ -4264,14 +4310,6 @@ def prewarm_dsv4_dynamic_moe_kernels(
     num_topk = 6
     quant_mode = "nvfp4"
     activation = "silu"
-    publish_policy = _dynamic_publish_policy_for_shape(
-        quant_mode=quant_mode,
-        activation=activation,
-        E=E,
-        k=k,
-        n=n,
-        num_topk=num_topk,
-    )
     multipliers = {1, max(1, int(speculative_num_draft_tokens or 1))}
     if speculative_token_multipliers is not None:
         multipliers.update(
@@ -4284,6 +4322,15 @@ def prewarm_dsv4_dynamic_moe_kernels(
     for bs in batch_sizes:
         for multiplier in sorted(multipliers):
             m = max(1, int(bs) * int(multiplier))
+            publish_policy = _dynamic_publish_policy_for_shape(
+                m=m,
+                quant_mode=quant_mode,
+                activation=activation,
+                E=E,
+                k=k,
+                n=n,
+                num_topk=num_topk,
+            )
             routed_rows = m * num_topk
             effective_mac = _get_impl_mac("dynamic", routed_rows=routed_rows)
             if not _dynamic_multicta_enabled():
@@ -4319,6 +4366,55 @@ def prewarm_dsv4_dynamic_moe_kernels(
                         "publish_policy": publish_policy,
                     }
                 )
+
+    for m in _dsv4_prefill_megamoe_prewarm_tokens():
+        publish_policy = _dynamic_publish_policy_for_shape(
+            m=m,
+            quant_mode=quant_mode,
+            activation=activation,
+            E=E,
+            k=k,
+            n=n,
+            num_topk=num_topk,
+        )
+        if publish_policy != "full_tile":
+            continue
+        routed_rows = m * num_topk
+        effective_mac = _get_impl_mac("dynamic", routed_rows=routed_rows)
+        if not _dynamic_multicta_enabled():
+            effective_mac = 1
+        for topk_ids_dtype in topk_ids_dtypes:
+            spec_key = (effective_mac, topk_ids_dtype, fast_math, publish_policy)
+            if spec_key in seen:
+                continue
+            seen.add(spec_key)
+            max_rows = align_up(routed_rows, _dynamic_tile_m(quant_mode))
+            _get_dynamic_kernel(
+                E,
+                m,
+                k,
+                n,
+                num_topk,
+                max_rows,
+                topk_ids_dtype=topk_ids_dtype,
+                fast_math=fast_math,
+                mac_override=effective_mac,
+                activation=activation,
+                quant_mode=quant_mode,
+                share_input_across_experts=True,
+                publish_policy=publish_policy,
+            )
+            compiled_specs.append(
+                {
+                    "bs": None,
+                    "tokens": int(m),
+                    "routed_rows": int(routed_rows),
+                    "mac": int(effective_mac),
+                    "topk_ids_dtype": str(topk_ids_dtype),
+                    "publish_policy": publish_policy,
+                    "source": "prefill_megamoe",
+                }
+            )
 
     _DSV4_DYNAMIC_PREWARM_HITS += len(compiled_specs)
     return {"prewarmed": len(compiled_specs), "specs": compiled_specs}
@@ -4696,6 +4792,7 @@ def _launch_dynamic(
         effective_mac = 1
     publish_policy = (
         _dynamic_publish_policy_for_shape(
+            m=m,
             quant_mode=quant_mode,
             activation=activation,
             E=E,

@@ -600,12 +600,13 @@ def test_sparse_nsa_index_decode_logits_paged_fixed_capacity_graph_replay_padded
     index_k_cache[:, data_bytes:].copy_(
         k_scales.view(torch.uint8).reshape(width_blocks, scale_bytes)
     )
-    page_table_graph = (
+    page_table_storage = (
         torch.arange(width_blocks, dtype=torch.int32, device=device)
         .unsqueeze(0)
         .expand(capacity, -1)
         .contiguous()
     )
+    page_table_graph = page_table_storage.clone()
     q_graph = q_storage.clone()
     weights_graph = weights_storage.clone()
     seqlens_graph = torch.empty((capacity,), dtype=torch.int32, device=device)
@@ -637,6 +638,7 @@ def test_sparse_nsa_index_decode_logits_paged_fixed_capacity_graph_replay_padded
     def prepare(live_rows: int) -> None:
         q_graph.copy_(q_storage)
         weights_graph.copy_(weights_storage)
+        page_table_graph.copy_(page_table_storage)
         if live_rows:
             seqlens_graph[:live_rows].copy_(
                 torch.linspace(
@@ -648,6 +650,8 @@ def test_sparse_nsa_index_decode_logits_paged_fixed_capacity_graph_replay_padded
                 ).to(torch.int32)
             )
         seqlens_graph[live_rows:].zero_()
+        if live_rows < capacity:
+            page_table_graph[live_rows:].fill_(2_147_483_647)
         get_paged_mqa_logits_metadata(seqlens_graph, page_size, out=schedule_graph)
 
     metadata = NSAIndexerPagedDecodeMetadata(

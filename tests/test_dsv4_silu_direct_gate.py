@@ -108,3 +108,101 @@ def test_dsv4_deepgemm_full_tile_policy_selects_producer_ready_order():
     ):
         assert tp_moe._dsv4_deepgemm_publish_policy() == "full_tile"
         assert tp_moe._dsv4_deepgemm_task_order_policy() == "producer_ready"
+
+
+def test_dsv4_prefill_megamoe_policy_is_opt_in_and_large_m_only():
+    with _env("B12X_DSV4_DYNAMIC_PUBLISH_POLICY", None), _env(
+        "B12X_DSV4_PREFILL_MEGAMOE", None
+    ), _env("B12X_DSV4_PREFILL_MEGAMOE_MIN_M", None):
+        assert (
+            tp_moe._dynamic_publish_policy_for_shape(
+                m=2048,
+                quant_mode="nvfp4",
+                activation="silu",
+                E=256,
+                k=4096,
+                n=512,
+                num_topk=6,
+            )
+            == "deferred"
+        )
+
+    with _env("B12X_DSV4_DYNAMIC_PUBLISH_POLICY", None), _env(
+        "B12X_DSV4_PREFILL_MEGAMOE", "1"
+    ), _env("B12X_DSV4_PREFILL_MEGAMOE_MIN_M", "256"):
+        assert (
+            tp_moe._dynamic_publish_policy_for_shape(
+                m=64,
+                quant_mode="nvfp4",
+                activation="silu",
+                E=256,
+                k=4096,
+                n=512,
+                num_topk=6,
+            )
+            == "deferred"
+        )
+        assert (
+            tp_moe._dynamic_publish_policy_for_shape(
+                m=256,
+                quant_mode="nvfp4",
+                activation="silu",
+                E=256,
+                k=4096,
+                n=512,
+                num_topk=6,
+            )
+            == "full_tile"
+        )
+        assert (
+            tp_moe._dynamic_publish_policy_for_shape(
+                m=2048,
+                quant_mode="nvfp4",
+                activation="relu2",
+                E=256,
+                k=4096,
+                n=512,
+                num_topk=6,
+            )
+            == "deferred"
+        )
+
+
+def test_dsv4_prefill_megamoe_policy_respects_explicit_override():
+    with _env("B12X_DSV4_PREFILL_MEGAMOE", "1"), _env(
+        "B12X_DSV4_DYNAMIC_PUBLISH_POLICY", "deferred"
+    ):
+        assert (
+            tp_moe._dynamic_publish_policy_for_shape(
+                m=2048,
+                quant_mode="nvfp4",
+                activation="silu",
+                E=256,
+                k=4096,
+                n=512,
+                num_topk=6,
+            )
+            == "deferred"
+        )
+
+
+def test_dsv4_prefill_megamoe_prewarm_tokens_default_and_override():
+    with _env("B12X_DSV4_PREFILL_MEGAMOE", None), _env(
+        "B12X_DSV4_PREFILL_MEGAMOE_PREWARM_TOKENS", None
+    ):
+        assert tp_moe._dsv4_prefill_megamoe_prewarm_tokens() == ()
+
+    with _env("B12X_DSV4_PREFILL_MEGAMOE", "1"), _env(
+        "B12X_DSV4_PREFILL_MEGAMOE_PREWARM_TOKENS", None
+    ):
+        assert tp_moe._dsv4_prefill_megamoe_prewarm_tokens() == (
+            256,
+            512,
+            1024,
+            2048,
+        )
+
+    with _env("B12X_DSV4_PREFILL_MEGAMOE", "1"), _env(
+        "B12X_DSV4_PREFILL_MEGAMOE_PREWARM_TOKENS", "1024;512,1024"
+    ):
+        assert tp_moe._dsv4_prefill_megamoe_prewarm_tokens() == (512, 1024)

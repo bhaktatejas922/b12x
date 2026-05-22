@@ -69,6 +69,26 @@ def test_decode_prewarm_uses_graph_buckets_not_prefill_rows(
     assert not any(rows >= 512 for rows, _ in decode_specs)
 
 
+def test_decode_prewarm_accepts_shell_style_graph_bucket_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CUDA_GRAPH_BS", "1 2 4 8 16 24 32")
+    monkeypatch.setenv("CUDA_GRAPH_MAX_BS", "32")
+    monkeypatch.setenv("MAX_RUNNING_REQUESTS", "32")
+    monkeypatch.setenv("SPECULATIVE_NUM_DRAFT_TOKENS", "4")
+
+    assert patch._default_cuda_graph_bs() == (1, 2, 4, 8, 16, 24, 32)
+    assert patch._decode_prewarm_specs() == (
+        (4, 64),
+        (8, 64),
+        (16, 64),
+        (32, 64),
+        (64, 64),
+        (96, 64),
+        (128, 64),
+    )
+
+
 def test_legacy_prewarm_specs_alias_keeps_decode_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
