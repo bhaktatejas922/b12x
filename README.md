@@ -12,14 +12,6 @@ not assuming NVLink, TP2/DP2, or MTP retraining.
 The latest baked image reproduces the local fast stack without mounting local
 source code:
 
-```text
-Image:
-europe-west4-docker.pkg.dev/telemetron-production/sglang/dsv4-flash-sm120:c8-700-b12x-3915ad6-v1dd2b5e1
-
-Digest:
-sha256:f173e20cd4eef8b923df85c1b99a6e30b60b334fac9f2c485a618b1bf106998c
-```
-
 The same digest was also pushed as `codex-latest` at the time of validation.
 
 Validated output-token throughput:
